@@ -1840,7 +1840,10 @@ def test_every_configuration_source_git_reports_is_one_the_harness_wrote(tmp_pat
     read rather than by predicting which it would. A source outside the build
     fails this without anybody having to have thought of it. Reverting the
     `GIT_DIR` repair makes Git rediscover the subject from its working directory,
-    so this test reports the subject's `config` as an origin and fails."""
+    so this test reports the subject's `config` as an origin and fails.
+    Git reports that origin as a path RELATIVE to the working directory it ran
+    in, which is `read.cwd`, so that is the directory the oracle resolves
+    against — pytest's own cwd is unrelated and was the checkpoint's defect."""
     repo = _isolated_committed_repo(tmp_path, "subject")
     # `config.worktree` rather than `include.path`: a main-config include is now
     # REFUSED, because the root is replaced rather than followed and a storage
@@ -1865,12 +1868,143 @@ def test_every_configuration_source_git_reports_is_one_the_harness_wrote(tmp_pat
                 origins.append(parts[1][len("file:"):])
         assert origins, "git reported no configuration source at all, so nothing was checked"
         for origin in origins:
-            resolved = os.path.realpath(origin)
-            assert resolved.startswith(os.path.realpath(str(read.scratch))), (
-                f"git read configuration from {origin}, which this harness did not write"
+            assert _config_origin_is_within(origin, read.cwd, read.scratch), (
+                f"git read configuration from {origin} (git ran in {read.cwd}), "
+                f"which is not inside the harness-owned scratch {read.scratch}"
             )
     finally:
         read.discard()
+
+
+def _config_origin_is_within(origin, git_cwd, scratch):
+    """Is one ``--show-origin`` spelling a file under ``scratch``, resolved the
+    way the reporting Git process meant it?
+
+    Git reports an origin relative to the working directory IT ran in, so a
+    relative spelling is only meaningful joined to that directory; resolving it
+    against the coordinator's own cwd points at a place Git never read, which is
+    how a correctly owned origin came to be reported as unowned at the
+    checkpoint.  An absolute spelling is already its own answer.  Containment is
+    asked of `Path.is_relative_to` — by path component — and not of a textual
+    prefix, because a sibling scratch directory of another build shares the
+    prefix while remaining outside this one.
+    """
+    spelling = Path(origin)
+    if not spelling.is_absolute():
+        spelling = Path(git_cwd) / spelling
+    return Path(os.path.realpath(spelling)).is_relative_to(Path(os.path.realpath(scratch)))
+
+
+def test_the_configuration_origin_oracle_rejects_an_origin_outside_the_scratch(tmp_path):
+    """The oracle's negative half, asked locally and without Git in play.
+
+    The repaired oracle must still refuse what the harness did not write: a
+    subject's own configuration, another build's scratch directory spelled both
+    relatively and absolutely, and — the case the discarded textual-prefix rule
+    could not see — a sibling whose pathname STARTS WITH this scratch's, because
+    `rp-sterile-one` is a textual prefix of `rp-sterile-one-and-a-half` and a
+    prefix test passes it.  The owned spellings are held to the same oracle so a
+    rule that rejected everything could not pass either.
+    """
+    scratch = tmp_path / "rp-sterile-one"
+    sibling = tmp_path / "rp-sterile-one-and-a-half"
+    subject = tmp_path / "subject"
+    elsewhere = tmp_path / "deeper" / "another-cwd"
+    for root in (scratch, sibling, subject, elsewhere):
+        (root / "sterile.git").mkdir(parents=True)
+        (root / "sterile.git" / "config").write_text("# a configuration file\n", encoding="utf-8")
+    git_cwd = subject  # the working directory the reporting Git ran in
+
+    owned = os.path.relpath(scratch / "sterile.git" / "config", git_cwd)
+    foreign = os.path.relpath(sibling / "sterile.git" / "config", git_cwd)
+    subject_config = os.path.relpath(subject / "sterile.git" / "config", git_cwd)
+
+    # The sibling genuinely shares the textual prefix the discarded rule used,
+    # so its acceptance by that rule is on record rather than asserted.
+    resolved_foreign = os.path.realpath(os.path.join(str(git_cwd), foreign))
+    assert resolved_foreign.startswith(os.path.realpath(str(scratch))), (
+        "the sibling no longer shares the textual prefix, so this control stopped proving anything"
+    )
+
+    assert _config_origin_is_within(owned, git_cwd, scratch)
+    assert _config_origin_is_within(str(scratch / "sterile.git" / "config"), git_cwd, scratch)
+    assert not _config_origin_is_within(foreign, git_cwd, scratch), (
+        "another build's scratch was accepted as this harness's own"
+    )
+    assert not _config_origin_is_within(str(sibling / "sterile.git" / "config"), git_cwd, scratch)
+    assert not _config_origin_is_within(subject_config, git_cwd, scratch), (
+        "the subject's own configuration was accepted as harness-written"
+    )
+    assert not _config_origin_is_within(str(subject / "sterile.git" / "config"), git_cwd, scratch)
+    # The directory the spelling is joined to is the whole of the repair: the
+    # same owned spelling resolved from a cwd Git never ran in lands elsewhere.
+    assert not _config_origin_is_within(owned, elsewhere, scratch), (
+        "an owned relative origin still resolved inside the scratch from an unrelated cwd"
+    )
+
+
+def test_real_git_reports_a_configuration_origin_relative_to_the_cwd_it_ran_in(tmp_path):
+    """The measured behaviour the oracle now follows, from real Git itself.
+
+    The checkpoint's failure was exactly this geometry: a Git whose working
+    directory was neither pytest's nor the file's reported its configuration
+    origin as a path relative to the directory it ran in.  This control asks
+    real Git from such a cwd and holds the oracle to what Git printed — the
+    relative spelling resolves inside the owned root from Git's cwd and from
+    nowhere else, while an absolute origin keeps its own meaning.
+    """
+    owned = tmp_path / "rp-sterile-witness"
+    coordinator = tmp_path / "coordinator-cwd"
+    unrelated = tmp_path / "deeper" / "another-cwd"
+    owned.mkdir()
+    coordinator.mkdir()
+    unrelated.mkdir(parents=True)
+    _isolated_git(owned, "init", "--quiet", "--bare", "sterile.git")
+    empty_config = owned / "empty-config"
+    empty_config.write_text("", encoding="utf-8")
+    empty_home = owned / "empty-home"
+    empty_home.mkdir()
+
+    reported = subprocess.run(
+        ["git", "config", "--list", "--show-origin", "--show-scope"],
+        cwd=str(coordinator),
+        env=_fixture_environment({
+            # The boundary under test pins BOTH spellings, and the first run of
+            # this control showed why on a machine whose Git still read the
+            # default system gitconfig with `GIT_CONFIG_SYSTEM` redirected:
+            # `GIT_CONFIG_NOSYSTEM` is what removes that origin on every Git,
+            # and the redirected files exercise the absolute-origin rule here.
+            "GIT_DIR": os.path.relpath(owned / "sterile.git", coordinator),
+            "HOME": str(empty_home),
+            "XDG_CONFIG_HOME": str(empty_home),
+            "GIT_CONFIG_GLOBAL": str(empty_config),
+            "GIT_CONFIG_SYSTEM": str(empty_config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }),
+        capture_output=True, text=True,
+    )
+    assert reported.returncode == 0, reported.stderr
+    origins = []
+    for line in reported.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[1].startswith("file:"):
+            origins.append(parts[1][len("file:"):])
+    assert origins, "git reported no configuration source at all, so nothing was checked"
+    relative = [origin for origin in origins if not os.path.isabs(origin)]
+    assert relative, (
+        f"git reported only absolute origins {origins}; the relative spelling this "
+        "oracle exists to resolve was never exercised"
+    )
+    for origin in origins:
+        assert _config_origin_is_within(origin, coordinator, owned), (
+            f"git read configuration from {origin} (git ran in {coordinator}), "
+            f"which is not inside the owned root {owned}"
+        )
+    for origin in relative:
+        assert not _config_origin_is_within(origin, unrelated, owned), (
+            f"{origin} resolved inside the owned root from {unrelated}, a cwd git "
+            "never ran in, so the oracle is not resolving against git's own cwd"
+        )
 
 
 def test_a_public_overlay_cannot_add_an_unowned_configuration_source(tmp_path):

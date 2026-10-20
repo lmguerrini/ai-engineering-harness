@@ -18,6 +18,9 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- The configuration ownership regression resolves relative origins in Git’s actual working
+  directory and rejects sibling-prefix paths. Core Git execution and isolation are unchanged.
+
 - Eligibility reads the current capacity writer’s billing, provider and observation fields without
   discarding them, and uses each observation’s freshness horizon, including UNAVAILABLE.
   Legacy capacity records retain their existing age rules; malformed entries remain quarantined.
