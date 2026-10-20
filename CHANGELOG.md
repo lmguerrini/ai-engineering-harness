@@ -18,6 +18,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- Eligibility reads the current capacity writer’s billing, provider and observation fields without
+  discarding them, and uses each observation’s freshness horizon, including UNAVAILABLE.
+  Legacy capacity records retain their existing age rules; malformed entries remain quarantined.
+
 - Unrepresentable capacity quantities are quarantined in bounded words without a traceback;
   mixed documents retain ordinary readable pools.
 - Adopted-provider publication terms use the existing precision tiers, preserving legitimate

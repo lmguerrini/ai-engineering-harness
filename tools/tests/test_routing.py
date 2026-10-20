@@ -2347,3 +2347,365 @@ def test_the_cli_still_refuses_a_huge_negative_quantity_in_words(tmp_path):
     (sentence,) = payload["quarantined"]
     assert "field remaining of pool pool-huge is a negative number, not a quantity" in sentence
     assert "cannot represent" not in sentence
+
+
+# =============================================================================
+# the capacity reader consumes the record its own pack writes
+#
+# `capacity_record.write` serializes `dataclasses.asdict(pool)`, and the
+# current `capacity.Pool` carries billing_mode, provider_id and the whole
+# observation it was read from. The routing reader's key set stopped at the
+# 2.5.0 shape, so it quarantined every element its own pack's writer produces —
+# and freshness was aged against this module's reporting ceiling instead of the
+# source's own horizon (D33). Both are losses of source truth, and the tests
+# below fail on the reader as it stood.
+# =============================================================================
+
+
+#: A pinned epoch moment, so every verdict below is about the reading and never
+#: about when the suite happened to run.
+_PINNED_NOW = 1789000000.0
+
+
+def _pinned_iso(seconds_before=_PINNED_NOW):
+    """The pinned clock as the ISO text a pool's observed_at carries."""
+    return datetime.fromtimestamp(seconds_before, tz=timezone.utc).isoformat()
+
+
+def _native_pool(*, pool_id="vendor-a-membership", horizon_s=900.0, age_s=60.0,
+                 windows=None, observed_at=None):
+    """One pool exactly as the pack's own writer serializes it: built by
+    `capacity.pool_from_observation` from a real quota document, so billing_mode,
+    provider_id and the observation travel on it (D33)."""
+    import resource_observation
+
+    moment = _PINNED_NOW - age_s if observed_at is None else observed_at
+    document = {
+        "schema": "runtime-pack-quota-1",
+        "provider_id": "vendor-a-plan", "billing_pool_id": pool_id,
+        "observed_at": moment,
+        "windows": windows if windows is not None else [
+            {"name": "rolling_5h", "used_percentage": 62.5,
+             "remaining_percentage": 37.5, "resets_at": moment + 3600}],
+    }
+    return capacity.pool_from_observation(
+        resource_observation.from_provider_quota(document, horizon_s=horizon_s),
+        pool_id=pool_id, kind="independent", window="rolling", window_name="rolling_5h",
+        billing_mode="subscription", provider_id="vendor-a-plan")
+
+
+def _written_capacity(tmp_path, pools):
+    """A CAPACITY.json written by the one writer of that file, not by a test's
+    own hand — so what the reader is asked to read is the document shape the
+    pack itself vouches for."""
+    import capacity_record
+
+    record = tmp_path / "CAPACITY.json"
+    capacity_record.write(record, pools=pools, reserve=None,
+                          written_by="the coordinator", now=_PINNED_NOW)
+    return record
+
+
+def _eligibility_json(tmp_path, capsys, capacity_document, *, pool_id="vendor-a-membership"):
+    """`routing.py --eligibility` over one capacity document, at the pinned
+    moment, as the JSON a coordinator consumes. The environment flag forwards
+    this process's variable NAMES only, which is what a manifest's billing
+    safety needs to be established; without it every route reads
+    NOT_ROUTABLE_UNKNOWN regardless of capacity."""
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    status = routing._cli(["--eligibility", "--observations", str(log), "--task-class", "T",
+                           "--manifest", str(manifest_path), "--authorised-pool", pool_id,
+                           "--environment-from-current-process",
+                           "--capacity", str(capacity_document), "--now", str(_PINNED_NOW),
+                           "--json"])
+    captured = capsys.readouterr()
+    assert status == 0, "the report refused to render:\n" + captured.out + captured.err
+    return json.loads(captured.out)
+
+
+def test_a_record_the_packs_own_writer_wrote_reads_through_the_cli(tmp_path, capsys):
+    """The round trip the reader broke: `capacity_record.write` puts
+    billing_mode, provider_id and the observation on every element it writes,
+    and the eligibility CLI quarantined each of them as keys "this capacity
+    reader does not implement" — rejecting its own pack's writer. After the
+    fix the row reads the pool, its verdict is the observation's own, and no
+    quarantine sentence exists."""
+    payload = _eligibility_json(tmp_path, capsys,
+                                _written_capacity(tmp_path, [_native_pool(age_s=60)]))
+    assert payload["quarantined"] == [], "the reader quarantined its own pack's record"
+    row = payload["rows"][0]
+    assert row["pool"] is not None, "the row read its own pack's record as unreadable"
+    assert row["pool"]["freshness"] == "FRESH"
+    assert row["pool"]["remaining"] == 37.5, "the reading did not survive the reader"
+    assert row["eligible"] is True
+    assert not any("dispatch serially" in reason for reason in row["reasons"])
+
+
+def test_a_record_the_packs_own_writer_wrote_reads_in_the_process_a_coordinator_runs(tmp_path):
+    """The same round trip through the real interpreter — `run_cli` included —
+    so what is tested is the process a coordinator runs, not the in-process
+    call whose exception a test could catch by accident."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    record = _written_capacity(tmp_path, [_native_pool(age_s=60)])
+    process = subprocess.run(
+        [sys.executable, str(Path(routing.__file__).resolve()), "--eligibility",
+         "--observations", str(log), "--task-class", "T", "--manifest", str(manifest_path),
+         "--authorised-pool", "vendor-a-membership", "--environment-from-current-process",
+         "--capacity", str(record), "--now", str(_PINNED_NOW), "--json"],
+        capture_output=True, text=True, timeout=120)
+    assert process.returncode == 0, (
+        "the CLI died on its own pack's capacity record:\n" + process.stderr[-600:]
+    )
+    assert "Traceback" not in process.stderr
+    payload = json.loads(process.stdout)
+    assert payload["quarantined"] == []
+    assert payload["rows"][0]["pool"] is not None
+    assert payload["rows"][0]["pool"]["freshness"] == "FRESH"
+
+
+def test_a_source_horizon_shorter_than_the_reporting_ceiling_reads_stale(tmp_path, capsys):
+    """The coordinator's own example: an observation read with `horizon_s=60`
+    and aged 120 s is STALE at its source's horizon, while this module's
+    reporting ceiling is an hour. The reader must adopt the source's verdict —
+    and the two readers of one file must agree, or the record says one thing to
+    `capacity_record check` and another to the report a coordinator routes on."""
+    import capacity_record
+
+    record = _written_capacity(tmp_path, [_native_pool(horizon_s=60.0, age_s=120.0)])
+    checked = capacity_record.check(record, now=_PINNED_NOW)
+    assert checked.quarantined == () and checked.pools_ok == 1
+    assert checked.freshness == {"vendor-a-membership": "STALE"}, (
+        "fixture is inert: the owning reader must judge this reading STALE"
+    )
+    payload = _eligibility_json(tmp_path, capsys, record)
+    assert payload["quarantined"] == []
+    row = payload["rows"][0]
+    assert row["pool"]["freshness"] == "STALE", (
+        "a reading 120 s past a 60 s horizon read as FRESH under the generic ceiling"
+    )
+    assert row["eligible"] is False, "a STALE reading became ELIGIBLE"
+    assert any("capacity reading is STALE" in reason for reason in row["reasons"])
+
+
+def test_a_source_horizon_longer_than_the_reporting_ceiling_still_reads_fresh(tmp_path, capsys):
+    """The horizon travels WITH the reading (D33), so it also travels upward:
+    a source that vouches for two hours is not made stale by this module's own
+    one-hour ceiling. Aged 5000 s against a 7200 s horizon the reading is
+    FRESH — the generic ceiling would have refused a reading its source stands
+    behind."""
+    payload = _eligibility_json(
+        tmp_path, capsys, _written_capacity(tmp_path, [_native_pool(horizon_s=7200.0,
+                                                                    age_s=5000.0)]))
+    assert payload["quarantined"] == []
+    row = payload["rows"][0]
+    assert row["pool"]["age_seconds"] == 5000.0, "the age is no longer disclosed"
+    assert row["pool"]["freshness"] == "FRESH", (
+        "the reporting ceiling overrode the source's own horizon"
+    )
+    assert row["eligible"] is True
+    assert not any("STALE" in reason for reason in row["reasons"])
+
+
+def test_a_native_reading_with_no_horizon_is_unknown_and_advises_serially(tmp_path, capsys):
+    """A source that records no freshness horizon cannot be judged stale or
+    fresh by anyone, and the report says UNKNOWN and advises one at a time —
+    the same posture as a legacy reading it cannot age."""
+    pool = replace(_native_pool(age_s=60),
+                   observation={**_native_pool(age_s=60).observation,
+                                "freshness_horizon_s": UNKNOWN})
+    payload = _eligibility_json(tmp_path, capsys, _written_capacity(tmp_path, [pool]))
+    assert payload["quarantined"] == []
+    row = payload["rows"][0]
+    assert row["pool"]["freshness"] == UNKNOWN
+    assert row["pool"]["age_seconds"] == 60.0, "the age is no longer disclosed"
+    assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row["reasons"])
+
+
+def test_an_observation_no_window_exposes_is_unavailable_and_never_eligible(tmp_path, capsys):
+    """UNAVAILABLE is the source saying it exposes no window at all. Two
+    failures in one before the fix: the element was quarantined, and even a
+    readable one would have had its verdict erased — the pool's own `remaining`
+    never left UNKNOWN, and the UNKNOWN shortcut reads freshness UNKNOWN, which
+    does not make a row ineligible. The native verdict outranks the absent
+    figure, and no stale/unavailable/unknown reading becomes ELIGIBLE."""
+    payload = _eligibility_json(tmp_path, capsys, _written_capacity(tmp_path, [
+        _native_pool(age_s=60, windows=[{"name": "rolling_5h", "availability": "UNAVAILABLE"}]),
+    ]))
+    assert payload["quarantined"] == []
+    row = payload["rows"][0]
+    assert row["pool"]["remaining"] == UNKNOWN
+    assert row["pool"]["freshness"] == "UNAVAILABLE", (
+        "an absent remaining erased the source's own UNAVAILABLE verdict"
+    )
+    assert row["eligible"] is False, "an UNAVAILABLE reading became ELIGIBLE"
+    assert any("UNAVAILABLE" in reason for reason in row["reasons"])
+
+
+def test_a_native_reading_dated_in_the_future_is_unknown_and_cannot_be_aged(tmp_path, capsys):
+    """The legacy future rule, held for a pool that carries an observation: a
+    reading dated ahead of the question asked of it is UNKNOWN with the size of
+    the future it claims, carried by the row — the source's own reader refuses
+    to age it and so must the report."""
+    payload = _eligibility_json(tmp_path, capsys, _written_capacity(
+        tmp_path, [_native_pool(age_s=-90.0)]))
+    assert payload["quarantined"] == []
+    row = payload["rows"][0]
+    assert row["pool"]["freshness"] == UNKNOWN, "a negative age was read as FRESH"
+    assert row["pool"]["age_seconds"] is not None and row["pool"]["age_seconds"] < 0
+    assert any("observed in the future by" in reason and "cannot be aged" in reason
+               for reason in row["reasons"])
+    assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row["reasons"])
+
+
+def test_an_ordinary_legacy_pool_keeps_the_reporting_ceiling(tmp_path, capsys):
+    """A 2.5.0-shaped pool — no observation, a figure and its moment — behaves
+    exactly as before inside a record the new writer wrote: aged against the
+    reporting ceiling, STALE past an hour, FRESH inside it."""
+    stale = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
+                          observed_at=_pinned_iso(_PINNED_NOW - 5000))
+    fresh = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
+                          observed_at=_pinned_iso(_PINNED_NOW - 1000))
+    stale_row = _eligibility_json(tmp_path, capsys,
+                                  _written_capacity(tmp_path, [stale]))["rows"][0]
+    assert stale_row["pool"] is not None, (
+        "the writer puts billing_mode, provider_id and observation on every element "
+        "it serializes, so a 2.5.0-shaped figure inside a written record must still read"
+    )
+    assert stale_row["pool"]["freshness"] == "STALE"
+    assert stale_row["eligible"] is False
+    assert any("capacity reading is STALE" in reason for reason in stale_row["reasons"])
+
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh_row = _eligibility_json(fresh_dir, capsys,
+                                  _written_capacity(fresh_dir, [fresh]))["rows"][0]
+    assert fresh_row["pool"]["freshness"] == "FRESH"
+    assert fresh_row["eligible"] is True
+
+
+def test_a_malformed_observation_quarantines_its_element_and_not_its_siblings(
+        tmp_path, capsys):
+    """One broken observation in a document of three pools: the element is
+    quarantined with a sentence naming the field, the report still renders, and
+    both siblings — one native, one 2.5.0-shaped — keep their readings."""
+    from dataclasses import asdict
+
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [
+        asdict(_native_pool(age_s=60)),
+        {"pool_id": "pool-broken", "kind": "independent", "window": "rolling",
+         "remaining": 40.0, "unit": "percent of the window remaining",
+         "observed_at": _pinned_iso(_PINNED_NOW - 60),
+         "observation": {"source": "provider-quota-json", "nonsense": True}},
+        {"pool_id": "pool-plain", "remaining": 340, "unit": "requests",
+         "observed_at": _pinned_iso(_PINNED_NOW - 60)},
+    ]}), encoding="utf-8")
+    payload = _eligibility_json(tmp_path, capsys, capacity_doc)
+    sentences = payload["quarantined"]
+    assert len(sentences) == 1, "the readable siblings were quarantined too"
+    sentence = sentences[0]
+    assert "field observation of pool pool-broken" in sentence, (
+        "the quarantine did not name the field the element broke"
+    )
+    assert "Traceback" not in sentence
+    row = payload["rows"][0]
+    assert row["pool"] is not None and row["pool"]["freshness"] == "FRESH", (
+        "a native pool lost its reading beside a broken sibling"
+    )
+
+
+def test_the_new_fields_are_type_checked_and_named_in_the_quarantine(tmp_path, capsys):
+    """billing_mode, provider_id and observation are fields this reader now
+    implements, so a value of the wrong type is a sentence naming the field —
+    not the unknown-key refusal that stood in for it, and not Python's words."""
+    for field, value, found in (
+            ("billing_mode", 5, "int"), ("provider_id", [], "list"),
+            ("observation", "not-a-mapping", "str")):
+        document = tmp_path / f"capacity-{field}.json"
+        document.write_text(json.dumps({"pools": [{
+            "pool_id": "pool-a", "remaining": 100, "unit": "req",
+            "observed_at": _pinned_iso(_PINNED_NOW - 60), field: value,
+        }]}), encoding="utf-8")
+        payload = _eligibility_json(tmp_path, capsys, document)
+        (sentence,) = payload["quarantined"]
+        assert f"field {field} of pool pool-a is a {found}" in sentence, (
+            f"the wrong type in {field} was not named: {sentence}"
+        )
+        assert "declares key(s)" not in sentence
+
+
+def test_an_element_still_quarantines_a_key_no_reader_implements(tmp_path, capsys):
+    """Additive, not open: an element carrying the declared fields AND a key
+    nothing implements is quarantined for that key alone (D36) — the new fields
+    did not open the schema to whatever lands beside them."""
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [{
+        "pool_id": "vendor-a-membership", "remaining": 100, "unit": "req",
+        "observed_at": _pinned_iso(_PINNED_NOW - 60), "billing_mode": "subscription",
+        "provider_id": "vendor-a-plan", "observation": None,
+        "surprise": "a project extension this reader never implemented",
+    }]}), encoding="utf-8")
+    payload = _eligibility_json(tmp_path, capsys, capacity_doc)
+    (sentence,) = payload["quarantined"]
+    assert "declares key(s) surprise, which this capacity reader does not implement" in sentence
+    assert "billing_mode" not in sentence and "observation" not in sentence
+    assert any("was quarantined" in reason for reason in payload["rows"][0]["reasons"])
+
+
+def test_an_observation_moment_no_float_can_hold_is_quarantined_not_a_traceback(
+        tmp_path, capsys):
+    """The same rule carried to the observation's own moment: an int of 310
+    digits parses, passes the owning reader — which stores moments without
+    converting them — and would blow up as an OverflowError inside the verdict
+    a report asks for. Quarantined here as a field of the element, never
+    echoed, and the sibling native pool keeps its reading."""
+    pool = replace(_native_pool(pool_id="pool-huge-moment", age_s=60),
+                   observation={**_native_pool(pool_id="pool-huge-moment",
+                                               age_s=60).observation,
+                                "observed_at": 10 ** 309})
+    payload = _eligibility_json(
+        tmp_path, capsys,
+        _written_capacity(tmp_path, [pool, _native_pool(age_s=60)]))
+    sentences = payload["quarantined"]
+    assert len(sentences) == 1, "the readable sibling was quarantined too: " + "; ".join(sentences)
+    sentence = sentences[0]
+    assert "field observation of pool pool-huge-moment" in sentence
+    assert "cannot represent" in sentence
+    assert "0" * 40 not in sentence, "the 310-digit moment was echoed into the sentence"
+    row = payload["rows"][0]
+    assert row["pool"] is not None and row["pool"]["freshness"] == "FRESH", (
+        "a sibling native pool lost its reading beside a huge moment"
+    )
+
+
+def test_two_elements_of_one_pool_id_still_refuse_the_reading(tmp_path, capsys):
+    """The duplicate-id rule, now with two READABLE elements: one native and
+    one 2.5.0-shaped, both carrying the id the row joins. (Hand-placed, because
+    the one writer refuses duplicate ids itself.) The reading is refused as
+    ambiguous — never resolved by list order — and the row's capacity is
+    UNKNOWN, not the quarantined sentence it was when the native element could
+    not be read at all."""
+    from dataclasses import asdict
+
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [
+        asdict(_native_pool(age_s=60)),
+        {"pool_id": "vendor-a-membership", "remaining": 50, "unit": "req",
+         "observed_at": _pinned_iso(_PINNED_NOW - 60)},
+    ]}), encoding="utf-8")
+    payload = _eligibility_json(tmp_path, capsys, capacity_doc)
+    assert payload["quarantined"] == []
+    row = payload["rows"][0]
+    assert row["pool"] is None
+    assert any("capacity pools carry id vendor-a-membership; an ambiguous reading is refused"
+               in reason for reason in row["reasons"])
+    assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row["reasons"])
+    assert not any("was quarantined" in reason for reason in row["reasons"])

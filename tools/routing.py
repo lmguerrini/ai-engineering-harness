@@ -55,6 +55,7 @@ from typing import Iterable, Mapping
 import capacity
 import provider_manifest
 import qualification
+import resource_observation
 from errors import IntegrityError
 from backend_contract import TaskClassGrade
 from provider_manifest import (
@@ -1023,12 +1024,19 @@ class PoolState:
     """One capacity pool's state, as far as this report can read it.
 
     Never a dispatch decision — `capacity.gate` is the module that takes one.
-    `freshness` is computed against `capacity._STALE_READING_SECONDS`, the same
-    horizon `capacity.gate` itself ages a reading against, and is `UNKNOWN`
+    A pool that carries an observation is judged by `capacity.Pool.freshness`,
+    THE OWNER of that question: the horizon travels with the reading (D33), so
+    the verdict is about the source that made it — FRESH, STALE, UNKNOWN or
+    UNAVAILABLE — and not about this module's own ceiling. A pool without one
+    is a 2.5.0-shaped declaration and keeps the legacy rule: `freshness` is
+    computed against `capacity._STALE_READING_SECONDS`, the same horizon
+    `capacity.gate` itself ages such a reading against, and is `UNKNOWN`
     whenever either `remaining` or `observed_at` is unestablished: a number
     with no moment is not a reading (`capacity.Pool`'s own contract). A
     NEGATIVE age — a reading dated in the future — is UNKNOWN the same way:
-    a moment this side of the observation cannot be used to age it.
+    a moment this side of the observation cannot be used to age it. Freshness
+    is a statement about the READING, never about the provider's availability
+    or this configuration's qualification.
     """
 
     pool_id: str
@@ -1041,6 +1049,29 @@ class PoolState:
 
 def _pool_state(pool: "capacity.Pool", *, now: "float | None") -> PoolState:
     moment = capacity._moment(pool.observed_at) if pool.observed_at else None
+    if pool.observation is not None:
+        # THE OBSERVATION'S OWN VERDICT, DELEGATED (D33) — and asked FIRST,
+        # before the remaining/moment shortcuts below: a source whose windows
+        # are all unexposed answers UNAVAILABLE even though the pool's own
+        # `remaining` never left UNKNOWN, and a source that records no horizon
+        # answers UNKNOWN whatever the figure beside it says. Reading the
+        # shortcut first would erase the source's verdict with this module's
+        # generic one — exactly the loss of source truth this delegation exists
+        # to close. The age is still disclosed, from the pool's own moment, so
+        # a future-dated reading carries the size of the future it claims.
+        current = now if now is not None else time.time()
+        age = None if moment is None else current - moment.timestamp()
+        try:
+            freshness = pool.freshness(current)
+        except (ArithmeticError, TypeError, ValueError):
+            # A moment or horizon no float can hold is a reading this report
+            # cannot age: UNKNOWN, the same posture as an unparseable moment —
+            # never a traceback out of a report. The reader quarantines the
+            # element when IT sees such a value; this guard is for pools handed
+            # straight to the report API that no reader has judged.
+            freshness = UNKNOWN
+        return PoolState(pool_id=pool.pool_id, remaining=pool.remaining, unit=pool.unit,
+                         observed_at=pool.observed_at, age_seconds=age, freshness=freshness)
     if pool.remaining == UNKNOWN or moment is None:
         return PoolState(pool_id=pool.pool_id, remaining=pool.remaining, unit=pool.unit,
                           observed_at=pool.observed_at, age_seconds=None, freshness=UNKNOWN)
@@ -1557,6 +1588,20 @@ def eligibility_report(
             if pool_state.freshness == "STALE":
                 eligible = False
                 reasons.append("capacity reading is STALE")
+            elif pool_state.freshness == "UNAVAILABLE":
+                # The source's own verdict that it exposes no window at all
+                # (D33) — a statement about the READING, never about the
+                # provider's availability or this configuration's
+                # qualification. Before native freshness reached this report,
+                # no code could produce this value and it silently fell
+                # through to eligible; a reading that establishes nothing
+                # about quota must not become ELIGIBLE by arriving intact.
+                eligible = False
+                reasons.append(
+                    "capacity reading is UNAVAILABLE: the pool's own observation exposes no "
+                    "window, so nothing was read — a statement about the reading, not the "
+                    "provider"
+                )
             elif pool_state.freshness == UNKNOWN:
                 capacity_unknown = True
                 if pool_state.age_seconds is not None and pool_state.age_seconds < 0:
@@ -1598,14 +1643,18 @@ def eligibility_report(
     )
 
 
-#: The only keys this capacity reader implements. An element carrying more is
-#: QUARANTINED, never silently trimmed (D36: nothing is silently dropped): a
-#: project's own extension is a declaration to report, and the reader that
-#: filtered it out reported a pool while having read less than the document
-#: said. `provider_manifest` refuses an unknown key the same way, for the same
-#: reason.
+#: The only keys this capacity reader implements: exactly the fields the
+#: current `capacity.Pool` declares — which is what the pack's own writer
+#: serializes, `dataclasses.asdict(pool)` putting `billing_mode`, `provider_id`
+#: and the whole `observation` on every element it writes. An element carrying
+#: more than these is QUARANTINED, never silently trimmed (D36: nothing is
+#: silently dropped): a project's own extension is a declaration to report, and
+#: the reader that filtered it out reported a pool while having read less than
+#: the document said. `provider_manifest` refuses an unknown key the same way,
+#: for the same reason.
 _POOL_KEYS = frozenset({
-    "pool_id", "kind", "window", "remaining", "unit", "resets_at", "observed_at", "active_workers",
+    "pool_id", "kind", "window", "remaining", "unit", "resets_at", "observed_at",
+    "active_workers", "billing_mode", "provider_id", "observation",
 })
 
 
@@ -1666,7 +1715,8 @@ def _read_capacity_pool_entry(entry: object) -> "tuple[object, str | None]":
                 f"field pool_id of a pool element is a {type(raw_id).__name__}, not a string"
             )
         return None, "a pool element declares no pool_id"
-    for key in ("kind", "window", "unit", "resets_at", "observed_at"):
+    for key in ("kind", "window", "unit", "resets_at", "observed_at",
+                "billing_mode", "provider_id"):
         value = entry.get(key)
         if value is not None and not isinstance(value, str):
             return None, (
@@ -1714,6 +1764,57 @@ def _read_capacity_pool_entry(entry: object) -> "tuple[object, str | None]":
                 prefix + f"field {key} of {short} is {_bounded(value, 40)}, not one of "
                 + ", ".join(vocabulary)
             )
+    billing_mode = entry.get("billing_mode")
+    if isinstance(billing_mode, str) and billing_mode != capacity.UNKNOWN \
+            and billing_mode not in provider_manifest.BILLING_MODES:
+        # The vocabulary itself stays where it is declared (`provider_manifest`,
+        # D29): a mode nobody declared is how a metered route reads as a
+        # subscription one, and the sentence names the field rather than
+        # letting `Pool`'s own refusal collapse into the generic one below.
+        return None, (
+            prefix + f"field billing_mode of {short} is {_bounded(billing_mode, 40)}, "
+            "not " + capacity.UNKNOWN + " or one of "
+            + ", ".join(provider_manifest.BILLING_MODES)
+        )
+    observation = entry.get("observation")
+    if observation is not None:
+        # THE OWNING READER DECIDES THE SHAPE, once, here: `Pool` validates an
+        # observation through `resource_observation.from_record` itself, so this
+        # pre-flight refuses nothing `Pool` would accept — it exists so the
+        # quarantine NAMES the field instead of collapsing into the generic
+        # sentence below. Never a second parser, and never a slimmer
+        # observation: an unknown key inside the record is the owner's stated
+        # refusal, reported as this element's quarantine.
+        if not isinstance(observation, dict):
+            return None, (
+                prefix + f"field observation of {short} is a {type(observation).__name__}, "
+                "not a mapping"
+            )
+        try:
+            resource_observation.from_record(observation)
+        except Exception:
+            return None, (
+                prefix + f"field observation of {short} is not a record the observation "
+                "reader accepts; it is quarantined, never trimmed to a smaller observation"
+            )
+        # THE SAME RULE, CARRIED TO THE OBSERVATION'S OWN MOMENT AND HORIZON. An
+        # int of 310 digits parses, passes the owning reader — which stores
+        # moments without converting them — and dies as an `OverflowError`
+        # inside the freshness verdict this report later asks for. Refused
+        # HERE, as a field of the element, by the same means the `remaining`
+        # check above uses; never echoed, because a note carrying 310 digits
+        # would be the same unreadable document rendered as a diagnostic.
+        for key in ("observed_at", "freshness_horizon_s"):
+            value = observation.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                try:
+                    float(value)
+                except OverflowError:
+                    return None, (
+                        prefix + f"field observation of {short} carries a {key} this reader "
+                        "cannot represent; it is quarantined, never truncated to a smaller "
+                        "number"
+                    )
     try:
         return capacity.Pool(**entry), None
     except (TypeError, AttributeError, IntegrityError, OverflowError):
