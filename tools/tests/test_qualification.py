@@ -11,6 +11,7 @@ conclude anything.
 
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -46,6 +47,15 @@ REQUIRED_CONFIGURATION_DIMENSIONS = (
     "authentication_class",
 )
 REQUIRED_KEYED_DIMENSIONS = REQUIRED_CONFIGURATION_DIMENSIONS + ("task_class",)
+
+#: The shipped observation log, anchored to THIS FILE — three levels up is the
+#: pack root that owns `policy/` — and not to whatever directory the caller
+#: happened to invoke pytest from. Several oracles below read the pack's own
+#: history, and a caller-relative name made the same command pass in the pack
+#: root and fail everywhere else, which is a property of the caller, not of the
+#: evidence. The bytes read are the shipped bytes either way; nothing here is
+#: copied, patched or redirected.
+SHIPPED_OBSERVATIONS = Path(__file__).resolve().parents[2] / "policy" / "observations.jsonl"
 
 
 def test_the_key_is_the_nine_dimensions_this_release_promised():
@@ -163,8 +173,8 @@ def test_does_not_inherit_across_one_changed_dimension(tmp_path, dimension):
 
 def test_a_brand_new_model_in_a_confirmed_family_does_not_inherit(tmp_path):
     """The release's motivating case, against the shipped log rather than a fixture."""
-    shipped = q.qualifications_from_observations("policy/observations.jsonl")
-    priors = q.priors_from_observations("policy/observations.jsonl")
+    shipped = q.qualifications_from_observations(SHIPPED_OBSERVATIONS)
+    priors = q.priors_from_observations(SHIPPED_OBSERVATIONS)
     never_run = replace(COMPLETE, family="codex-cli", model_observed="a-model-nobody-ran")
 
     grade, prior = q.grade_for(never_run, "blind_closure_audit_cross_vendor", shipped, priors)
@@ -216,7 +226,7 @@ def test_every_shipped_observation_predating_this_release_is_prior_only():
     what "conservative migration" has to mean if it means anything.
     """
     rows = [json.loads(line) for line
-            in open("policy/observations.jsonl", encoding="utf-8") if line.strip()]
+            in open(SHIPPED_OBSERVATIONS, encoding="utf-8") if line.strip()]
     historical = [row for row in rows if row.get("recorded_at", "") < "2026-09-05"]
     assert len(historical) >= 41
     assert not any(q.identity_from_observation(row).complete for row in historical), (
@@ -399,14 +409,14 @@ def test_a_key_without_a_task_class_is_refused():
 
 def test_the_grades_are_the_packs_own_grades():
     """No duplicate semantics: this module grades with `backend_contract`'s words."""
-    log = "policy/observations.jsonl"
+    log = SHIPPED_OBSERVATIONS
     for grade in q.qualifications_from_observations(log).values():
         assert grade.grade in backend_contract.QUALIFICATION_GRADES
 
 
 def test_the_family_prior_is_the_family_keyed_derivation_itself():
     """Not a reimplementation that could drift from the routing table."""
-    log = "policy/observations.jsonl"
+    log = SHIPPED_OBSERVATIONS
     assert q.priors_from_observations(log) == backend_contract.grades_from_observations(log)
 
 
@@ -485,7 +495,7 @@ def test_a_repeated_key_is_refused_even_when_both_values_agree():
 def test_a_clean_configuration_string_is_still_read():
     """The bound in the other direction: the guard must not refuse every row."""
     assert q.identity_from_observation(_row(COMPLETE, "T", "validated")).complete
-    for line in open("policy/observations.jsonl", encoding="utf-8"):
+    for line in open(SHIPPED_OBSERVATIONS, encoding="utf-8"):
         if line.strip():
             q.identity_from_observation(json.loads(line))  # must not raise
 
