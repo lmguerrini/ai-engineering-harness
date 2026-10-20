@@ -133,6 +133,42 @@ def _bounded(text: object, limit: int = 80) -> str:
     return cleaned
 
 
+#: The bound around a repr-style echo: the ordinary header of a ranked report
+#: states the task class AS ITS OWN REPR — `'T'`, never `T` — and a bound that
+#: re-invented the quoting changed what an ordinary report said while claiming
+#: to have changed nothing. The bound therefore sits AROUND the representation,
+#: not instead of it.
+_REPR_ECHO_LIMIT = 80
+
+
+def _bounded_repr(text: object, limit: int = _REPR_ECHO_LIMIT) -> str:
+    """The repr-style echo of a value a header names — the ordinary form
+    EXACTLY as it always was, and a visibly bounded one where the value
+    outgrew it.
+
+    `repr` is already the safe rendering for a `str`: it escapes every
+    non-printable character (`\\n`, `\\x1b`, `\\u202e`, `\\u200b`, `\\xa0`), so
+    a control character or an invisible one arrives as visible escape text and
+    a newline can start no line. So where the representation is short and
+    printable it is returned UNCHANGED — `'T'`, `'a b'`, `"it's"`, `'café'`,
+    `''` — which is the original contract, not a new vocabulary. Only where it
+    is over-long, or where a non-string object's own `__repr__` emitted
+    something non-printable, does the bound apply: non-printables become
+    U+FFFD and the cut shows as `…`, so the value keeps its head and its
+    opening quote while no line outgrows `limit`. The returned string is never
+    longer than `limit` characters.
+    """
+    quoted = repr(text)
+    if len(quoted) <= limit and all(character.isprintable() for character in quoted):
+        return quoted
+    cleaned = "".join(
+        character if character.isprintable() else "�" for character in quoted
+    )
+    if len(cleaned) > limit - 2:
+        cleaned = cleaned[:limit - 3] + "…"
+    return cleaned
+
+
 #: The bound on one reason a row carries. A reason is prose this module — or a
 #: sibling module whose sentences it quotes — CALCULATED around values nobody
 #: bounded: `routability`'s own reasons embed a billing pool id a manifest may
@@ -870,10 +906,29 @@ class RouteReport:
         )
 
     def render(self) -> str:
+        # EVERY FIELD A HUMAN READS HERE crosses the same bounded vocabulary the
+        # eligibility render uses: the task class a caller named, the
+        # subject's producer/session/provider off the observation log, the chosen
+        # configuration's observed model and surface, and the reasons, considered
+        # entries and notes calculated around them — `_bounded` for an echoed
+        # value whose edges a reader must see, `_bounded_reason` for a sentence
+        # of prose. The bound is applied HERE, at the render, and nowhere else:
+        # the report's own fields, and `as_dict`, keep the exact values a
+        # machine joins on, so no fact, no count, no seat and no selection is
+        # trimmed — a ten-thousand-character producer with a forged status line
+        # inside it once rendered 10102 characters with the forged line as a
+        # line of this report's own.
+        # THE HEADER KEEPS THE ORIGINAL REPR: the
+        # task class has always been stated as its own repr — `'T'`, never `T`
+        # — so bounding it with `_bounded`'s bare-token rule changed what every
+        # ordinary report said. `_bounded_repr` keeps the representation
+        # exactly where it is short and printable (repr escapes the hostile
+        # characters itself) and bounds only what outgrows it.
         lines = [
-            f"design-audit route for {self.task_class!r}",
-            f"  subject produced by {self.subject.producer} in session {self.subject.session} "
-            f"({self.subject.provider})",
+            f"design-audit route for {_bounded_repr(self.task_class)}",
+            f"  subject produced by {_bounded(self.subject.producer)} "
+            f"in session {_bounded(self.subject.session)} "
+            f"({_bounded(self.subject.provider)})",
         ]
         for seat in self.seats:
             role = seat["role"]
@@ -884,17 +939,17 @@ class RouteReport:
                              + (" (optional)" if role.optional else ""))
             else:
                 lines.append(
-                    f"{mark} {role.name:26} {chosen.identity.model_observed} "
-                    f"[{chosen.disposition}] on {chosen.identity.surface}"
+                    f"{mark} {role.name:26} {_bounded(chosen.identity.model_observed)} "
+                    f"[{chosen.disposition}] on {_bounded(chosen.identity.surface)}"
                 )
             lines.append(f"       why this seat: {role.why}")
             for reason in seat["reasons"]:
-                lines.append(f"       {reason}")
+                lines.append(f"       {_bounded_reason(reason)}")
         if self.considered:
             lines.append("  considered and not chosen:")
             for entry in self.considered:
-                lines.append(f"    {entry}")
-        lines.extend(f"  note: {note}" for note in self.notes)
+                lines.append(f"    {_bounded_reason(entry)}")
+        lines.extend(f"  note: {_bounded_reason(note)}" for note in self.notes)
         return "\n".join(lines)
 
     def as_dict(self) -> dict:

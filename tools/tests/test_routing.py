@@ -3824,6 +3824,205 @@ def test_the_billing_line_keeps_the_owners_sentence_and_the_policy_refusal_still
     assert report.as_dict()["rows"][0]["billing_reasons"] == [_AUTHORIZED, refusal]
 
 
+# =============================================================================
+# the ranked route's own render is bounded, source or not
+# =============================================================================
+
+
+def _assert_route_render_is_bounded(rendered: str) -> None:
+    """The rendering criteria, in one place: no line a terminal cannot show, no control
+    character or invisible character it would act on, and no line the source
+    text tried to start."""
+    lines = rendered.splitlines()
+    assert all(len(line) < 600 for line in lines), (
+        next((line for line in lines if len(line) >= 600), "")[:640]
+    )
+    assert all(character == "\n" or ord(character) >= 32 for character in rendered), (
+        "a control character reached the route's human render"
+    )
+    assert chr(0x202E) not in rendered and chr(0x200B) not in rendered, (
+        "an invisible character reached the route's human render"
+    )
+
+
+def test_the_route_report_bounds_a_hostile_subject_reason_considered_and_note():
+    """A report whose subject carried a
+    ten-thousand-character producer with a newline and a forged status line
+    inside it rendered 10102 characters and preserved the injected line as a
+    line of its own. Every human field the render echoes is now bounded, with
+    the cut visible, while the report's own fields — and `as_dict` — keep the
+    exact values a machine joins on."""
+    hostile_producer = "x" * 10000 + "\nFAKE STATUS"
+    forged_note = "n" * 4000 + "\nFORGED NOTE"
+    forged_reason = "r" * 4000 + "\nINJECTED REASON"
+    forged_considered = "m" * 4000 + " for SEAT: eligible, ranked lower"
+    report = routing.RouteReport(
+        task_class="synthetic\n\x1b]0;pwned\x07",
+        subject=routing.Derivation(producer=hostile_producer, session="s" * 4000,
+                                   provider="p" * 4000),
+        seats=[{"role": Role("SEAT"), "candidate": None,
+                "reasons": [forged_reason]}],
+        considered=[forged_considered],
+        notes=[forged_note],
+    )
+    rendered = report.render()
+    assert len(rendered) < 2000, (
+        f"a report whose every field is hostile rendered to {len(rendered)} characters"
+    )
+    _assert_route_render_is_bounded(rendered)
+    lines = rendered.splitlines()
+    # NO FORGED LINE: none of the injected sentences survived as a line, and
+    # the huge fields show as bounded echoes rather than as themselves.
+    assert not any(line.startswith(("FAKE STATUS", "INJECTED REASON", "FORGED NOTE"))
+                   for line in lines), "an injected newline started a report line"
+    assert "x" * 100 not in rendered and "n" * 600 not in rendered
+    assert "r" * 600 not in rendered and "s" * 100 not in rendered
+    assert "m" * 600 not in rendered
+    # VISIBLE TRUNCATION, one per field that outgrew the bound.
+    assert sum("…" in line for line in lines) >= 4, (
+        "a bounded field was cut without showing the cut"
+    )
+    assert any(line.rstrip().endswith("…") for line in lines), (
+        "a bounded reason was cut without showing the cut"
+    )
+    # NOTHING ON THE REPORT ITSELF WAS TRIMMED, and nor was `as_dict`.
+    assert report.subject.producer == hostile_producer
+    assert report.task_class == "synthetic\n\x1b]0;pwned\x07"
+    assert report.seats[0]["reasons"] == [forged_reason]
+    payload = report.as_dict()
+    assert payload["task_class"] == "synthetic\n\x1b]0;pwned\x07"
+    assert payload["notes"] == [forged_note]
+    assert payload["considered"] == [forged_considered]
+    assert payload["seats"][0]["reasons"] == [forged_reason]
+
+
+def test_a_route_over_hostile_sources_renders_bounded_and_selects_unchanged():
+    """Real route generation, not a helper copy: a task class, a subject and
+    two candidates as hostile as an observation log can make them. The render
+    is bounded, the selection, the ranking and the exact machine identities
+    are the ones the evidence chose, and the considered entry keeps its fact
+    while its echo is bounded."""
+    hostile_class = "T\n\x1b]0;pwned\x07 INDEPENDENT_FALSIFIER"
+    subject = Derivation(producer="p" * 9000 + "\nSUBJECT LINE FORGE", session="s1",
+                         provider="vendor-a")
+    winner = _candidate(identity=replace(IDENTITY, model_observed="m" * 9000,
+                                         surface="a-surface\n\x1b[31mred\x1b[0m"),
+                        task_class=hostile_class, producer="w1", provider="vendor-b",
+                        validated=4)
+    loser = _candidate(identity=replace(IDENTITY, model_observed="model-lower‮"),
+                       task_class=hostile_class, producer="w2", provider="vendor-c",
+                       validated=1)
+    report = design_audit_route([winner, loser], task_class=hostile_class, subject=subject,
+                                roles=(Role("SEAT"),))
+    # THE ROUTE ITSELF IS UNCHANGED: same seat filled, same identity, same
+    # fact carried in `considered`.
+    assert report.complete
+    assert report.seats[0]["candidate"].identity.model_observed == "m" * 9000
+    assert any("ranked lower" in entry for entry in report.considered)
+    rendered = report.render()
+    _assert_route_render_is_bounded(rendered)
+    lines = rendered.splitlines()
+    assert not any(line.startswith(("INDEPENDENT_FALSIFIER", "SUBJECT LINE FORGE"))
+                   for line in lines), "an injected newline started a report line"
+    assert "m" * 9000 not in rendered, "the machine identity printed in full to a human"
+    assert any("…" in line for line in lines), "the truncation was not visible"
+    # The bounded echo still names what it echoes, so the source fact is not
+    # dropped — the head of the model survives the cut.
+    assert any("m" * 70 in line for line in lines), (
+        "the bounded seat line lost the head of the model it echoes"
+    )
+    payload = report.as_dict()
+    assert payload["seats"][0]["chosen"]["model_observed"] == "m" * 9000
+    assert payload["seats"][0]["chosen"]["surface"] == "a-surface\n\x1b[31mred\x1b[0m"
+    assert payload["task_class"] == hostile_class
+
+
+#: The ordinary route's whole render, pinned: the control beside the bounds.
+#: An ordinary task class, subject and candidate render exactly as they always
+#: did — the task class AS ITS OWN REPR (`'T'`, the original contract, not the
+#: bare `T` the first round's bound produced), the same reason sentences, the
+#: same note — so a bound only ever becomes visible where a field outgrew it.
+_ORDINARY_ROUTE_RENDER = (
+    "design-audit route for 'T'\n"
+    "  subject produced by the-implementer in session the-session (vendor-a)\n"
+    "   SEAT                       a-model [QUALIFIED] on a-surface\n"
+    "       why this seat: \n"
+    "       chosen on its own evidence at 'T': confirmed on 2 observation(s) "
+    "(2 validated, 0 contradicted)\n"
+    "  note: ranked on per-configuration evidence at this task class only. "
+    "No generation, priority, context window or family history entered the order"
+)
+
+
+def test_an_ordinary_route_renders_exactly_as_it_always_did():
+    report = design_audit_route([_candidate(producer="w1", provider="vendor-b")],
+                                task_class="T", subject=SUBJECT, roles=(Role("SEAT"),))
+    assert report.render() == _ORDINARY_ROUTE_RENDER, report.render()
+
+
+#: The header's ORIGINAL contract, stated as literals: the task class was
+#: echoed as its own `repr` — `{self.task_class!r}` — so an ordinary class
+#: arrived quoted, whitespace stayed INSIDE the quotes, a quote flipped the
+#: quote character by repr's own rule, printable Unicode (accented or not)
+#: rendered raw, and a control or invisible character arrived as visible
+#: escape text, never as a live character. None of these is computed from the
+#: render or its helpers; each is what plain `repr` has always produced.
+_ORDINARY_HEADER_CASES = (
+    ("T", "design-audit route for 'T'"),
+    ("a b", "design-audit route for 'a b'"),
+    ("it's", "design-audit route for \"it's\""),
+    ('say "hi"', "design-audit route for 'say \"hi\"'"),
+    ("café", "design-audit route for 'café'"),
+    ("東京", "design-audit route for '東京'"),
+    ("", "design-audit route for ''"),
+    ("synthetic\n\x1b]0;pwned\x07",
+     "design-audit route for 'synthetic\\n\\x1b]0;pwned\\x07'"),
+    (chr(0x202E), "design-audit route for '\\u202e'"),
+    (chr(0x200B), "design-audit route for '\\u200b'"),
+)
+
+
+@pytest.mark.parametrize("task_class, expected_header", _ORDINARY_HEADER_CASES)
+def test_the_ordinary_header_keeps_the_original_repr(task_class, expected_header):
+    """The route header preserves repr. A blanket quoting rule used its own
+    vocabulary and left a clean short token bare, so `design-audit route for T`
+    replaced the original `design-audit route for 'T'` — a regression its own
+    test literal mirrored. The header states the class as its own repr again,
+    and because `repr` escapes every non-printable itself, the hostile
+    spellings stay safe without a second vocabulary."""
+    header = routing.RouteReport(
+        task_class=task_class, subject=Derivation()).render().splitlines()[0]
+    assert header == expected_header, header
+
+
+def test_the_coordinators_baseline_control_holds_word_for_word():
+    """The exact original-versus-candidate comparison this round was opened
+    for, re-executed as a control: an ordinary report's first line names the
+    task class as its repr."""
+    assert routing.RouteReport(
+        task_class='T', subject=Derivation()).render().splitlines()[0] == (
+        "design-audit route for 'T'")
+
+
+def test_an_overlong_task_class_header_is_bounded_and_visibly_cut():
+    """The original repr carried no bound, so a ten-thousand-character task
+    class made a ten-thousand-character header line. The representation is
+    kept where it is short; where it outgrows the bound the cut is VISIBLE,
+    no forged line, control character or invisible character survives, and
+    nothing on the report itself — or in `as_dict` — is trimmed."""
+    hostile_class = "x" * 10000 + "\nFAKE STATUS"
+    report = routing.RouteReport(task_class=hostile_class, subject=Derivation())
+    rendered = report.render()
+    _assert_route_render_is_bounded(rendered)
+    header = rendered.splitlines()[0]
+    assert header.startswith("design-audit route for '"), header
+    assert header.endswith("…"), "the cut in the header was not visible"
+    assert "FAKE STATUS" not in header, "a forged status line reached the header"
+    assert "x" * 100 not in header, "the header was not bounded"
+    assert report.task_class == hostile_class
+    assert report.as_dict()["task_class"] == hostile_class
+
+
 def test_the_billing_line_is_bounded_while_the_machine_ids_stay_exact(tmp_path):
     """A 10005-character billing pool id on an ESTABLISHED route under CRITICAL:
     the line a human reads is bounded with the cut visible, the explanation
