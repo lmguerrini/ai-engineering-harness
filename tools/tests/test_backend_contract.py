@@ -460,3 +460,195 @@ def test_the_pool_an_observation_came_from_is_carried_and_never_graded_on(tmp_pa
 def test_an_observation_with_no_pool_records_that_it_did_not_say(tmp_path):
     grade = grades_from_observations(_log(tmp_path, [_row()]))[("some-cli", "review")]
     assert grade.pools == ("UNKNOWN",)
+
+
+# --- a record ends at a line feed, and at nothing else --------------------------
+#
+# `grades_from_observations` read its log with `str.splitlines()`, which cuts
+# one physical line at a literal U+2028/U+2029 inside a JSON string — so the
+# same log the per-configuration reader grades `confirmed` was refused HERE as
+# *unterminated*, and `qualification.priors_from_observations` (this derivation,
+# by the name that says what it may be used for) died on the interpreter's
+# JSONDecodeError. The owner of the family-keyed derivation now reads by the
+# line rule every other owner states. Every test in this section goes through
+# the public derivation, because the defect was in what the reader did with
+# the file, not in what a splitter returned.
+
+
+#: Built with `chr()` so the code point cannot be silently stripped from this
+#: file the way a pasted literal can be: the fixture must carry the real thing.
+LINE_SEPARATOR = chr(0x2028)
+PARAGRAPH_SEPARATOR = chr(0x2029)
+
+
+def _raw_log(tmp_path, text, name="observations.jsonl"):
+    """A log written as exact bytes, so a test states where its lines are."""
+    path = tmp_path / name
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+@pytest.mark.parametrize("separator", [LINE_SEPARATOR, PARAGRAPH_SEPARATOR],
+                         ids=["line-separator-U+2028", "paragraph-separator-U+2029"])
+@pytest.mark.parametrize("escaped", [False, True], ids=["literal", "escaped"])
+def test_a_unicode_separator_inside_a_string_is_not_a_record_delimiter(
+        tmp_path, separator, escaped):
+    """The reproduced residual. Two valid observations on two physical LF
+    lines, each carrying a separator inside `detail`, were refused as
+    *unterminated* JSON — because this derivation split each physical line at
+    the separator. A separator inside a JSON string is content, and both
+    spellings of it — the literal code point and the `\\u2028` escape — are one
+    record that grades exactly as it always did."""
+    import json
+
+    rows = [_row(detail=f"synthetic before{separator}after")] * 2
+    path = _raw_log(tmp_path, "\n".join(
+        json.dumps(row, ensure_ascii=escaped) for row in rows) + "\n")
+
+    # The file IS valid JSON Lines: each physical LF line parses on its own.
+    physical = [line for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
+    assert len(physical) == 2
+    assert all(json.loads(line)["detail"] == f"synthetic before{separator}after"
+               for line in physical)
+
+    grade = grades_from_observations(path)[("some-cli", "review")]
+    assert grade.grade == "confirmed"
+    assert grade.observations == 2 and grade.validated == 2, (
+        "a physical record was lost or merged on its way to the grade"
+    )
+
+
+def test_a_contradiction_carrying_a_separator_does_not_vanish(tmp_path):
+    """The control on the repair itself. A reader that "fixed" the boundary by
+    dropping every line whose content carries a separator would make this
+    contradiction disappear and grade the family `confirmed` on the two
+    validations that remained. Adverse evidence is not averaged away, and it
+    is not dropped either — on this derivation any more than on the
+    per-configuration one."""
+    import json
+
+    rows = [
+        _row(detail=f"first{LINE_SEPARATOR}record"),
+        _row(detail=f"second{PARAGRAPH_SEPARATOR}record"),
+        _row(outcome="contradicted", detail=f"adverse{LINE_SEPARATOR}record"),
+    ]
+    grade = grades_from_observations(_raw_log(tmp_path, "\n".join(
+        json.dumps(row, ensure_ascii=False) for row in rows) + "\n"))[("some-cli", "review")]
+    assert grade.grade == "contradicted"
+    assert grade.contradicted == 1 and grade.validated == 2, (
+        "the adverse record did not reach the grade with the favourable ones"
+    )
+
+
+def test_crlf_and_blank_lines_are_still_accepted(tmp_path):
+    """The tolerance the reader already had, kept: a CRLF spelling ends the
+    record as well as a bare LF does, and a line with no content is not a
+    record — separators in the content notwithstanding."""
+    import json
+
+    row = json.dumps(_row(detail=f"synthetic{LINE_SEPARATOR}detail"), ensure_ascii=False)
+    crlf = _raw_log(tmp_path, "\r\n\r\n" + "\r\n".join([row, row]) + "\r\n", "crlf.jsonl")
+    grade = grades_from_observations(crlf)[("some-cli", "review")]
+    assert grade.grade == "confirmed" and grade.observations == 2
+
+    blank = _raw_log(tmp_path, "\n\n\n".join([row, row]) + "\n\n", "blank.jsonl")
+    grade = grades_from_observations(blank)[("some-cli", "review")]
+    assert grade.grade == "confirmed" and grade.observations == 2, (
+        "a blank line was counted as a record, or a real one was swallowed by it"
+    )
+
+
+def test_bare_cr_record_separators_load_as_records(tmp_path):
+    """THE LOADING CONVENTION, PINNED. `Path.read_text` translates CR and CRLF
+    to LF before any line rule runs, so a file whose records are separated by
+    a bare CR is read exactly as an LF file is — and always was. An earlier
+    revision of the reader's doc claimed such a file was refused; an
+    independent read of a real CR-separated file on disk disagreed, and this
+    pins the actual behaviour so no future "repair" breaks a log the loader
+    has always accepted. Nothing here enforces a raw byte delimiter."""
+    import json
+
+    rows = [_row(detail=f"synthetic{LINE_SEPARATOR}detail")] * 2
+    path = _raw_log(tmp_path, "\r".join(json.dumps(row) for row in rows) + "\r",
+                    "bare-cr.jsonl")
+    raw = path.read_bytes()
+    assert b"\r" in raw and b"\n" not in raw, "the fixture must actually be CR-separated"
+    grade = grades_from_observations(path)[("some-cli", "review")]
+    assert grade.grade == "confirmed" and grade.observations == 2
+
+
+def test_an_empty_or_blank_log_grades_nothing(tmp_path):
+    """An empty log is a valid log that says nothing, not a refusal."""
+    assert grades_from_observations(_raw_log(tmp_path, "", "empty.jsonl")) == {}
+    assert grades_from_observations(_raw_log(tmp_path, "\n\n\r\n", "blank.jsonl")) == {}
+
+
+def test_malformed_json_is_refused_at_its_actual_physical_line(tmp_path):
+    """The refusal names the physical line — and in this module's own error,
+    not the interpreter's `JSONDecodeError`, which says nothing about where
+    the log is broken. Line 1 is a valid record carrying a literal separator;
+    line 2 is blank; line 3 is an unterminated object. The refusal names
+    line 3, and no line is repaired, skipped or renumbered to get there."""
+    import json
+
+    good = json.dumps(_row(detail=f"synthetic{LINE_SEPARATOR}detail"), ensure_ascii=False)
+    broken = json.dumps(_row())[:-1]
+    path = _raw_log(tmp_path, f"{good}\n\n{broken}\n")
+    with pytest.raises(BackendContractError) as caught:
+        grades_from_observations(path)
+    assert "line 3 is not readable as an observation" in str(caught.value), (
+        "the refusal must name the physical line, and only the physical line"
+    )
+
+
+#: The payload, and the bounded type name the refusal may state instead of it.
+NONOBJECT_RECORDS = [
+    ("[]", "list"),
+    ("null", "NoneType"),
+    ("4", "int"),
+    ('"a string"', "str"),
+    ("true", "bool"),
+]
+
+
+@pytest.mark.parametrize("blank", [False, True],
+                         ids=["at-line-2", "at-line-3-after-a-blank"])
+@pytest.mark.parametrize("payload, kind", NONOBJECT_RECORDS,
+                         ids=["array", "null", "number", "string", "boolean"])
+def test_a_parsed_nonobject_record_is_refused_in_this_modules_own_error(
+        tmp_path, payload, kind, blank):
+    """`[]`, `null` and `4` each parsed cleanly and reached
+    `row.get(...)`, which died with the interpreter's own words
+    (`'list' object has no attribute 'get'`) — the exact failure shape the
+    outcome and basis fields already refuse loudly. The owning reader refuses
+    a non-object record itself: never coerced toward the nearest mapping,
+    never skipped so the remaining rows grade without it, and never echoed —
+    the sentence names the physical line and the bounded TYPE."""
+    import json
+
+    good = json.dumps(_row(detail=f"synthetic{LINE_SEPARATOR}detail"), ensure_ascii=False)
+    path = _raw_log(tmp_path, good + "\n" + ("\n" if blank else "") + payload + "\n")
+    with pytest.raises(BackendContractError) as caught:
+        grades_from_observations(path)
+    assert str(caught.value) == (
+        f"{path} line {3 if blank else 2} is a {kind}, not an object"), (
+        "the refusal names the physical line and the bounded type, and nothing else"
+    )
+
+
+def test_the_cli_refuses_a_nonobject_log_without_a_traceback(tmp_path, capsys):
+    """A coordinator running the derivation reads one sentence naming the line
+    and the type — not `'list' object has no attribute 'get'`, and not a
+    traceback."""
+    import backend_contract
+    import json
+
+    path = _raw_log(tmp_path, json.dumps(_row()) + "\n\n[1, 2, 3]\n")
+    status = backend_contract._cli([str(path)])
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "line 3 is a list, not an object" in captured.err
+    assert "has no attribute" not in captured.err
+    assert "Traceback" not in captured.err
+    assert captured.err.count("\n") == 1, "the refusal is one sentence, not a traceback"
+

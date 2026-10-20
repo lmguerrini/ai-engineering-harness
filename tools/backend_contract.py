@@ -332,6 +332,48 @@ def parse_configuration(text: str) -> BackendIdentity:
     )
 
 
+def _physical_lines(text: str):
+    """Yield ``(number, line)`` for the physical lines of a JSON Lines log.
+
+    A record ends at a LINE FEED, and that is the whole rule: the text is
+    split at every ``"\\n"`` and numbered from 1, a CR left at the end of a
+    line is stripped, and a line with no content is skipped by the caller.
+    Nothing else is a record boundary. This is the same rule
+    ``qualification._physical_lines`` states for the per-configuration reader
+    and ``sterile._physical_config_lines`` for Git configuration — stated here
+    by this owner rather than imported, because `qualification` imports this
+    module and not the other way round, and because each owner of a
+    line-oriented file says where its own lines end.
+
+    ``str.splitlines`` was used by this derivation and it splits on more than
+    line feeds: a literal U+2028 LINE SEPARATOR or U+2029 PARAGRAPH SEPARATOR
+    inside a JSON string cut one physical line into fragments, so a record
+    ``json.loads`` reads correctly on its own line was refused here as
+    *unterminated* — and ``qualification.priors_from_observations``, which IS
+    this derivation called by the name that says what it may be used for,
+    died on the interpreter's ``JSONDecodeError`` over a log the
+    per-configuration reader had just graded ``confirmed``. A separator inside
+    a string is CONTENT: JSON permits any unescaped code point above the
+    control range, and the record it belongs to does not end until the line
+    feed.
+
+    THE TEXT IS LOADED AS TEXT, NEVER SPLIT AS BYTES. Every caller hands this
+    helper ``Path.read_text``, whose universal-newline translation normalises
+    CR and CRLF spellings to LF *before* the split runs — so a file whose
+    records are separated by a bare CR arrives already separated and is read
+    exactly as an LF or CRLF file is. This helper does not, and does not claim
+    to, enforce a raw byte delimiter: it says where a record ends in the text
+    it was given, which is at a line feed and at nothing else. The trailing-CR
+    strip above is the same tolerance kept for text that reaches this helper
+    by some other route, and is unreachable after ``read_text``.
+    """
+    physical = text.split("\n")
+    for number, line in enumerate(physical, start=1):
+        if number < len(physical) and line.endswith("\r"):
+            line = line[:-1]
+        yield number, line
+
+
 def grades_from_observations(source: str | Path) -> dict[tuple[str, str], TaskClassGrade]:
     """Derive per-(family, task class) grades from the observation log.
 
@@ -345,13 +387,42 @@ def grades_from_observations(source: str | Path) -> dict[tuple[str, str], TaskCl
     never started and nothing was learned about capability; two or more
     validations grade `confirmed`; one grades `provisional`; none grades
     `unprobed`.
+
+    The log is read one record per line feed (`_physical_lines`): a separator
+    inside a JSON string is content, not a boundary. A line that parses to
+    something other than an object — an array, `null`, a number, a string, a
+    boolean — is refused in this module's own error, naming the physical line
+    and the type and nothing of the payload.
     """
     counts: dict[tuple[str, str], dict[str, int]] = {}
     pools: dict[tuple[str, str], set[str]] = {}
-    for line in Path(source).read_text(encoding="utf-8").splitlines():
+    for number, line in _physical_lines(Path(source).read_text(encoding="utf-8")):
         if not line.strip():
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            # The owner's own refusal, not the interpreter's: a line that does
+            # not parse reached callers of `priors_from_observations` as a raw
+            # `JSONDecodeError`, which says nothing a coordinator can act on
+            # and nothing about WHERE the log is broken. The physical line is
+            # named, and the parser's own words ride along beside it.
+            raise BackendContractError(
+                f"{source} line {number} is not readable as an observation: {exc}"
+            ) from exc
+        # A PARSED NON-OBJECT IS NOT AN OBSERVATION. `[]`, `null` and `4` each
+        # parsed cleanly and reached `row.get(...)` below, which died with the
+        # interpreter's own words (`'list' object has no attribute 'get'`) —
+        # and that is the failure shape this pack refuses everywhere else a
+        # record is read: an unrecognised value must not become a traceback,
+        # must not be coerced into the nearest mapping, must not be skipped so
+        # the remaining rows grade without it, and must not be echoed back at
+        # the caller. Refused HERE, at the owning reader, so
+        # `qualification.priors_from_observations` propagates its owner's
+        # error unchanged rather than translating it.
+        if not isinstance(row, dict):
+            raise BackendContractError(
+                f"{source} line {number} is a {type(row).__name__}, not an object")
         identity = parse_configuration(row.get("configuration", ""))
         key = (identity.family, row.get("task_class", UNKNOWN))
         bucket = counts.setdefault(

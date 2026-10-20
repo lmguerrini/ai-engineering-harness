@@ -418,19 +418,74 @@ def qualification_key(identity: ConfigurationIdentity, task_class: str) -> tuple
     return identity.key(task_class)
 
 
+def _physical_lines(text: str):
+    """Yield ``(number, line)`` for the physical lines of a JSON Lines log.
+
+    A JSON Lines record ends at a LINE FEED, and that is the whole rule: a file
+    is ``len(text.split("\\n"))`` physical lines, with a CR left at the end of
+    a line stripped and a line with no content skipped by the caller. Nothing
+    else is a record boundary.
+
+    ``str.splitlines`` was used here and it splits on more than line feeds — a
+    literal U+2028 LINE SEPARATOR or U+2029 PARAGRAPH SEPARATOR inside a JSON
+    string cut one physical line into fragments, and a record that
+    ``json.loads`` reads correctly on its own line was refused as *unterminated*
+    (or, in a reader that only looks at fragments, misreported as a second
+    nonobject record). A separator inside a string is CONTENT: JSON permits any
+    unescaped code point above the control range, and the record it belongs to
+    does not end until the line feed. The same physical-line rule
+    ``sterile._physical_config_lines`` states for Git configuration holds here,
+    for the same reason — the writer of the byte stream, not the Unicode
+    character set, says where a line ends. ``backend_contract._physical_lines``
+    states it too, for the family-keyed derivation over this same log.
+
+    THE TEXT IS LOADED AS TEXT, NEVER SPLIT AS BYTES. This helper is always
+    handed the result of ``Path.read_text``, whose universal-newline
+    translation normalises CR and CRLF spellings to LF *before* the split
+    runs — so a file whose records are separated by a bare CR arrives here
+    ALREADY SEPARATED and is read exactly as an LF or CRLF file is. An earlier
+    revision of this doc claimed a bare-CR file was refused with the record;
+    an independent read of a real CR-separated file on disk found the loader
+    had been accepting it all along, and the claim said more than any code
+    here does. This helper does not enforce a raw byte delimiter and does not
+    claim to: it says where a record ends in the text it was given, which is
+    at a line feed and at nothing else. The trailing-CR strip above is a
+    tolerance kept for text that reaches this helper by some other route, and
+    is unreachable after ``read_text``.
+    """
+    physical = text.split("\n")
+    for number, line in enumerate(physical, start=1):
+        if number < len(physical) and line.endswith("\r"):
+            line = line[:-1]
+        yield number, line
+
+
 def _read_rows(source: str | Path) -> list[dict]:
     rows = []
-    for number, line in enumerate(
-        Path(source).read_text(encoding="utf-8").splitlines(), start=1
-    ):
+    for number, line in _physical_lines(Path(source).read_text(encoding="utf-8")):
         if not line.strip():
             continue
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except ValueError as exc:
             raise QualificationError(
                 f"{source} line {number} is not readable as an observation: {exc}"
             ) from exc
+        # A PARSED NON-OBJECT IS NOT AN OBSERVATION. `[]`, `null` and `4` each
+        # parsed cleanly and reached `identity_from_observation`, which died on
+        # `row.get(...)` with the interpreter's own words (`'list' object has
+        # no attribute 'get'`) instead of a refusal a coordinator can read —
+        # the same failure shape the outcome and basis fields already refuse
+        # loudly. A record that is not an object is refused HERE, at the owning
+        # reader, in this module's own error: never coerced into the nearest
+        # mapping, never skipped so the remaining rows grade without it, never
+        # downgraded to prior evidence, and never echoed — the refusal names
+        # the physical line and the bounded TYPE, because a payload this
+        # reader refused is not content it will hand back.
+        if not isinstance(row, dict):
+            raise QualificationError(
+                f"{source} line {number} is a {type(row).__name__}, not an object")
+        rows.append(row)
     return rows
 
 

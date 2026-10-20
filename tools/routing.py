@@ -1454,12 +1454,20 @@ def _refuse_non_object_observation_lines(source: "str") -> None:
     from pathlib import Path as _Path
 
     try:
-        lines = _Path(source).read_text(encoding="utf-8").splitlines()
+        text = _Path(source).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         # An unreadable log gets `qualification`'s own refusal, which is a
         # sentence; this pre-read exists only for what it would misreport.
         return
-    for number, line in enumerate(lines, start=1):
+    # THE OWNING READER'S OWN LINE RULE, not a second one. This pre-read and
+    # `qualification._read_rows` must agree about where a record ends, and
+    # `str.splitlines` disagreed with both: it cut one physical line at a
+    # literal U+2028/U+2029 inside a JSON string, so a fragment of the string's
+    # content — a number, a quoted word — reached this loop as though it were a
+    # record of its own and was refused as "a int, not an object". One boundary,
+    # taken from the module that owns the log: a record ends at a line feed,
+    # with CRLF and blank lines tolerated exactly as before.
+    for number, line in qualification._physical_lines(text):
         if not line.strip():
             continue
         try:

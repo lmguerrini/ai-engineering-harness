@@ -4099,3 +4099,86 @@ def test_the_cli_billing_line_carries_the_authorized_sentence(tmp_path):
     assert any(line.lstrip().startswith("reason:")
                and "not established by a dispatch" in line
                for line in process.stdout.splitlines())
+
+
+# --- a record ends at a line feed: the pre-read and the owner agree ------------
+#
+# The pre-read that refuses nonobject lines split the log with
+# `str.splitlines()`, which cuts one physical line at a literal U+2028 or
+# U+2029 inside a JSON string — so content of a string arrived as a "record"
+# and was refused in this module's words for a line the file never wrote. Every
+# test here reads the log through the public report, because the defect was in
+# what the reader did with the file, not in what a splitter returned.
+
+
+#: Built with `chr()` so the code point cannot be silently stripped from this
+#: file the way a pasted literal can be: the fixture must carry the real thing.
+LINE_SEPARATOR = chr(0x2028)
+PARAGRAPH_SEPARATOR = chr(0x2029)
+
+
+def _confirmed_row(detail="fixture"):
+    """The `_confirmed_log` row with the `detail` stated, so a fixture can put
+    a separator inside the string a writer is allowed to carry one in."""
+    return {"configuration": _confirmed_configuration(),
+            "task_class": "T", "outcome": "validated", "qualification_basis": "field",
+            "detail": detail}
+
+
+@pytest.mark.parametrize("separator", [LINE_SEPARATOR, PARAGRAPH_SEPARATOR],
+                         ids=["line-separator-U+2028", "paragraph-separator-U+2029"])
+def test_string_content_between_unicode_separators_is_not_a_nonobject_record(
+        tmp_path, capsys, separator):
+    """The reproduced misdiagnosis. A detail carrying `U+2028 123 U+2028` was
+    cut at both separators by the pre-read, and the middle fragment — the
+    number 123, content of a string — arrived as a record of its own and was
+    refused as "observation line 2 is a int, not an object". A record ends at a
+    line feed; the number is inside a string, and the report must render over
+    the two real records the file holds."""
+    log = tmp_path / "observations.jsonl"
+    log.write_text("\n".join(json.dumps(
+        _confirmed_row(f"synthetic before{separator}123{separator}after"),
+        ensure_ascii=False) for _ in range(2)) + "\n", encoding="utf-8")
+
+    report = routing.eligibility_report(str(log), task_class="T")
+    assert [row.grade for row in report.rows] == ["confirmed"], (
+        "the two physical records did not reach the report as one configuration"
+    )
+    assert report.rows[0].observations == 2
+
+    status = routing._cli(["--eligibility", "--observations", str(log),
+                           "--task-class", "T", "--json"])
+    captured = capsys.readouterr()
+    assert status == 0, captured.err
+    assert "is a int, not an object" not in captured.err
+    assert "is a int" not in captured.err
+
+
+def test_a_nonobject_record_at_physical_line_2_is_still_refused(tmp_path):
+    """The refusal the pre-read exists for, kept and correctly numbered. Line 1
+    is a valid record carrying a literal separator in its detail; line 2 is a
+    list. The refusal names physical line 2 — which is only the right number
+    once line 1 stops being split into three."""
+    log = tmp_path / "observations.jsonl"
+    log.write_text(
+        json.dumps(_confirmed_row(f"synthetic{LINE_SEPARATOR}detail"), ensure_ascii=False)
+        + "\n[1, 2, 3]\n", encoding="utf-8")
+    with pytest.raises(routing.RoutingError) as caught:
+        routing.eligibility_report(str(log), task_class="T")
+    assert "observation line 2 is a list, not an object" in str(caught.value)
+
+
+def test_crlf_and_blank_lines_are_accepted_by_the_preread(tmp_path):
+    """The tolerance the pre-read already had, kept: a CRLF spelling ends the
+    record, a line with no content is not one, and neither is a refusal — the
+    report still renders the records the file holds."""
+    log = tmp_path / "observations.jsonl"
+    row = json.dumps(_confirmed_row(f"synthetic{PARAGRAPH_SEPARATOR}detail"),
+                     ensure_ascii=False)
+    log.write_text("\r\n\r\n" + "\r\n".join([row, row]) + "\r\n", encoding="utf-8")
+
+    report = routing.eligibility_report(str(log), task_class="T")
+    assert [row.grade for row in report.rows] == ["confirmed"]
+    assert report.rows[0].observations == 2, (
+        "a CRLF or blank line was counted as a record, or a real one was lost"
+    )
