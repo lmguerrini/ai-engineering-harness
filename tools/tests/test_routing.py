@@ -3633,3 +3633,270 @@ def test_the_cli_counts_a_quarantine_that_no_row_joins(tmp_path, capsys):
     assert payload["rows"] == []
     assert len(payload["quarantined"]) == 1
     assert "pool broken could not be read" in payload["quarantined"][0]
+
+
+# =============================================================================
+# the billing line explains the billing verdict
+# with billing evidence, never with whichever general reason sits first
+#
+# `reasons` leads with the eligibility predicate's own sentences, so the render
+# quoting `reasons[0]` after the disposition printed a CRITICAL row's
+# availability refusal on a `billing: ROUTABLE` line while the authorized
+# subscription sentence — separately sourced from the owner `routability` and
+# the policy join — sat later in the same tuple. Every test below pins the
+# provenance of that one line.
+# =============================================================================
+
+
+def _billing_line(rendered: str) -> str:
+    """The one `billing:` line of a render, alone — so an assertion on it
+    cannot pass because the same sentence appeared on some other line."""
+    lines = [line for line in rendered.splitlines() if line.lstrip().startswith("billing:")]
+    assert len(lines) == 1, f"expected exactly one billing line, found {len(lines)}"
+    return lines[0]
+
+
+_AUTHORIZED = ("vendor-a-plan: subscription route to 'vendor-a-membership' is authorised, "
+               "credentialed and carries no metered fallback")
+
+
+def test_the_billing_line_of_a_critical_row_carries_the_billing_evidence(tmp_path):
+    """The finding itself: a CRITICAL row over a fully authorized, credentialed
+    subscription route is refused — availability is UNKNOWN in every report —
+    and its billing line must explain the ROUTABLE verdict with the authorized
+    subscription sentence, not with the availability refusal that happens to
+    sit first among the row's general reasons."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=CRITICAL, manifests=[manifest], capacity_pools=[_fresh_pool()],
+        authorised_pools=["vendor-a-membership"], environment={})
+    row = report.rows[0]
+    assert row.routability == provider_manifest.ROUTABLE, "fixture is inert: the route must be established"
+    assert row.eligible is False, "fixture is inert: a CRITICAL row is never eligible from a report"
+    # The verdict and its reasons are unchanged: availability still refuses the
+    # row, first among the general reasons, and the authorized sentence is there.
+    assert row.reasons[0].startswith("availability at this configuration is not established")
+    assert _AUTHORIZED in row.reasons
+    # THE LINE: billing evidence beside the billing verdict.
+    line = _billing_line(report.render())
+    assert line == f"    billing: {provider_manifest.ROUTABLE} — {_AUTHORIZED}"
+    assert "not established by a dispatch" not in line, (
+        "the billing line explained a billing verdict with the availability refusal"
+    )
+    # The availability refusal still renders, on its own reason line.
+    assert any(rendered_line.lstrip().startswith("reason:")
+               and "not established by a dispatch" in rendered_line
+               for rendered_line in report.render().splitlines())
+    # Structured provenance and exact machine identity.
+    assert row.billing_reasons[0] == _AUTHORIZED
+    payload = report.as_dict()
+    assert payload["rows"][0]["billing_reasons"][0] == _AUTHORIZED
+    assert payload["rows"][0]["billing_pool_id"] == "vendor-a-membership"
+    assert payload["rows"][0]["routability"] == provider_manifest.ROUTABLE
+
+
+def test_the_billing_line_of_an_eligible_routine_row_keeps_the_authorized_sentence(tmp_path):
+    """The control that worked only by accident: an eligible ROUTINE row has no
+    predicate refusal, so reasons[0] happened to be the authorized sentence.
+    Provenance now says so on purpose, and the sentence is unchanged."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[_fresh_pool()],
+        authorised_pools=["vendor-a-membership"], environment={})
+    assert report.rows[0].eligible is True, "fixture is inert: the routine row must be eligible"
+    assert _billing_line(report.render()) == f"    billing: {provider_manifest.ROUTABLE} — {_AUTHORIZED}"
+    assert report.rows[0].billing_reasons == (_AUTHORIZED,)
+
+
+@pytest.mark.parametrize("purpose", routing.PURPOSES)
+def test_the_billing_line_names_the_owners_refusal_not_the_predicates_restatement(
+        tmp_path, purpose):
+    """An unauthorized subscription route: `routability`'s own sentence names
+    what is missing (authorised_by, the pool), while the predicate's restatement
+    (`billing safety refuses this route: …`) only repeats the disposition word.
+    The line carries the owner's sentence; the restatement stays a reason."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest(billing_overrides={"authorised_by": None})
+    report = routing.eligibility_report(log, task_class="T", purpose=purpose,
+                                        manifests=[manifest], environment={})
+    row = report.rows[0]
+    assert row.routability == routing.NOT_ROUTABLE_UNAUTHORISED, (
+        "fixture is inert: the route must be unauthorized"
+    )
+    line = _billing_line(report.render())
+    assert "vendor-a-plan: a subscription route needs authorised_by set and its pool" in line
+    assert "an ambiguous reading" not in line
+    assert "billing safety refuses this route" not in line, (
+        "the line quoted the predicate's restatement instead of the owner's evidence"
+    )
+    assert any("billing safety refuses this route" in reason for reason in row.reasons), (
+        "the predicate's own sentences must stay among the row's reasons"
+    )
+    assert row.billing_reasons[0].startswith("vendor-a-plan: a subscription route needs")
+
+
+def test_the_billing_line_of_a_metered_route_carries_the_hard_deny_sentence(tmp_path):
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest(billing_overrides={"billing_mode": "metered_api"})
+    report = routing.eligibility_report(log, task_class="T", purpose=CRITICAL,
+                                        manifests=[manifest], environment={})
+    assert report.rows[0].routability == routing.NOT_ROUTABLE_BILLING
+    line = _billing_line(report.render())
+    assert "billing_mode is 'metered_api'; a metered route is hard-denied" in line
+    assert "metered_api" in report.rows[0].billing_reasons[0]
+
+
+def test_the_billing_line_of_a_poisoned_route_carries_the_poison_sentence(tmp_path):
+    """A forbidden environment NAME poisons the route (names only, never a
+    value): the owner's sentence says which billing flag went true, and that —
+    not the CRITICAL availability refusal in front of it — is the line."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=CRITICAL, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={"VENDOR_A_API_KEY": ""})
+    assert report.rows[0].routability == routing.NOT_ROUTABLE_BILLING
+    line = _billing_line(report.render())
+    assert "metered_fallback_enabled is true; a route with a live metered fallback" in line
+    assert "not established by a dispatch" not in line
+
+
+@pytest.mark.parametrize("purpose", (ROUTINE, CRITICAL))
+def test_the_billing_line_of_a_missing_route_names_the_missing_manifest(tmp_path, purpose):
+    """No manifest covers the configuration: the route verdict is this module's
+    own join sentence, and the line must carry it — including for CRITICAL,
+    where the predicate's billing-safety restatement sits first in `reasons`."""
+    log = _confirmed_log(tmp_path)
+    report = routing.eligibility_report(log, task_class="T", purpose=purpose, manifests=())
+    row = report.rows[0]
+    assert row.routability == routing.NOT_ROUTABLE_UNKNOWN, purpose
+    line = _billing_line(report.render())
+    assert "no declared provider manifest covers this configuration" in line, purpose
+    assert row.billing_reasons[0] == "no declared provider manifest covers this configuration", purpose
+
+
+def test_the_billing_line_of_an_ambiguous_match_carries_the_ambiguity(tmp_path):
+    """A matching failure is route evidence: two manifests declaring one client
+    at one vendor refuse the route in the matcher's own words, and the billing
+    line says so rather than quoting the CRITICAL refusal in front of it."""
+    log = _confirmed_log(tmp_path)
+    one = _provider_manifest(provider_id="plan-one", pool_id="pool-one")
+    two = _provider_manifest(provider_id="plan-two", pool_id="pool-two",
+                             billing_overrides={"authorised_by": None})
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=CRITICAL, manifests=[one, two],
+        authorised_pools=["pool-one", "pool-two"], environment={})
+    row = report.rows[0]
+    assert row.routability == routing.NOT_ROUTABLE_UNKNOWN and row.eligible is False
+    line = _billing_line(report.render())
+    assert "2 declared manifests match client worker-a@gateway-a.example" in line
+    assert "an ambiguous route is refused rather than resolved by list order" in line
+    assert "not established by a dispatch" not in line
+
+
+def test_the_billing_line_keeps_the_owners_sentence_and_the_policy_refusal_still_renders(
+        tmp_path):
+    """A project policy denial (D32): the route itself is established, so the
+    line keeps the owner's authorized sentence beside the ROUTABLE disposition,
+    while the policy's refusal — billing evidence of its own — rides the row's
+    reasons, the render and the machine's `billing_reasons`."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    pool = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
+                         observed_at=_pinned_iso(_PINNED_NOW - 60))
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[pool],
+        environment={}, now=_PINNED_NOW, cost_policy=_policy(allowed=("local",)))
+    row = report.rows[0]
+    assert row.routability == provider_manifest.ROUTABLE and row.eligible is False, (
+        "fixture is inert: the route must be established so the POLICY refuses it"
+    )
+    refusal = ("the project's cost policy does not allow billing mode 'subscription'; a mode it "
+               "does not positively name 'allow' is refused, never presumed (D29)")
+    assert refusal in row.reasons
+    assert refusal in row.billing_reasons, "the policy refusal is billing evidence of the row"
+    line = _billing_line(report.render())
+    assert line == f"    billing: {provider_manifest.ROUTABLE} — {_AUTHORIZED}"
+    assert any(rendered_line.lstrip().startswith("reason:") and refusal in rendered_line
+               for rendered_line in report.render().splitlines())
+    assert report.as_dict()["rows"][0]["billing_reasons"] == [_AUTHORIZED, refusal]
+
+
+def test_the_billing_line_is_bounded_while_the_machine_ids_stay_exact(tmp_path):
+    """A 10005-character billing pool id on an ESTABLISHED route under CRITICAL:
+    the line a human reads is bounded with the cut visible, the explanation
+    keeps its head, and the machine identity the join needs is never truncated."""
+    log = _confirmed_log(tmp_path)
+    pool_id = "p" * 10005
+    manifest = _provider_manifest(pool_id=pool_id)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=CRITICAL, manifests=[manifest],
+        authorised_pools=[pool_id], environment={})
+    row = report.rows[0]
+    assert row.routability == provider_manifest.ROUTABLE, (
+        "fixture is inert: the long pool id must ride an established route's own sentence"
+    )
+    line = _billing_line(report.render())
+    assert len(line) < 600 and line.endswith("…"), "the billing line was not bounded visibly"
+    assert pool_id not in line
+    assert "subscription route to" in line, "the explanation lost its meaning to the cut"
+    assert all(len(reason) < 512 for reason in row.billing_reasons)
+    payload = report.as_dict()
+    assert payload["rows"][0]["billing_pool_id"] == pool_id and len(pool_id) == 10005
+    assert payload["rows"][0]["billing_reasons"][0].startswith("vendor-a-plan: subscription route")
+    assert not any(pool_id in reason for reason in payload["rows"][0]["reasons"])
+
+
+def test_a_row_constructed_without_billing_reasons_keeps_the_legacy_render():
+    """The structured field is APPENDED with a safe default: a row built by an
+    existing constructor carries no billing reasons, and the render falls back
+    to the first general reason exactly as it always did."""
+    legacy = routing.EligibilityRow(
+        identity=("surface-a", "vendor-a", "worker-a@gateway-a.example", "confirmed-model"),
+        task_class="T", grade="confirmed", observations=2, availability=routing.UNKNOWN,
+        vendor="vendor-a", gateway="gateway-a.example", provider_id="vendor-a-plan",
+        billing_pool_id="vendor-a-membership", routability=provider_manifest.ROUTABLE,
+        pool=None, independence=(), disposition=UNKNOWN, eligible=False,
+        reasons=("availability at this configuration is not established by a dispatch",))
+    assert legacy.billing_reasons == ()
+    report = routing.EligibilityReport(task_class="T", purpose=CRITICAL,
+                                       require_distinct_vendor=False, subject=None,
+                                       rows=(legacy,))
+    assert _billing_line(report.render()) == (
+        "    billing: " + provider_manifest.ROUTABLE
+        + " — availability at this configuration is not established by a dispatch")
+    assert report.as_dict()["rows"][0]["billing_reasons"] == []
+
+
+def test_the_cli_billing_line_carries_the_authorized_sentence(tmp_path):
+    """The real command a coordinator runs, over a synthetic project of files:
+    a CRITICAL report whose route is established prints the authorized
+    subscription sentence on its billing line, and the availability refusal
+    nowhere on that line."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    process = subprocess.run(
+        [sys.executable, str(Path(routing.__file__).resolve()), "--eligibility",
+         "--observations", str(log), "--task-class", "T", "--purpose", "CRITICAL",
+         "--manifest", str(manifest_path), "--authorised-pool", "vendor-a-membership",
+         "--environment-from-current-process"],
+        capture_output=True, text=True, timeout=120, env={"PATH": "/usr/bin:/bin"})
+    assert process.returncode == 0, (
+        "the CLI refused to render:\n" + process.stderr[-600:]
+    )
+    assert "Traceback" not in process.stderr
+    billing = [line for line in process.stdout.splitlines()
+               if line.lstrip().startswith("billing:")]
+    assert len(billing) == 1
+    assert "subscription route to 'vendor-a-membership' is authorised" in billing[0]
+    assert "not established by a dispatch" not in billing[0]
+    assert any(line.lstrip().startswith("reason:")
+               and "not established by a dispatch" in line
+               for line in process.stdout.splitlines())

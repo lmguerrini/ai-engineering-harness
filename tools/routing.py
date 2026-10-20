@@ -1246,6 +1246,18 @@ class EligibilityRow:
     #: row that owes its verdict to a supposition must never be read as one
     #: that observed anything. A CRITICAL row never supposes.
     availability_supposed: bool = False
+    #: The reasons sourced from the billing/route/policy evidence ITSELF — the
+    #: routability owner's own sentences, the manifest-join facts that produced
+    #: the route verdict, and the project cost policy's refusal — carried
+    #: separately through assembly so the human `billing:` line explains the
+    #: billing verdict with billing evidence. `reasons` leads with the frozen
+    #: predicate's own sentences, so quoting `reasons[0]` there printed a
+    #: CRITICAL row's availability refusal on a `billing: ROUTABLE` line while
+    #: the authorized subscription sentence sat later in the same tuple. The
+    #: field is APPENDED with a safe default: every existing constructor is
+    #: unchanged, and a row that carries none keeps the legacy first-reason
+    #: render.
+    billing_reasons: "tuple[str, ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -1300,6 +1312,11 @@ class EligibilityReport:
                     "eligible": row.eligible,
                     "availability_supposed": row.availability_supposed,
                     "reasons": list(row.reasons),
+                    #: Additive: the billing/route/policy-sourced subset, in the
+                    #: row's own order, so a machine consumer reads the
+                    #: explanation beside the `routability` it explains without
+                    #: re-deriving it from `reasons` by string heuristics.
+                    "billing_reasons": list(row.billing_reasons),
                 }
                 for row in self.rows
             ],
@@ -1330,9 +1347,20 @@ class EligibilityReport:
             )
             lines.append(f"    grade: {row.grade} ({row.observations} observation(s))")
             lines.append(f"    vendor={_bounded(row.vendor)} gateway={_bounded(row.gateway)}")
+            # THE BILLING LINE IS EXPLAINED BY BILLING EVIDENCE, never by
+            # whichever general reason sits first: `reasons` leads with the
+            # frozen predicate's own sentences, so quoting `reasons[0]` here
+            # printed a CRITICAL row's availability refusal on a
+            # `billing: ROUTABLE` line while the authorized subscription
+            # sentence sat later in the same tuple. `billing_reasons` is the
+            # separately sourced billing/route/policy evidence; a row that
+            # carries none — the constructor's safe default — keeps the legacy
+            # first-reason render, so a missing route or matching failure still
+            # says something meaningful on this line.
+            billing_explanation = row.billing_reasons or row.reasons[:1]
             lines.append(
                 f"    billing: {row.routability}"
-                + (f" — {row.reasons[0]}" if row.reasons else "")
+                + (f" — {billing_explanation[0]}" if billing_explanation else "")
             )
             if row.pool is None:
                 lines.append("    pool: none observed")
@@ -1500,6 +1528,14 @@ def eligibility_report(
         family, client, model_observed = named["family"], named["client"], named["model_observed"]
 
         row_reasons: list[str] = []
+        #: The BILLING/ROUTE/POLICY-sourced subset of those reasons, appended at
+        #: every seam that produces one — the routability owner's own sentences,
+        #: the manifest-join facts and the cost policy's refusal — in the row's
+        #: own order, and by PROVENANCE rather than by any string heuristic, so
+        #: the human `billing:` line explains the billing verdict with the
+        #: evidence that produced it. `row_reasons` keeps every sentence and
+        #: every order exactly as it was.
+        billing_reasons: list[str] = []
         ambiguous = False
         try:
             manifest, surface_index = _match_manifest(client, family, manifests)
@@ -1507,6 +1543,7 @@ def eligibility_report(
             manifest, surface_index = None, None
             ambiguous = True
             row_reasons.append(str(ambiguity))
+            billing_reasons.append(str(ambiguity))
         if manifest is not None and surface_index is not None and not any(
             surface.client == client for surface in manifest.surfaces
         ):
@@ -1515,6 +1552,7 @@ def eligibility_report(
                 f"the recorded endpoint {_bounded(manifest.surfaces[surface_index].client)} is "
                 f"not this configuration's client {_bounded(client)}"
             )
+            billing_reasons.append(row_reasons[-1])
             # The row says the configuration's own client is undeclared HERE;
             # where another manifest does declare it, naming that manifest is
             # the fact a coordinator needs to repair the route rather than
@@ -1528,6 +1566,7 @@ def eligibility_report(
                     f"client {_bounded(client)} is declared by other manifests: "
                     + ", ".join(_bounded(provider_id) for provider_id in declaring)
                 )
+                billing_reasons.append(row_reasons[-1])
         if manifest is None:
             vendor, gateway, provider_id, billing_pool_id = family, UNKNOWN, UNKNOWN, UNKNOWN
             # An ambiguity has already said, in its own sentence, exactly what
@@ -1553,6 +1592,7 @@ def eligibility_report(
                         f"client {_bounded(client)} is declared by manifests at other vendors: "
                         + ", ".join(_bounded(provider_id) for provider_id in elsewhere)
                     )
+                    billing_reasons.append(row_reasons[-1])
             route = provider_manifest.Routability(NOT_ROUTABLE_UNKNOWN, route_reasons)
         else:
             gateway = manifest.gateway
@@ -1580,10 +1620,12 @@ def eligibility_report(
                     f"{_bounded(manifest.vendor, 32)} disagree; independence cannot be established "
                     f"on a declaration"
                 )
+                billing_reasons.append(row_reasons[-1])
                 route = provider_manifest.Routability(NOT_ROUTABLE_UNKNOWN, ())
             else:
                 vendor = observed_vendor
         row_reasons.extend(route.reasons)
+        billing_reasons.extend(route.reasons)
         # THE PROJECT'S COST POLICY, BEFORE ANY FAVOURABLE CONCLUSION (D32
         # invariant 6, as `capacity.gate` applies it before any arithmetic): a
         # mode the policy does not positively name 'allow' is refused, never
@@ -1604,6 +1646,11 @@ def eligibility_report(
                     f"does not positively name 'allow' is refused, never presumed (D29)",
                 )
                 row_reasons.extend(policy_refusal)
+                # The policy's refusal is billing evidence of the row too — the
+                # join this report owns — and rides `billing_reasons` beside the
+                # owner `routability`'s own verdict, never as a second spelling
+                # of either.
+                billing_reasons.extend(policy_refusal)
 
         pool_state = None
         # A DUPLICATE POOL ID IS AN AMBIGUOUS READING, never a list-order
@@ -1741,6 +1788,11 @@ def eligibility_report(
             pool=pool_state, independence=independence, disposition=disposition, eligible=eligible,
             reasons=tuple(_bounded_reason(reason) for reason in reasons),
             availability_supposed=purpose != CRITICAL,
+            # Bounded by the same rule as `reasons`: the owner's sentences embed
+            # a billing pool id a manifest may declare at any length, and the
+            # line a human reads is bounded while `billing_pool_id` beside it
+            # keeps its exact, joinable value.
+            billing_reasons=tuple(_bounded_reason(reason) for reason in billing_reasons),
         ))
 
     notes = [
