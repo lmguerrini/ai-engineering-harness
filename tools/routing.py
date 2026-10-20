@@ -133,6 +133,36 @@ def _bounded(text: object, limit: int = 80) -> str:
     return cleaned
 
 
+#: The bound on one reason a row carries. A reason is prose this module — or a
+#: sibling module whose sentences it quotes — CALCULATED around values nobody
+#: bounded: `routability`'s own reasons embed a billing pool id a manifest may
+#: declare at any length, and a caller's quarantine sentence rides a row's
+#: reason verbatim, so a ten-thousand-character pool id once made a
+#: ten-thousand-character reason and a twenty-thousand-character render. The
+#: sentence a human reads is bounded here; the machine identity fields beside it
+#: — the billing pool id a row joins on, the counts, the disposition words —
+#: keep their exact values, so no fact and no count is stripped.
+_REASON_LIMIT = 512
+
+
+def _bounded_reason(text: object, limit: int = _REASON_LIMIT) -> str:
+    """A human diagnostic sentence, bounded by the same vocabulary `_bounded`
+    applies to an echoed identifier — non-printables replaced with U+FFFD so a
+    newline can inject no line, over-long text truncated with `…` so the cut
+    stays visible — without the quoting, because a reason is a sentence of
+    prose rather than a value whose edges a reader must be shown. The returned
+    string is always shorter than `limit` characters; an ordinary explanation
+    under the bound is carried unchanged.
+    """
+    original = "" if text is None else str(text)
+    cleaned = "".join(
+        character if character.isprintable() else "�" for character in original
+    )
+    if len(cleaned) > limit - 1:
+        cleaned = cleaned[:limit - 2] + "…"
+    return cleaned
+
+
 #: A dispatch under these preconditions has been observed to start.
 AVAILABLE = "AVAILABLE"
 #: A dispatch under these preconditions has been observed to be refused.
@@ -1088,6 +1118,30 @@ def _pool_state(pool: "capacity.Pool", *, now: "float | None") -> PoolState:
                       observed_at=pool.observed_at, age_seconds=age, freshness=freshness)
 
 
+def _distinct_manifests(manifests):
+    """The supplied manifests with exact repeats removed.
+
+    The same manifest can be supplied twice — a repeated `--manifest` flag
+    naming one file, a loader handing one document to two seams — and a repeat
+    is ONE declaration the project made, not a second one: counted twice, it
+    turned a valid single route into a refused "ambiguity" that claimed the
+    client was declared on two surfaces when one manifest declared it once.
+
+    Only EXACT repeats go — the same instance or an equal value, the whole
+    manifest compared, never a provider id, client or vendor alone. Two
+    manifests that share any of those and differ anywhere else are two
+    declarations (D31: the registry has no slots and no count), and the
+    ambiguity between them stays refused; so does one manifest that declares a
+    client on two of its own surfaces, which is one manifest with an ambiguous
+    surface and not a repeat at all.
+    """
+    distinct: list = []
+    for manifest in manifests:
+        if not any(manifest == other for other in distinct):
+            distinct.append(manifest)
+    return tuple(distinct)
+
+
 def _match_manifest(
     client: str, family: str, manifests: "tuple[provider_manifest.ProviderManifest, ...]",
 ) -> "tuple[provider_manifest.ProviderManifest | None, int | None]":
@@ -1105,6 +1159,11 @@ def _match_manifest(
     in the other — the raw comparison refused a route that existed because two
     honest writers disagreed about a capital letter.
     """
+    # EXACT REPEATS ARE ONE DECLARATION. Deduplicated here, before any count,
+    # so every branch below reasons about the declarations the project
+    # actually made — and nothing else changes: distinct manifests are kept,
+    # compared and refused exactly as before.
+    manifests = _distinct_manifests(manifests)
     canonical_family = _canonical_vendor(family)
     by_client = [
         (manifest, index)
@@ -1414,7 +1473,12 @@ def eligibility_report(
             "nothing"
         )
     _refuse_non_object_observation_lines(observations_path)
-    manifests = tuple(manifests)
+    # EXACT REPEATED MANIFESTS ARE ONE DECLARATION here too, not only in the
+    # matcher: the echoes that name which OTHER manifests declare a client
+    # count declarations, so a repeated one must be named once, not twice —
+    # "declared by plan-b, plan-b" states two declarations where the project
+    # made one.
+    manifests = _distinct_manifests(tuple(manifests))
     pools = tuple(capacity_pools)
     if cost_policy is not None:
         # THE POLICY IS AUTHORITATIVE (D32), not an input to be unioned with
@@ -1662,12 +1726,21 @@ def eligibility_report(
         if capacity_unknown and purpose != CRITICAL:
             reasons.append("capacity UNKNOWN: dispatch serially")
 
+        # EVERY REASON A ROW CARRIES crosses `_bounded_reason` once, here,
+        # where the row is assembled — this module's own prose, `routability`'s
+        # reasons (which embed a billing pool id as long as a manifest likes)
+        # and a caller's quarantine sentence alike — so no calculated human
+        # diagnostic outgrows `_REASON_LIMIT` whatever rode into it. Visible
+        # truncation, never stripping: what was cut shows as cut, while the
+        # identity fields (`billing_pool_id` itself), the counts and the
+        # disposition words keep their exact, joinable values on the row.
         rows.append(EligibilityRow(
             identity=identity_tuple, task_class=task_class, grade=grade.grade,
             observations=grade.observations, availability=UNKNOWN, vendor=vendor, gateway=gateway,
             provider_id=provider_id, billing_pool_id=billing_pool_id, routability=route.disposition,
             pool=pool_state, independence=independence, disposition=disposition, eligible=eligible,
-            reasons=tuple(reasons), availability_supposed=purpose != CRITICAL,
+            reasons=tuple(_bounded_reason(reason) for reason in reasons),
+            availability_supposed=purpose != CRITICAL,
         ))
 
     notes = [
@@ -1687,9 +1760,19 @@ def eligibility_report(
             "conclusion: its authorised pools and its billing-mode dispositions govern every row "
             "(D32), and registration alone routes nothing"
         )
+    # GLOBAL QUARANTINE EVIDENCE, POPULATED WHETHER OR NOT A ROW JOINS IT
+    # (D36): one supplied NAMED entry is one counted sentence, in the order the
+    # caller supplied it — a quarantine over a pool no row mentions is still a
+    # fact this report owes its reader, and it used to reach nobody because the
+    # field was only ever filled by the CLI. The ROW-level association is
+    # unchanged: the row whose manifest names the pool still carries the
+    # sentence as its own reason. The CLI REPLACES this tuple with its
+    # per-element sentences — unnamed elements included — so its counts stay
+    # exactly what they were and nothing is counted twice.
     return EligibilityReport(
         task_class=task_class, purpose=purpose, require_distinct_vendor=require_distinct_vendor,
         subject=subject, rows=tuple(rows), notes=tuple(notes),
+        quarantined=tuple(quarantined.values()),
     )
 
 

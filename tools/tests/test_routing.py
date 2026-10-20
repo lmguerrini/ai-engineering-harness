@@ -3213,3 +3213,423 @@ def test_a_policy_object_nobody_can_read_is_refused(tmp_path):
     log = _confirmed_log(tmp_path)
     with pytest.raises(routing.RoutingError, match="not a capacity.CostPolicy"):
         routing.eligibility_report(log, task_class="T", cost_policy=object())
+
+
+# =============================================================================
+# Routing edge cases recorded against the
+# accepted project-CLI baseline. Every test names the baseline behaviour it
+# refuses, and every control keeps a refusal the repairs must not soften.
+# =============================================================================
+
+
+# --- An exact repeated manifest is one declaration ------------------------
+
+
+def test_an_exact_repeated_manifest_is_one_declaration_not_two_surfaces(tmp_path):
+    """The same manifest instance supplied twice put two (manifest,
+    surface) pairs off ONE declaration in front of the ambiguity count, so a
+    valid single route was refused as NOT_ROUTABLE_UNKNOWN with the falsehood
+    that its client "occurs on 2 surfaces". A repeat is one declaration: the
+    report over the repeated list is the report over the single one."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    single = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={})
+    assert single.rows[0].provider_id == "vendor-a-plan", (
+        "fixture is inert: the single manifest never matched"
+    )
+    assert single.rows[0].routability == provider_manifest.ROUTABLE, (
+        "fixture is inert: the single route must be established"
+    )
+    repeated = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest, manifest],
+        authorised_pools=["vendor-a-membership"], environment={})
+    assert repeated.rows == single.rows, "one declaration supplied twice changed the route"
+    assert repeated.rows[0].provider_id == "vendor-a-plan"
+    joined = " ".join(repeated.rows[0].reasons)
+    assert "surfaces" not in joined and "ambiguous" not in joined
+
+
+def test_an_equal_manifest_value_supplied_twice_is_still_one_declaration(tmp_path):
+    """The same rule on VALUES, not only instances: two loads of one manifest
+    document are equal as whole manifests, and equality of the entire
+    declaration — never of a provider id, client or vendor alone — is what
+    makes a repeat a repeat."""
+    log = _confirmed_log(tmp_path)
+    one = _provider_manifest()
+    two = provider_manifest.ProviderManifest.from_mapping(_manifest_mapping())
+    assert one is not two and one == two, "fixture is inert: the values differ"
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[one, two],
+        authorised_pools=["vendor-a-membership"], environment={})
+    row = report.rows[0]
+    assert row.provider_id == "vendor-a-plan"
+    assert row.routability == provider_manifest.ROUTABLE
+    assert not any("ambiguous" in reason for reason in row.reasons)
+
+
+def test_genuinely_distinct_manifests_still_refuse_whatever_the_permutation(tmp_path):
+    """Controls on the other side of the repair: distinct manifests sharing a
+    client at one vendor are an ambiguity in every permutation, with repeats
+    beside them or without, and the refusal counts DECLARED MANIFESTS (2),
+    never supplied list entries."""
+    log = _confirmed_log(tmp_path)
+    one = _provider_manifest(provider_id="plan-one", pool_id="pool-one")
+    two = _provider_manifest(provider_id="plan-two", pool_id="pool-two",
+                             billing_overrides={"authorised_by": None})
+    for order in ([one, two], [two, one], [one, one, two], [one, two, two],
+                  [two, one, one], [two, two, one]):
+        report = routing.eligibility_report(
+            log, task_class="T", purpose=ROUTINE, manifests=order,
+            authorised_pools=["pool-one", "pool-two"], environment={})
+        row = report.rows[0]
+        assert row.routability == routing.NOT_ROUTABLE_UNKNOWN and row.eligible is False
+        assert any(
+            "2 declared manifests match client worker-a@gateway-a.example at vendor "
+            "vendor-a; an ambiguous route is refused rather than resolved by list order"
+            in reason for reason in row.reasons
+        ), f"a distinct conflict was resolved, miscounted or made order-dependent: {order}"
+
+
+def test_a_repeated_two_surface_manifest_still_refuses_on_two_surfaces(tmp_path):
+    """One manifest declaring its client on two surfaces is ONE manifest with
+    an ambiguous surface. Repeated or not, the refusal says 2 surfaces — never
+    the 4 a repeated list entry used to manufacture."""
+    log = _confirmed_log(tmp_path)
+    client = "worker-a@gateway-a.example"
+    manifest = _provider_manifest(surfaces=[
+        {"surface": "cli-a", "client": client, "protocol": "anthropic-compatible"},
+        {"surface": "cli-b", "client": client, "protocol": "anthropic-compatible"},
+    ])
+    for order in ([manifest], [manifest, manifest]):
+        report = routing.eligibility_report(
+            log, task_class="T", purpose=ROUTINE, manifests=order,
+            authorised_pools=["vendor-a-membership"], environment={})
+        assert any(f"manifest vendor-a-plan declares client {client} on 2 surfaces; "
+                   "an ambiguous route is refused" in reason
+                   for reason in report.rows[0].reasons), (
+            f"a genuine two-surface declaration was miscounted over {len(order)} entries"
+        )
+
+
+def test_a_repeated_vendor_fallback_manifest_matches_once(tmp_path):
+    """The vendor-fallback branch miscounted repeats the same way: one manifest
+    at the row's vendor that does not declare its client, supplied twice, read
+    as "2 declared manifests carry vendor". One declaration, one match."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest(client="worker-x@gateway-a.example")
+    single = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={})
+    assert single.rows[0].provider_id == "vendor-a-plan", (
+        "fixture is inert: the vendor match never happened"
+    )
+    repeated = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest, manifest],
+        authorised_pools=["vendor-a-membership"], environment={})
+    assert repeated.rows == single.rows
+    assert not any("ambiguous" in reason for reason in repeated.rows[0].reasons)
+
+
+def test_a_repeated_manifest_is_named_once_where_the_row_names_declarers(tmp_path):
+    """The row that names which other manifests declare its client counts
+    declarations too: a repeated one is named once, never
+    `plan-b, plan-b, plan-c`. (The fixture needs the vendor-fallback shape —
+    the row's own vendor undeclares its client while two OTHER vendors declare
+    it — because that is the row that names its declarers.)"""
+    log = _confirmed_log(tmp_path)
+    home = _provider_manifest(provider_id="plan-a", vendor="vendor-a",
+                              client="worker-x@gateway-a.example", pool_id="pool-a")
+    other_b = _provider_manifest(provider_id="plan-b", vendor="vendor-b", pool_id="pool-b")
+    other_c = _provider_manifest(provider_id="plan-c", vendor="vendor-c", pool_id="pool-c")
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[home, other_b, other_c, other_b],
+        authorised_pools=["pool-a", "pool-b", "pool-c"], environment={})
+    row = report.rows[0]
+    assert row.provider_id == "plan-a", "fixture is inert: the row must match its own vendor"
+    reasons = " ".join(row.reasons)
+    assert ("client worker-a@gateway-a.example is declared by other manifests: "
+            "plan-b, plan-c") in reasons
+    assert "plan-b, plan-b" not in reasons, "one declaration was named as two"
+
+
+def test_the_cli_joins_one_manifest_file_declared_twice(tmp_path):
+    """The repeated `--manifest` case as the process a coordinator runs: one
+    file named by two flags loads one declaration twice, and the report joins
+    it rather than refusing an ambiguity that does not exist."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    process = subprocess.run(
+        [sys.executable, str(Path(routing.__file__).resolve()), "--eligibility",
+         "--observations", str(log), "--task-class", "T",
+         "--manifest", str(manifest_path), "--manifest", str(manifest_path),
+         "--authorised-pool", "vendor-a-membership", "--json"],
+        capture_output=True, text=True, timeout=120)
+    assert process.returncode == 0, (
+        "the CLI refused a report over one manifest file:\n" + process.stderr[-600:]
+    )
+    assert "Traceback" not in process.stderr
+    payload = json.loads(process.stdout)
+    row = payload["rows"][0]
+    assert row["provider_id"] == "vendor-a-plan", "one file named twice read as an ambiguity"
+    assert row["billing_pool_id"] == "vendor-a-membership"
+    assert not any("ambiguous" in reason or "surfaces" in reason
+                   for reason in row["reasons"])
+
+
+# --- Calculated human diagnostics are bounded -----------------------------
+
+
+def test_a_ten_thousand_character_pool_id_bounds_the_reason_and_the_render(tmp_path):
+    """A 10005-character billing pool id — a legal slug, whose shape
+    `provider_manifest` validates and whose length nothing bounds — rode
+    `routability`'s own ROUTABLE sentence out as a ten-thousand-character
+    reason and a twenty-thousand-character single-row human render. The
+    sentence a human reads is bounded, visibly where cut; the identity the row
+    joins on is not truncated at all."""
+    log = _confirmed_log(tmp_path)
+    pool_id = "p" * 10005
+    manifest = _provider_manifest(pool_id=pool_id)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=[pool_id], environment={})
+    row = report.rows[0]
+    assert row.routability == provider_manifest.ROUTABLE, (
+        "fixture is inert: the long pool id must ride an ESTABLISHED route's own sentence"
+    )
+    # MACHINE IDENTITY IS EXACT: the join key is never truncated.
+    assert row.billing_pool_id == pool_id and len(row.billing_pool_id) == 10005
+    assert report.as_dict()["rows"][0]["billing_pool_id"] == pool_id
+    # ... while every reason a human reads is bounded, visibly where cut.
+    assert all(len(reason) < 512 for reason in row.reasons)
+    assert any(reason.endswith("…") for reason in row.reasons), (
+        "the long reason was cut without showing the cut"
+    )
+    rendered = report.render()
+    assert len(rendered) < 6000, f"a single-row human render ran to {len(rendered)} characters"
+    assert pool_id not in rendered
+    # The head of the explanation survives the cut — truncation keeps what the
+    # sentence opened with and shows the cut, rather than dropping the reason.
+    assert "subscription route to" in rendered, "the explanation lost its meaning"
+    assert "ROUTABLE" in rendered and "(2 observation(s))" in rendered, (
+        "facts or counts were dropped rather than bounded"
+    )
+
+
+def test_an_ordinary_pool_ids_reason_is_carried_unchanged(tmp_path):
+    """The control beside the bound: under it, nothing changes. The established
+    route's sentence — the one a coordinator reads every day — is carried word
+    for word, in the row and in the render."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={})
+    expected = ("vendor-a-plan: subscription route to 'vendor-a-membership' is authorised, "
+                "credentialed and carries no metered fallback")
+    assert expected in report.rows[0].reasons
+    assert expected in report.render()
+    assert all(len(reason) < 512 for reason in report.rows[0].reasons)
+
+
+def test_a_long_quarantine_sentence_is_bounded_where_a_row_echoes_it(tmp_path):
+    """A caller's quarantine sentence rides a row's reason verbatim; a
+    four-thousand-character one must read bounded — cut visibly, never
+    stripped — while the quarantine EVIDENCE keeps the whole sentence and the
+    caution beside it keeps its meaning."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    sentence = "s" * 4000
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={},
+        quarantined_pools={"vendor-a-membership": sentence})
+    row = report.rows[0]
+    echo = next(reason for reason in row.reasons if "was quarantined" in reason)
+    assert echo.startswith(
+        "the capacity observation for pool vendor-a-membership was quarantined: ")
+    assert len(echo) < 512 and echo.endswith("…")
+    assert len(report.render()) < 6000
+    assert report.quarantined == (sentence,), "the evidence sentence itself was trimmed"
+    assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row.reasons)
+
+
+def test_the_cli_bounds_a_huge_pool_id_in_the_human_render_and_keeps_the_join_key(
+        tmp_path, capsys, monkeypatch):
+    """The 21118-character single-row human render of the finding, through the
+    real command: bounded under 6000 characters with the truncation visible,
+    while `--json` carries the 10005-character billing pool id exactly — the
+    machine identity a join needs is never the sentence a human reads."""
+    import os
+
+    pool_id = "p" * 10005
+    manifest_path = tmp_path / "manifest-huge.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping(pool_id=pool_id)), encoding="utf-8")
+    log = _confirmed_log(tmp_path)
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    argv = ["--eligibility", "--observations", str(log), "--task-class", "T",
+            "--manifest", str(manifest_path), "--authorised-pool", pool_id,
+            "--environment-from-current-process"]
+    assert routing._cli(argv) == 0
+    printed = capsys.readouterr().out
+    assert len(printed) < 6000, f"the human render ran to {len(printed)} characters"
+    assert pool_id not in printed
+    assert any(line.endswith("…") for line in printed.splitlines()), (
+        "the truncation was not visible"
+    )
+    assert all(len(line) < 600 for line in printed.splitlines())
+
+    assert routing._cli(argv + ["--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    row = payload["rows"][0]
+    assert row["billing_pool_id"] == pool_id, "the join key was truncated in machine output"
+    assert row["routability"] == provider_manifest.ROUTABLE
+    assert all(len(reason) < 512 for reason in row["reasons"])
+    assert not any(pool_id in reason for reason in row["reasons"])
+
+
+def test_the_cli_bounds_a_long_quarantined_pool_id_and_its_sentences(
+        tmp_path, capsys, monkeypatch):
+    """Long quarantined identifiers as well as long reasons: an established
+    route with a 10005-character pool id AND a quarantined capacity element
+    carrying that id — so the id reaches the report through two sentences at
+    once — renders bounded, and the id itself never appears in full."""
+    import os
+
+    pool_id = "p" * 10005
+    manifest_path = tmp_path / "manifest-huge.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping(pool_id=pool_id)), encoding="utf-8")
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [
+        {"pool_id": pool_id, "remaining": -5}]}), encoding="utf-8")
+    log = _confirmed_log(tmp_path)
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    status = routing._cli(
+        ["--eligibility", "--observations", str(log), "--task-class", "T",
+         "--manifest", str(manifest_path), "--authorised-pool", pool_id,
+         "--environment-from-current-process", "--capacity", str(capacity_doc), "--json"])
+    assert status == 0
+    payload = json.loads(capsys.readouterr().out)
+    row = payload["rows"][0]
+    assert row["billing_pool_id"] == pool_id
+    assert row["routability"] == provider_manifest.ROUTABLE, (
+        "fixture is inert: the established route's own long sentence must be present"
+    )
+    assert len(payload["quarantined"]) == 1
+    assert all(len(reason) < 512 for reason in row["reasons"])
+    assert all(len(sentence) < 512 for sentence in payload["quarantined"]), (
+        "a quarantine sentence the CLI renders as a note was not bounded"
+    )
+    assert not any(pool_id in reason for reason in row["reasons"])
+    assert not any(pool_id in sentence for sentence in payload["quarantined"])
+    assert not any(pool_id in note for note in payload["notes"])
+    assert any("was quarantined" in reason for reason in row["reasons"]), (
+        "the quarantine fact was dropped rather than bounded"
+    )
+
+
+# --- The API's global quarantine evidence ---------------------------------
+
+
+def test_the_report_counts_a_supplied_quarantine_even_where_no_row_joins_it(tmp_path):
+    """`eligibility_report(quarantined_pools={'broken': ...})` over a valid
+    EMPTY observation log reported `quarantined=()`. One supplied named entry
+    is one counted sentence whether or not any row joins it — a quarantine is
+    a fact about the capacity document, not about the rows that happened to
+    match it."""
+    log = tmp_path / "observations.jsonl"
+    log.write_text("", encoding="utf-8")  # a valid log with no observation at all
+    sentence = "pool broken could not be read: synthetic unreadable capacity"
+    report = routing.eligibility_report(
+        str(log), task_class="T", purpose=ROUTINE, quarantined_pools={"broken": sentence})
+    assert report.rows == ()
+    assert report.quarantined == (sentence,)
+    assert report.as_dict()["quarantined"] == [sentence]
+
+
+def test_quarantine_counts_are_zero_one_and_many_as_supplied(tmp_path):
+    """Zero, one and many, in the order supplied: nothing is counted that was
+    not named, and nothing named goes uncounted."""
+    log = _confirmed_log(tmp_path)
+    assert routing.eligibility_report(log, task_class="T").quarantined == ()
+    assert routing.eligibility_report(
+        log, task_class="T", quarantined_pools={}).quarantined == ()
+    one = routing.eligibility_report(log, task_class="T",
+                                     quarantined_pools={"broken": "sentence one"})
+    assert one.quarantined == ("sentence one",)
+    many = routing.eligibility_report(log, task_class="T", quarantined_pools={
+        "broken": "sentence one", "also-broken": "sentence two", "third": "sentence three"})
+    assert many.quarantined == ("sentence one", "sentence two", "sentence three")
+
+
+def test_a_row_level_quarantine_keeps_its_sentence_and_is_counted_once(tmp_path):
+    """Row-level association is unchanged and the global count does not double
+    it: one named quarantine joined by one row is ONE sentence in
+    `quarantined` and one quarantine reason on the row."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    sentence = "pool vendor-a-membership could not be read: remaining is a negative number"
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={},
+        quarantined_pools={"vendor-a-membership": sentence})
+    row = report.rows[0]
+    assert row.pool is None
+    assert any(f"the capacity observation for pool vendor-a-membership was quarantined: "
+               f"{sentence}" in reason for reason in row.reasons)
+    assert report.quarantined == (sentence,), "the row's echo was counted a second time"
+
+
+def test_the_cli_keeps_per_element_quarantine_counts_over_the_api_named_entries(
+        tmp_path, capsys):
+    """CLI parity: the CLI's per-element sentences — unnamed rows included —
+    still REPLACE the API's named-entry evidence rather than joining it, so
+    three quarantined elements are three sentences, not the two named entries
+    and never five."""
+    log = _confirmed_log(tmp_path)
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [
+        ["not", "a", "mapping"],
+        {"pool_id": "vendor-a-membership", "remaining": -5},
+        {"pool_id": "pool-other", "remaining": -5},
+    ]}), encoding="utf-8")
+    status = routing._cli(["--eligibility", "--observations", str(log), "--task-class", "T",
+                           "--capacity", str(capacity_doc), "--json"])
+    assert status == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["quarantined"]) == 3, "the CLI's per-element counts changed"
+    assert payload["quarantined"][0] == "a pool element is a list, not a mapping"
+    _pool, named = routing._read_capacity_pool_entry(
+        {"pool_id": "vendor-a-membership", "remaining": -5})
+    _other, named_other = routing._read_capacity_pool_entry(
+        {"pool_id": "pool-other", "remaining": -5})
+    assert payload["quarantined"][1] == named and payload["quarantined"][2] == named_other
+    api = routing.eligibility_report(log, task_class="T", quarantined_pools={
+        "vendor-a-membership": named, "pool-other": named_other})
+    assert list(api.quarantined) == [named, named_other], (
+        "the API's named-entry evidence is the named subset, one sentence each"
+    )
+
+
+def test_the_cli_counts_a_quarantine_that_no_row_joins(tmp_path, capsys):
+    """The empty-log case through the command: a capacity document with one
+    named quarantined element and a log with no row still reports one
+    quarantine sentence and zero rows."""
+    log = tmp_path / "observations.jsonl"
+    log.write_text("", encoding="utf-8")
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [
+        {"pool_id": "broken", "remaining": -5}]}), encoding="utf-8")
+    status = routing._cli(["--eligibility", "--observations", str(log), "--task-class", "T",
+                           "--capacity", str(capacity_doc), "--json"])
+    assert status == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["rows"] == []
+    assert len(payload["quarantined"]) == 1
+    assert "pool broken could not be read" in payload["quarantined"][0]
