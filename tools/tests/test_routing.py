@@ -2208,3 +2208,142 @@ def test_not_routable_a_client_declared_at_other_vendors_is_named_in_the_row(tmp
                in reason for reason in row.reasons)
     assert any("client worker-a@gateway-a.example is declared by manifests at other vendors: "
                "plan-b, plan-c" in reason for reason in row.reasons)
+
+
+# =============================================================================
+# a quantity no float can represent is a quarantine,
+# not a traceback
+# =============================================================================
+
+
+def test_the_reader_quarantines_a_remaining_no_float_can_represent():
+    """`10**309` is 310 digits: it parses as a Python int under the 4,300-digit
+    limit, passes the reader's type and sign checks, and then dies inside
+    `capacity.Pool` when `_quantity` converts it to a float — an `OverflowError`
+    the reader's except clause never named, so it escaped
+    `_read_capacity_pool_entry` and reached a coordinator as an interpreter
+    traceback. A quantity whose conversion cannot be represented is quarantined
+    like every other unreadable element: a sentence naming `remaining`, echoing
+    none of its digits."""
+    pool, refusal = routing._read_capacity_pool_entry(
+        {"pool_id": "bounded-pool", "remaining": 10 ** 309,
+         "observed_at": "2026-09-19T09:00:00Z"})
+    assert pool is None, "an unrepresentable quantity was read as a pool"
+    assert refusal is not None, "an unrepresentable quantity raised instead of refusing"
+    assert "field remaining of pool bounded-pool" in refusal, (
+        "the sentence did not name the field that could not be converted"
+    )
+    assert "cannot represent" in refusal, "the sentence did not say why it was refused"
+    assert "0" * 40 not in refusal, "the 310-digit quantity was echoed into the note"
+    assert len(refusal) <= 200, "the quarantine sentence is not bounded"
+
+
+def test_a_huge_negative_quantity_keeps_the_negative_refusal():
+    """Control for the order of the checks: `-10**309` was refused as a negative
+    number before any conversion ran, and the representability refusal must not
+    shadow the sentence the sign rule already gave it."""
+    pool, refusal = routing._read_capacity_pool_entry(
+        {"pool_id": "bounded-pool", "remaining": -(10 ** 309),
+         "observed_at": "2026-09-19T09:00:00Z"})
+    assert pool is None and refusal is not None
+    assert "field remaining of pool bounded-pool is a negative number, not a quantity" in refusal
+    assert "cannot represent" not in refusal, (
+        "the sign rule no longer fires first for a huge negative quantity"
+    )
+
+
+@pytest.mark.parametrize("remaining,expected", [
+    pytest.param(10 ** 308, float(10 ** 308), id="largest-representable-int"),
+    pytest.param(100, 100.0, id="ordinary-int"),
+    pytest.param(37.5, 37.5, id="ordinary-float"),
+    pytest.param(0, 0.0, id="zero"),
+    pytest.param(capacity.UNKNOWN, capacity.UNKNOWN, id="unknown"),
+])
+def test_the_reader_keeps_every_representable_quantity_and_unknown(remaining, expected):
+    """Controls, so the refusal took only what it must: the largest int a float
+    can still represent, an ordinary int, an ordinary float, zero and UNKNOWN
+    all still read as pools with their value intact — UNKNOWN stays UNKNOWN, it
+    is not the refuge of a quantity somebody could not convert."""
+    pool, refusal = routing._read_capacity_pool_entry(
+        {"pool_id": "bounded-pool", "remaining": remaining,
+         "observed_at": "2026-09-19T09:00:00Z"})
+    assert refusal is None, f"a representable quantity was refused: {refusal}"
+    assert pool is not None and pool.remaining == expected, (
+        "the reading did not survive the reader with its value"
+    )
+
+
+def _eligibility_subprocess(tmp_path, pools):
+    """`routing.py --eligibility` as its own interpreter, so what is tested is
+    the process a coordinator actually runs — `run_cli` included — and not the
+    in-process call whose exception a test could catch by accident.
+
+    The environment is inherited MINUS `PYTHONINTMAXSTRDIGITS`: the refusal has
+    to come from the reader, not from a caller raising or lowering an
+    interpreter limit, and no argument below asks for one either."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": pools}), encoding="utf-8")
+    tool = Path(routing.__file__).resolve()
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONINTMAXSTRDIGITS"}
+    return subprocess.run(
+        [sys.executable, str(tool), "--eligibility", "--observations", str(log),
+         "--task-class", "T", "--manifest", str(manifest_path), "--authorised-pool",
+         "vendor-a-membership", "--capacity", str(capacity_doc), "--now", "1789870000",
+         "--json"],
+        capture_output=True, text=True, timeout=120, env=env)
+
+
+def test_the_cli_quarantines_an_unrepresentable_quantity_without_a_traceback(tmp_path):
+    """The same 310-digit `remaining` through the real command: before the fix
+    the process died on the uncaught `OverflowError` (`run_cli` catches only
+    `HxError`), printing a traceback. After it, the element is quarantined, the
+    ordinary pool in the SAME document still reads with its value, and no digit
+    of the huge quantity reaches the output."""
+    process = _eligibility_subprocess(tmp_path, [
+        {"pool_id": "pool-huge", "remaining": 10 ** 309,
+         "observed_at": "2026-09-19T09:00:00+00:00"},
+        {"pool_id": "vendor-a-membership", "remaining": 100, "unit": "req",
+         "observed_at": "2026-09-19T09:00:00+00:00"},
+    ])
+    assert process.returncode == 0, (
+        "the CLI died instead of quarantining one unreadable element:\n"
+        f"{process.stderr[-600:]}"
+    )
+    assert "Traceback" not in process.stderr and "OverflowError" not in process.stderr
+    payload = json.loads(process.stdout)
+    assert len(payload["quarantined"]) == 1, "the unreadable element left no quarantine sentence"
+    (sentence,) = payload["quarantined"]
+    assert "field remaining of pool pool-huge" in sentence and "cannot represent" in sentence
+    assert "0" * 40 not in process.stdout + process.stderr, (
+        "the 310-digit quantity was echoed into the CLI output"
+    )
+    row = payload["rows"][0]
+    assert row["pool"] is not None and row["pool"]["pool_id"] == "vendor-a-membership"
+    assert row["pool"]["remaining"] == 100, "an ordinary pool lost its reading"
+
+
+def test_the_cli_still_refuses_a_huge_negative_quantity_in_words(tmp_path):
+    """Subprocess control: the huge NEGATIVE quantity keeps the ordinary
+    negative-quantity quarantine, exit 0 and a rendered report — the sentence a
+    coordinator already had, not a traceback and not the new one."""
+    process = _eligibility_subprocess(tmp_path, [
+        {"pool_id": "pool-huge", "remaining": -(10 ** 309),
+         "observed_at": "2026-09-19T09:00:00+00:00"},
+    ])
+    assert process.returncode == 0, (
+        "the CLI died on a quantity whose refusal already existed:\n"
+        f"{process.stderr[-600:]}"
+    )
+    assert "Traceback" not in process.stderr and "OverflowError" not in process.stderr
+    payload = json.loads(process.stdout)
+    (sentence,) = payload["quarantined"]
+    assert "field remaining of pool pool-huge is a negative number, not a quantity" in sentence
+    assert "cannot represent" not in sentence

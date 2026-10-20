@@ -502,3 +502,184 @@ def test_a_new_generation_slug_needs_no_release(repo, tmp_path, pack_defaults):
     )
     report = outgoing_scan.scan_outgoing(repo, ref=_head(repo), baseline=None, scanner=scanner)
     assert not report.clean, "a slug from a generation nobody has shipped scanned clean"
+
+
+# --- the adopted Z.ai provider manifest's terms, in the two tiers ------
+#
+# The adopted Z.ai manifest declares `glm`, `zhipu` and `z.ai`, and the DEFAULT
+# set is where they belong: a project extends this file, so a term declared only
+# in the adopting project's own PROJECT.yaml protects none of the pack's other
+# projects. Placement follows the tiering measured at the top of this module
+# rather than a per-term judgement:
+#
+# * `zhipu` and `z.ai` are distinctive — no ordinary corpus spells them — so
+#   they sit in the everywhere tier and reach blob content, where `the gateway
+#   was api.z.ai` is exactly the attribution this vocabulary exists to catch.
+# * bare `glm` is also the ordinary abbreviation for generalized linear models,
+#   the `claude`/Jean-Claude collision met again in a second domain vocabulary
+#   nobody chose: `fit a GLM with a logit link` and `sm.GLM(y, X)` are
+#   legitimate public prose and statistics code. It sits in the identity tier,
+#   caught where a person writes deliberately and absent from committed content.
+#
+# These run against the Scanner's own surfaces rather than over a Git range
+# because a range read is refused outright in a worker that cannot nest the
+# no-child barrier — the refusal this pack deliberately preserves. `scan_outgoing`
+# passes exactly these `location` values to exactly this `Scanner.scan`, so the
+# tier behaviour observable here is the behaviour the range gate applies.
+
+#: Distinctive manifest terms: the tier that applies to blob content as well.
+DISTINCTIVE_PROVIDER_TERMS = ("zhipu", "z.ai")
+
+#: Deliberate attribution on the name surfaces a person writes on purpose.
+PROVIDER_REF_NAMES = (
+    "feature/glm-review",
+    "vendor/zhipu-adapter",
+    "vendor/z.ai-adapter",
+)
+
+#: Legitimate statistics prose and code. `bigglm` is in the corpus because the
+#: term matcher is word-bounded, and an implementation matching substrings
+#: would refuse it.
+GLM_STATISTICS_CONTENT = (
+    "Fit a GLM with a logit link over the survey weights.",
+    "model = sm.GLM(y, X, family=sm.families.Binomial()).fit()",
+    "bigglm scales the same estimator to larger frames.",
+)
+
+
+def _default_scanner(tmp_path, pack_defaults):
+    """The shipped default vocabulary, read through the contract as gates do."""
+    contract = ProjectContract.load(
+        _contract(tmp_path, tmp_path / "project"), pack_root=pack_defaults
+    )
+    return outgoing_scan.Scanner(
+        TermSet.of(
+            contract.default_terms, contract.default_patterns,
+            contract.default_identity_terms, contract.default_identity_patterns,
+        )
+    )
+
+
+@pytest.mark.parametrize("term", DISTINCTIVE_PROVIDER_TERMS)
+def test_a_distinctive_provider_term_reaches_blob_content(term):
+    """Placement, first half. A term that applied only to names would leave
+    provider attribution in a committed file clean, which is where it leaks."""
+    assert term in _default_terms().offenders(
+        f"the run went through {term}", content_surface=True
+    )
+
+
+def test_bare_glm_is_caught_where_a_person_writes_and_absent_from_content():
+    """Placement, second half, in both directions.
+
+    A tier declared in the JSON is a claim until behaviour shows it: `glm` must
+    be caught on the deliberate surfaces and must not reach blob content, or
+    `Fit a GLM with a logit link` is refused and the exemption pressure the
+    tiering exists to prevent is back.
+    """
+    terms = _default_terms()
+    assert "glm" in terms.offenders("route the work to glm for review", content_surface=False)
+    assert "glm" not in terms.offenders("route the work to glm for review", content_surface=True)
+
+
+def test_provider_attribution_in_blob_content_is_a_leak(tmp_path, pack_defaults):
+    """The distinctive terms, on the content surface the range gate scans."""
+    scanner = _default_scanner(tmp_path, pack_defaults)
+    leaks = scanner.scan(
+        "the run went through zhipu and the gateway was api.z.ai",
+        location="blob", subject="run-notes.txt",
+    )
+    assert leaks and all(leak.kind == "private_term" for leak in leaks), leaks
+    assert len(leaks) == 2, "both distinctive terms, not one of them"
+
+
+def test_glm_attribution_in_a_commit_message_is_still_refused(tmp_path, pack_defaults):
+    """The EC-M half that tiering must not disarm, for the new term."""
+    contract = ProjectContract.load(
+        _contract(tmp_path, tmp_path / "project"), pack_root=pack_defaults
+    )
+    term_set = TermSet.of(
+        contract.default_terms, contract.default_patterns,
+        contract.default_identity_terms, contract.default_identity_patterns,
+    )
+    violations = validate_message(
+        "Add the loader\n\n- Route the work to glm for review\n- Record the outcome\n",
+        term_set,
+    )
+    assert any(v.rule == "PRIVATE_TERM" for v in violations), violations
+
+
+@pytest.mark.parametrize("ref", PROVIDER_REF_NAMES)
+def test_a_ref_name_carrying_a_provider_term_is_still_refused(tmp_path, pack_defaults, ref):
+    """Ref names are written deliberately, so they keep the full vocabulary."""
+    scanner = _default_scanner(tmp_path, pack_defaults)
+    leaks = scanner.scan_name(ref, location="ref_name", subject="ref")
+    assert any(leak.kind == "private_term" for leak in leaks), leaks
+
+
+def test_a_repository_path_carrying_glm_is_still_refused(tmp_path, pack_defaults):
+    """A path is a label a person chose; the identity tier reads it.
+
+    The cost side of the placement, kept visible: a statistics project that
+    names a directory `glm` is refused and must rename it, exactly as a project
+    with `claude` in a path is today.
+    """
+    scanner = _default_scanner(tmp_path, pack_defaults)
+    leaks = scanner.scan_name("glm/session-notes.md", location="path", subject="path")
+    assert any(leak.kind == "private_term" for leak in leaks), leaks
+
+
+def test_a_worker_identity_carrying_glm_is_still_refused(tmp_path, pack_defaults):
+    scanner = _default_scanner(tmp_path, pack_defaults)
+    for role in ("author", "committer"):
+        leaks = scanner.scan(
+            "GLM Coding Worker <glm@example.invalid>", location=role, subject="sha"
+        )
+        assert any(leak.kind == "private_term" for leak in leaks), (role, leaks)
+
+
+@pytest.mark.parametrize("text", GLM_STATISTICS_CONTENT)
+def test_legitimate_glm_statistics_prose_and_code_stay_clean_in_content(
+        tmp_path, pack_defaults, text):
+    """The measured half of the placement, with no exemption declared: these
+    are the `Jean-Claude Martin` of this term."""
+    scanner = _default_scanner(tmp_path, pack_defaults)
+    assert scanner.scan(text, location="blob", subject="analysis.py") == [], text
+
+
+def test_the_staged_gate_still_sees_glm_in_statistics_prose(tmp_path, pack_defaults):
+    """The asymmetry, stated rather than hidden.
+
+    The staged gate is strict, so GLM in staged statistics prose surfaces
+    there — where the remedy is one edit before the text is committed — while
+    the history gate stays tiered. If this ever reads as a defect, the fix is a
+    project vocabulary decision, not a quiet widening of the default.
+    """
+    tiered = _default_scanner(tmp_path, pack_defaults)
+    strict = outgoing_scan.Scanner(tiered.vocabulary, strict=True)
+    prose = GLM_STATISTICS_CONTENT[0]
+    assert tiered.scan(prose, location="blob", subject="analysis.py") == []
+    assert any(
+        leak.kind == "private_term" for leak in strict.scan(prose, location="blob", subject="analysis.py")
+    )
+
+
+def test_project_additions_extend_the_provider_terms_rather_than_replacing_them(
+        tmp_path, pack_defaults):
+    """EC-H's property, for the new terms: an adopting project that declares
+    its own word keeps the manifest terms without naming them."""
+    contract = ProjectContract.load(
+        _contract(tmp_path, tmp_path / "project",
+                  'private_terms:\n  project_additions: ["projectword"]\n'),
+        pack_root=pack_defaults,
+    )
+    with_project_terms = TermSet.of(
+        (*contract.default_terms, *contract.project_terms),
+        (*contract.default_patterns, *contract.project_patterns),
+        contract.default_identity_terms,
+        contract.default_identity_patterns,
+    )
+    assert "glm" in with_project_terms.offenders("route the work to glm", content_surface=False)
+    assert "zhipu" in with_project_terms.offenders(
+        "the run went through zhipu", content_surface=True
+    )

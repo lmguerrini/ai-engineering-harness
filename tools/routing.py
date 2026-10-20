@@ -1681,6 +1681,27 @@ def _read_capacity_pool_entry(entry: object) -> "tuple[object, str | None]":
         )
     if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and remaining < 0:
         return None, prefix + f"field remaining of {short} is a negative number, not a quantity"
+    # A quantity no float can represent: an int of 310 digits
+    # parses under Python's 4,300-digit text limit and passes the type and sign
+    # checks above, then dies inside `capacity.Pool` when `_quantity` converts
+    # it — an `OverflowError` the guard below never named, so it escaped this
+    # reader and reached a coordinator as an interpreter traceback instead of
+    # the quarantine every other unreadable element gets. Refused HERE, as a
+    # field of the element, BEFORE the constructor: the conversion this reader
+    # already knows `Pool` will need is attempted once, and a value too large
+    # for it is neither truncated to a smaller number nor read as UNKNOWN — and
+    # never echoed, because a note carrying 310 digits would be the same
+    # unreadable document rendered as a diagnostic. After the sign check, so a
+    # huge NEGATIVE quantity keeps the sentence it always had.
+    if isinstance(remaining, int) and not isinstance(remaining, bool):
+        try:
+            float(remaining)
+        except OverflowError:
+            return None, (
+                prefix + f"field remaining of {short} is a quantity this reader cannot "
+                "represent; it is quarantined, never truncated to a smaller number or read "
+                "as UNKNOWN"
+            )
     workers = entry.get("active_workers")
     if workers is not None and (not isinstance(workers, int) or isinstance(workers, bool)):
         return None, (
@@ -1695,7 +1716,7 @@ def _read_capacity_pool_entry(entry: object) -> "tuple[object, str | None]":
             )
     try:
         return capacity.Pool(**entry), None
-    except (TypeError, AttributeError, IntegrityError):
+    except (TypeError, AttributeError, IntegrityError, OverflowError):
         # Translated, never echoed: whatever the constructor said, a value it
         # rejected must not ride out of this reader inside its own message.
         return None, (

@@ -18,6 +18,11 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- Unrepresentable capacity quantities are quarantined in bounded words without a traceback;
+  mixed documents retain ordinary readable pools.
+- Adopted-provider publication terms use the existing precision tiers, preserving legitimate
+  statistical content while detecting deliberate provider attribution on naming surfaces.
+
 - Capacity eligibility refuses non-finite and mistyped report clocks before reading observations;
   finite deterministic clocks retain their behavior, with API and CLI boundary regressions.
 
