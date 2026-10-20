@@ -331,6 +331,23 @@ class Pool:
         if self.window not in WindowKind.ALL:
             raise IntegrityError("no such window kind", window=repr(self.window),
                                  known=", ".join(WindowKind.ALL))
+        if not isinstance(self.unit, str):
+            # `unit: str` is the contract this class declares, and a None, a
+            # number or a mapping were all silently accepted — stored on the
+            # pool, printed by this gate's own sentences (`{n} {unit} would
+            # remain`), and read back by a capacity record whose per-entry
+            # quarantine could never fire on a constructor that never refused.
+            # Refused HERE, at the boundary that owns the field. Every string
+            # keeps exactly the legitimacy it had — the public default, UNKNOWN,
+            # and whatever words a provider actually counts in — and no unit
+            # vocabulary is invented; the type it found is named, never the
+            # value, which could be a mapping of any size.
+            raise IntegrityError(
+                "a pool's unit is text — whatever the provider counts in, named in its own "
+                "words; a unit that is not text cannot label a quantity, and the record reader "
+                "cannot quarantine what the constructor accepts",
+                pool_id=self.pool_id, found=type(self.unit).__name__,
+            )
         object.__setattr__(self, "remaining", _quantity(self.remaining, field="remaining"))
         if not isinstance(self.active_workers, int) or isinstance(self.active_workers, bool) or self.active_workers < 0:
             raise IntegrityError("active_workers is a count", found=repr(self.active_workers))

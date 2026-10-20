@@ -296,6 +296,28 @@ def test_an_unknown_pool_kind_is_refused_by_name():
     assert PoolKind.SHARED_WITH_COORDINATOR in caught.value.render()
 
 
+def test_a_pool_refuses_a_unit_that_is_not_text():
+    """`unit: str` is the declared contract, and None, a number
+    and a mapping were all accepted silently — stored on the pool, printed by
+    this gate's own sentences, and read back by a capacity record whose
+    per-entry quarantine could never fire on a constructor that never
+    refused."""
+    for bad in (None, 3, 3.5, True, {"name": "requests"}, ["requests"]):
+        with pytest.raises(IntegrityError) as caught:
+            Pool(pool_id="p", unit=bad)
+        rendered = caught.value.render()
+        assert "unit" in rendered and "text" in rendered
+
+    # The bound: every string keeps exactly the semantics it had — the public
+    # default, UNKNOWN, and whatever words a provider actually counts in. No
+    # unit vocabulary is invented and nothing else gained a constraint.
+    assert Pool(pool_id="p").unit == "units"
+    assert Pool(pool_id="p", unit=UNKNOWN).unit == UNKNOWN
+    assert Pool(pool_id="p", unit="requests").unit == "requests"
+    assert Pool(pool_id="p", unit="percent of the window remaining").unit == \
+        "percent of the window remaining"
+
+
 # --- the command line ------------------------------------------------------------------
 
 

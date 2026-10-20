@@ -217,6 +217,29 @@ def test_a_hand_edited_entry_is_quarantined_while_the_rest_still_read(tmp_path):
     assert "Traceback" not in result.stderr
 
 
+def test_a_malformed_unit_entry_is_quarantined_while_its_sibling_still_reads(tmp_path):
+    """This reader's per-entry quarantine could never fire on a
+    malformed unit, because `capacity.Pool` accepted any value for one. The
+    constructor refuses a non-text unit now, so the hand-edited entry becomes
+    a sentence and a count while the observed pool beside it still loads."""
+    record = _two_pool_record(tmp_path)
+    document = json.loads(record.read_text(encoding="utf-8"))
+    document["pools"][1]["unit"] = 7
+    record.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    report = capacity_record.check(record, now=_NOW)
+    assert report.pools_ok == 1 and len(report.quarantined) == 1
+    sentence = report.quarantined[0]
+    assert "pool entry 2" in sentence and "pool-b" in sentence
+    assert "unit" in sentence and "text" in sentence
+    assert report.freshness == {"pool-a": "FRESH"}
+
+    result = _run("check", str(record), "--now", str(_NOW))
+    assert result.returncode == 1
+    assert "1 quarantined" in result.stdout and sentence in result.stdout
+    assert "Traceback" not in result.stderr
+
+
 def test_a_writer_never_overwrites_a_quarantined_entry(tmp_path):
     """`--keep-existing` over a record holding an unreadable entry: refused,
     exit 2, and the file left byte-identical — because overwriting it would be

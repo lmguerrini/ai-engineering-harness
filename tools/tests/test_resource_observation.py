@@ -24,6 +24,8 @@ from resource_observation import (
     SOURCE_PROVIDER_QUOTA,
     SOURCE_STATUS_LINE,
     UNKNOWN,
+    ResourceObservation,
+    Window,
     from_human_reading,
     from_provider_quota,
     from_record,
@@ -164,6 +166,69 @@ def test_a_null_context_percentage_is_unknown():
 def test_a_boolean_is_not_read_as_a_number():
     odd = dict(FULL, rate_limits={"five_hour": {"used_percentage": True}})
     assert from_status_line(odd, observed_at=NOW).window("five_hour").used_percentage == UNKNOWN
+
+
+# --- an unexposed window is UNAVAILABLE, never zero -----
+#
+# `from_status_line` listed both documented windows under `absent` and still
+# built each as an AVAILABLE window with UNKNOWN figures, so the ordinary
+# non-subscriber payload read as FRESH — a claim made about windows the source
+# never offered. D33/O7: unexposed is UNAVAILABLE, never absent and never zero.
+
+
+def test_an_absent_status_line_window_is_unavailable_and_the_observation_not_fresh():
+    observation = from_status_line(NO_LIMITS, observed_at=NOW)
+    for name in ("five_hour", "seven_day"):
+        window = observation.window(name)
+        assert window.availability == "UNAVAILABLE"
+        assert window.used_percentage == UNKNOWN and not window.known
+    assert not observation.any_quota_known
+    assert observation.freshness(NOW) == "UNAVAILABLE"
+
+
+def test_an_absent_status_line_window_keeps_the_rest_of_the_reading():
+    """Exposure is a fact about the windows, not a reason to drop the moment,
+    the model, the context or the version the payload did carry."""
+    observation = from_status_line(NO_LIMITS, observed_at=NOW)
+    assert observation.observed_at == NOW
+    assert observation.source == SOURCE_STATUS_LINE
+    assert observation.model_observed == "claude-opus-5"
+    assert observation.client_version == "2.1.236"
+    assert observation.effort_observed == "xhigh"
+    assert observation.context_used_percentage == UNKNOWN
+    assert observation.backend_family == "claude-cli"
+    assert from_record(observation.as_record()) == observation
+
+
+def test_a_supplied_status_line_window_stays_available_and_fresh():
+    """The control: `Window`'s default is unchanged for a window a source
+    actually supplied, and a real reading is still a fresh one."""
+    observation = from_status_line(FULL, observed_at=NOW)
+    for name in ("five_hour", "seven_day"):
+        assert observation.window(name).availability == "AVAILABLE"
+    assert observation.freshness(NOW) == "FRESH"
+    assert observation.any_quota_known
+
+
+def test_one_absent_window_marks_only_itself_unavailable():
+    partial = dict(FULL, rate_limits={"five_hour": {"used_percentage": 10.0}})
+    observation = from_status_line(partial, observed_at=NOW)
+    assert observation.window("five_hour").availability == "AVAILABLE"
+    assert observation.window("seven_day").availability == "UNAVAILABLE"
+    assert observation.freshness(NOW) == "FRESH"
+
+
+def test_a_name_the_source_never_exposed_looks_up_as_unavailable():
+    """The getter's default was an AVAILABLE window, so asking after a window
+    nobody carried answered as an exposed one whose figures happened to be
+    missing."""
+    observation = from_provider_quota(_quota())
+    missing = observation.window("monthly")
+    assert missing.availability == "UNAVAILABLE"
+    assert missing.used_percentage == UNKNOWN and not missing.known
+    assert missing.describe(NOW) == "monthly: UNAVAILABLE (not exposed by the source)"
+    # And the control: a window the document did expose is still itself.
+    assert observation.window("rolling_5h").availability == "AVAILABLE"
 
 
 # --- a broken adapter must not read as "nothing to worry about" ---------------
@@ -541,6 +606,75 @@ def test_from_record_refuses_an_unknown_window_key_naming_it():
     assert "surprise" in refusal.value.render()
 
 
+# --- one name, one window, per observation ---------------
+#
+# Two `weekly` windows — 10% used and 100% used — parsed, and `window('weekly')`
+# silently answered with whichever came first: a choice about which reading is
+# real, made by list order. And `Window(name=None)`, `Window(name='')` and
+# `Window(name=3)` were all accepted at the boundary that owns the field.
+
+
+def test_two_windows_of_one_name_are_refused_rather_than_first_listed():
+    with pytest.raises(IntegrityError) as caught:
+        from_provider_quota(_quota(windows=[
+            {"name": "weekly", "used_percentage": 10.0},
+            {"name": "weekly", "used_percentage": 100.0},
+        ]))
+    rendered = caught.value.render()
+    assert "weekly" in rendered and "once" in rendered
+
+
+def test_a_duplicate_window_name_is_refused_by_direct_construction_and_from_record():
+    duplicate = (Window(name="weekly", used_percentage=10.0),
+                 Window(name="weekly", used_percentage=100.0))
+    with pytest.raises(IntegrityError) as direct:
+        ResourceObservation(source=SOURCE_PROVIDER_QUOTA, observed_at=NOW,
+                            windows=duplicate)
+    assert "weekly" in direct.value.render()
+
+    record = from_provider_quota(_quota()).as_record()
+    record["windows"].append(dict(record["windows"][0]))
+    with pytest.raises(IntegrityError) as rebuilt:
+        from_record(record)
+    assert "rolling_5h" in rebuilt.value.render()
+
+
+@pytest.mark.parametrize("name", [
+    None,
+    "",
+    "   ",
+    3,
+    3.5,
+    True,
+    b"weekly",
+    {"name": "weekly"},
+    ["weekly"],
+], ids=["none", "empty", "blank", "an int", "a float", "a bool", "bytes",
+        "a mapping", "a list"])
+def test_a_window_without_readable_text_identity_is_refused_at_its_boundary(name):
+    """A name that cannot be read cannot be looked up, and two windows that
+    share one cannot be told apart — refused where the field lives, never a
+    raw traceback and never a silent default."""
+    with pytest.raises(IntegrityError) as caught:
+        Window(name=name)
+    assert "name" in caught.value.render()
+
+
+def test_arbitrary_provider_neutral_names_still_round_trip():
+    """No vendor or name whitelist is added: any text a source counts in
+    remains its own label, distinct names coexist, and the record still
+    round-trips exactly."""
+    observation = from_provider_quota(_quota(windows=[
+        {"name": "burst-5m", "used_percentage": 10.0},
+        {"name": "monthly rolling quota", "native_remaining": 3.0, "native_limit": 4.0},
+    ]))
+    assert [window.name for window in observation.windows] == [
+        "burst-5m", "monthly rolling quota"]
+    rebuilt = from_record(observation.as_record())
+    assert rebuilt == observation
+    assert rebuilt.window("monthly rolling quota").availability == "AVAILABLE"
+
+
 # --- the CLI: a document that cannot be read is a refusal, never a traceback ---
 
 
@@ -639,3 +773,18 @@ def test_the_cli_accepts_an_iso8601_observed_at():
         "--json",
     ])
     assert json.loads(result.stdout)["observed_at"] == 1800000000.0
+
+
+def test_the_cli_refuses_a_human_reading_window_stated_twice():
+    """The command line's own list-order selection: a repeated NAME=VALUE used
+    to collapse last-wins, so the later figure quietly became the reading.
+    Refused, naming the window, with no traceback."""
+    result = _run_tool([
+        "--human-reading", "--provider-id", "provider-a", "--pool-id", "pool-a",
+        "--window", "rolling_5h=40", "--window", "rolling_5h=60",
+        "--observed-at", "1800000000", "--json",
+    ])
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
+    assert "REFUSED" in result.stdout
+    assert "rolling_5h" in result.stdout and "once" in result.stdout

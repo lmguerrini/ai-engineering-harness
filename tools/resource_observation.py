@@ -285,6 +285,29 @@ class Window:
     availability: str = "AVAILABLE"
 
     def __post_init__(self) -> None:
+        # The name is this window's IDENTITY: it is what `window(name)` looks
+        # up and the one thing two windows of one observation may never share.
+        # Validated HERE, at the boundary that owns the field, because every
+        # reader builds one of these — so a None, a number or a blank is a
+        # named refusal on every public path, never a name that only fails
+        # when somebody tries to look it up and silently selects whichever
+        # window happened to be listed first.
+        if (
+            isinstance(self.name, bool)
+            or not isinstance(self.name, str)
+            or not self.name.strip()
+        ):
+            raise IntegrityError(
+                "a window's name is non-empty text, in the source's own words; a window whose "
+                "name cannot be read cannot be looked up, so two of them can share one identity "
+                "and a reading can answer with whichever it listed first",
+                found=_found(self.name),
+            )
+        if not self.name.isprintable():
+            raise IntegrityError(
+                "a window's name carries a non-printable character",
+                found=_found(self.name),
+            )
         if self.availability not in WINDOW_AVAILABILITIES:
             # A misspelt availability is a window that silently reads as
             # exposed when its source never offered it — refused, not mapped.
@@ -354,12 +377,34 @@ class ResourceObservation:
                 "an observation provenance is a named reader or UNKNOWN",
                 found=_found(self.provenance), known=", ".join(PROVENANCES),
             )
+        # EACH WINDOW NAME ONCE PER OBSERVATION. Two windows of one name are
+        # two readings racing to be the one a lookup believes, and the lookup
+        # below would resolve them by list order — a choice about which reading
+        # is real, made by nobody, silently. Refused here so every reader and
+        # every record path (D33) inherits the rule at the boundary that owns
+        # the observation.
+        seen: set[str] = set()
+        for window in self.windows:
+            if window.name in seen:
+                raise IntegrityError(
+                    "an observation carries each window name once; two windows named alike are "
+                    "two readings of one window, and whichever a lookup selected would be a "
+                    "list-order choice rather than a fact",
+                    found=_key_name(window.name),
+                )
+            seen.add(window.name)
 
     def window(self, name: str) -> Window:
         for candidate in self.windows:
             if candidate.name == name:
                 return candidate
-        return Window(name)
+        # UNAVAILABLE, not a default AVAILABLE window. This getter is how a
+        # reader asks what THIS source says about a window, and a name the
+        # source never exposed must not answer as an exposed window whose
+        # figures happen to be missing (D33/O7) — still less may it read as
+        # one. `Window`'s own default stays AVAILABLE for a window a caller
+        # actually supplies.
+        return Window(name, availability="UNAVAILABLE")
 
     def age_seconds(self, now: float) -> float:
         return max(0.0, now - self.observed_at)
@@ -544,7 +589,13 @@ def from_status_line(payload: str | bytes | dict, *, observed_at: float) -> Reso
         raw = limits.get(name)
         if not isinstance(raw, dict):
             absent.append(f"rate_limits.{name}")
-            windows.append(Window(name))
+            # UNAVAILABLE, never absent and never zero (D33/O7) — the same rule
+            # the quota reader applies. A window the payload did not carry is a
+            # window this source does not expose, and an unexposed window must
+            # not read as an exposed one whose figures happen to be missing,
+            # still less may the observation then be FRESH, which is a claim
+            # made about windows nobody offered. The figures stay UNKNOWN.
+            windows.append(Window(name, availability="UNAVAILABLE"))
             continue
         windows.append(
             Window(
@@ -1034,6 +1085,16 @@ def _parse_assignments(pairs: list[str], what: str) -> dict[str, float]:
         name, separator, raw = pair.partition("=")
         if not separator or not name:
             raise IntegrityError(f"{what} is written NAME=VALUE", found=_found(pair))
+        if name in parsed:
+            # Last-wins here is the command line's own version of list-order
+            # selection: two answers about one window, resolved by nobody. The
+            # reading refuses rather than quietly keeping the later one — the
+            # same rule the observation itself applies to a repeated name.
+            raise IntegrityError(
+                f"{what} states {_key_name(name)} once; a name given twice is two answers "
+                "to one window",
+                found=_found(pair),
+            )
         try:
             parsed[name] = float(raw)
         except ValueError as exc:
