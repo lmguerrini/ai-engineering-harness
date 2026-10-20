@@ -8,8 +8,19 @@ wrong. Committing it ships whatever it is. Deleting it destroys work somebody
 may have been relying on. So it blocks, and stays exactly where it is, until a
 human or a declaration says which of the other three it belongs to.
 
+A private-classified path that somebody has newly staged is not an ignored
+artifact, whatever its classification says. Ignoring is what Git does with a
+file nobody has picked up; `git add -f` is the one act that picks it up, and it
+is exactly how the accidental private additions behind this rule stayed hidden
+(the inbox's EC-001). So a staged NEW private addition is reported on its own,
+with the declaration that classified it, and blocks closure.
+The untracked private artifact is untouched — it is going nowhere, and the
+classification stands.
+
 This module reports. It does not repair, stage, delete or move anything, and
-there is no argument that makes it do so.
+there is no argument that makes it do so. Unstaging is the owner's decision;
+this tool's job is to make sure it is made with the path and the rule in front
+of the person making it.
 """
 
 from __future__ import annotations
@@ -22,7 +33,7 @@ from pathlib import Path
 import gitread
 import pathmatch
 
-__all__ = ["WorkspaceReport", "classify_workspace", "UntrackedRequirement"]
+__all__ = ["WorkspaceReport", "classify_workspace", "StagedPrivate", "UntrackedRequirement"]
 
 #: Generated output a project may declare safe. Deliberately empty: what is
 #: safe to regenerate is a property of the project, not of this tool, and a
@@ -43,6 +54,21 @@ class UntrackedRequirement:
     rule: str
 
 
+@dataclass(frozen=True)
+class StagedPrivate:
+    """A private-classified path newly added to the index, headed for a commit.
+
+    ``pattern`` names the `ignored_private` declaration that classified the
+    path, because "this staged file is private" without the declaration that
+    said so sends somebody hunting through a contract for a rule the report
+    already held — and because the evidence has to distinguish a deliberate
+    staging of declared-private data from a wildcard `add -A` that captured it.
+    """
+
+    path: str
+    pattern: str
+
+
 @dataclass
 class WorkspaceReport:
     tracked_product: list[str] = field(default_factory=list)
@@ -56,10 +82,22 @@ class WorkspaceReport:
     #: add` committed nothing, silently, and every gate reported green. It was
     #: caught by accident, in an unrelated throwaway repository.
     untracked_requirements: list[UntrackedRequirement] = field(default_factory=list)
+    #: Private-classified paths staged as NEW additions, in index order. The
+    #: motivating case: the classification buckets put a
+    #: staged `synthetic.local` in `ignored_private` and the report read clean
+    #: — one tracked, one ignored, zero generated — while the file sat in the
+    #: index waiting for the next commit. An untracked private artifact is
+    #: legitimate; a staged one is a private artifact on its way into history.
+    staged_private: list[StagedPrivate] = field(default_factory=list)
 
     @property
     def clean(self) -> bool:
-        return not self.unknown and not self.whitespace_damage and not self.untracked_requirements
+        return (
+            not self.unknown
+            and not self.whitespace_damage
+            and not self.untracked_requirements
+            and not self.staged_private
+        )
 
     def render(self) -> str:
         if self.clean:
@@ -70,6 +108,9 @@ class WorkspaceReport:
         lines = ["workspace is not in a closable state"]
         for path in self.unknown:
             lines.append(f"  unclassified: {path}")
+        for finding in self.staged_private:
+            lines.append(f"  staged private addition: {finding.path}")
+            lines.append(f"    classified private by: {finding.pattern}")
         for requirement in self.untracked_requirements:
             lines.append(f"  declared must_be_tracked but NOT TRACKED: {requirement.path}")
             lines.append(f"    excluded by: {requirement.rule}")
@@ -83,6 +124,27 @@ class WorkspaceReport:
 #: This module and the outgoing scanner read patterns out of the same contract
 #: block and used to interpret them differently.
 _matches_any = pathmatch.matches_any
+_matching_patterns = pathmatch.matching_patterns
+
+
+def _private_declaration(path: str, private: tuple[str, ...]) -> str:
+    """The `ignored_private` declaration that classified this staged path.
+
+    The last positive engagement, because coverage is last-match-wins
+    (`pathmatch.matches_any`): the last declaration to engage the path without
+    negating it is the one responsible for the classification a staged file is
+    about to carry into a commit. Engaged negations are skipped — a negation
+    that engaged and lost names a rule that did nothing, and citing it as
+    evidence would send somebody to weaken a rule that is working.
+    """
+    for declaration in reversed(_matching_patterns(path, private)):
+        if not declaration.startswith("!"):
+            return declaration
+    # A path only reaches this function already covered by `private`, and
+    # coverage requires a positive engagement — but a report whose job is to
+    # name the rule does not guess when it cannot, the same stance
+    # `_ignore_rule` takes when Git declines to name one.
+    return "a private declaration this report could not name"
 
 
 def _check_required_tracking(
@@ -213,8 +275,19 @@ def classify_workspace(
         if path not in pending:
             report.tracked_product.append(path)
         elif _matches_any(path, private):
-            report.ignored_private.append(path)
+            # Not an ignored artifact. Ignoring is Git's name for a file nobody
+            # has picked up; the index has picked this one up, and the next
+            # commit is where a private path becomes history. `git add -f` on
+            # an ignore-classified file is exactly how EC-001's accidental
+            # additions hid behind the very declaration meant to fence them
+            # off, so the finding carries the path AND the declaration.
+            report.staged_private.append(
+                StagedPrivate(path, _private_declaration(path, private))
+            )
         elif _matches_any(path, generated):
+            # Asked second, deliberately. A staged path covered by a private
+            # AND a generated declaration must not be laundered through the
+            # generated one — "regenerable" is not an answer to "private".
             report.safe_generated.append(path)
         else:
             report.unknown.append(path)
