@@ -3,8 +3,12 @@
 Round trip: what `write` puts on disk is what `check` reads back, with nothing
 lost. Quarantine: a malformed entry is a sentence and a count while the rest
 still load, and a writer asked to keep what it could not read refuses rather
-than drops it. Read-only: `check`, `--help` and a `--dry-run` leave every byte
-of a project untouched — asserted by hashing the tree, not by reading source.
+than drops it. The reserve: a quota refresh (`--keep-existing`) keeps the
+declared reserve field for field — an omitted `--reserve` is silence, not a
+decision to clear — while an explicit `--reserve` replaces and the public
+`write(..., reserve=None)` still clears. Read-only: `check`, `--help` and a
+`--dry-run` leave every byte of a project untouched — asserted by hashing the
+tree, not by reading source.
 """
 
 import hashlib
@@ -288,6 +292,139 @@ def test_the_template_checks_clean_and_reads_stale_by_construction():
     report = capacity_record.check(ROOT / "templates" / "CAPACITY.json.template", now=_NOW)
     assert report.schema_ok and report.pools_ok == 1 and not report.quarantined
     assert report.freshness == {"pool-a": "STALE"}
+
+
+# --- the reserve a quota refresh keeps ----------------------------
+#
+# `--keep-existing` refreshes POOLS; it is not a decision about the reserve. An
+# omitted `--reserve` used to reach `write(reserve=None)` and clear a declared
+# reserve silently — omission is indistinguishable from decision only if the
+# writer never looks, and this one now looks. Each test below carries its own
+# finite control: the same command with the one flag changed that discriminates.
+
+
+def test_a_quota_refresh_keeps_the_declared_reserve_field_for_field(tmp_path):
+    """`--keep-existing` with no `--reserve` keeps all three fields exactly as
+    declared; the dry run shows those bytes before any land."""
+    record = tmp_path / "CAPACITY.json"
+    declared = {"coordinator": 10.0, "result_consumption": 5.0, "repair_and_audit": 2.0}
+    result, _quota = _write_pool(
+        record, extra=["--reserve", "coordinator=10,result_consumption=5,repair_and_audit=2"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] == declared
+
+    # The dry run exists to show exactly the bytes that would land: the kept
+    # reserve, not a null.
+    dry, _quota = _write_pool(record, keep_existing=True, extra=["--dry-run"])
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert json.loads(dry.stdout)["reserve"] == declared
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] == declared
+
+    # The real refresh: `--reserve` appears nowhere on the command line.
+    result, _quota = _write_pool(record, keep_existing=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] == declared
+    assert capacity_record.check(record, now=_NOW).reserve == "declared"
+
+
+def test_a_kept_reserve_keeps_unknown_as_unknown(tmp_path):
+    """UNKNOWN is a first-class reading here, so a refresh keeps it rather than
+    zeroing it into a number the project never declared."""
+    record = tmp_path / "CAPACITY.json"
+    result, _quota = _write_pool(record, extra=["--reserve", "coordinator=10"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] == {
+        "coordinator": 10.0, "result_consumption": "UNKNOWN", "repair_and_audit": "UNKNOWN"}
+
+    result, _quota = _write_pool(record, keep_existing=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] == {
+        "coordinator": 10.0, "result_consumption": "UNKNOWN", "repair_and_audit": "UNKNOWN"}
+
+
+def test_an_explicit_reserve_replaces_the_kept_one(tmp_path):
+    """`--reserve` on a refresh is a decision, and it wins over what the record
+    held."""
+    record = tmp_path / "CAPACITY.json"
+    result, _quota = _write_pool(
+        record, extra=["--reserve", "coordinator=10,result_consumption=5,repair_and_audit=2"])
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    result, _quota = _write_pool(
+        record, keep_existing=True,
+        extra=["--reserve", "coordinator=4,result_consumption=1,repair_and_audit=1"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] == {
+        "coordinator": 4.0, "result_consumption": 1.0, "repair_and_audit": 1.0}
+
+
+@pytest.mark.parametrize("reserve", [
+    pytest.param(7, id="not-an-object"),
+    pytest.param([1, 2], id="a-list"),
+    pytest.param({"coordinator": "soon"}, id="a-quantity-nobody-declared"),
+    pytest.param({"coordinator": 10, "surplus": 1}, id="a-field-nobody-declared"),
+])
+def test_keep_existing_refuses_a_reserve_it_cannot_read_without_mutating(
+        tmp_path, reserve):
+    """Same rule as a quarantined pool: a writer never silently discards what it
+    could not read. Refused, named, byte-identical — unless `--reserve` states
+    a replacement, which is a decision and proceeds."""
+    record = _two_pool_record(tmp_path)
+    document = json.loads(record.read_text(encoding="utf-8"))
+    document["reserve"] = reserve
+    record.write_text(json.dumps(document, indent=2), encoding="utf-8")
+    before = record.read_bytes()
+
+    refused, _quota = _write_pool(record, keep_existing=True)
+    assert refused.returncode == 2
+    said = refused.stdout + refused.stderr
+    assert "reserve" in said and "never silently discards" in said
+    assert "Traceback" not in refused.stderr
+    assert record.read_bytes() == before
+
+    # The finite control: an explicit --reserve replaces even a malformed one,
+    # because stating it is the decision the omission was not.
+    replaced, _quota = _write_pool(record, keep_existing=True,
+                                   extra=["--reserve", "coordinator=1"])
+    assert replaced.returncode == 0, replaced.stdout + replaced.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] == {
+        "coordinator": 1.0, "result_consumption": "UNKNOWN", "repair_and_audit": "UNKNOWN"}
+
+
+def test_a_write_without_keep_existing_clears_and_none_is_invented(tmp_path):
+    """The documented clearing semantics, both of them: a fresh write (no
+    `--keep-existing`, or no target yet) carries no reserve unless it states
+    one, the public `write(..., reserve=None)` still clears, and keeping a
+    record that declares no reserve invents none."""
+    record = tmp_path / "CAPACITY.json"
+    result, _quota = _write_pool(record, extra=["--reserve", "coordinator=10"])
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    # Without --keep-existing the file is replaced wholesale: fresh-write
+    # behaviour, reserve null because this invocation stated none.
+    result, _quota = _write_pool(record)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] is None
+
+    # The public call keeps its explicitly-clearing contract.
+    pool = capacity.Pool(pool_id="pool-b", remaining=340, unit="requests",
+                         observed_at="2026-09-03T04:00:00Z")
+    document = capacity_record.write(record, pools=[pool], reserve=None,
+                                     written_by="the coordinator", now=_NOW)
+    assert document["reserve"] is None
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] is None
+
+    # Keeping a record with no reserve invents none.
+    result, _quota = _write_pool(record, keep_existing=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))["reserve"] is None
+    assert capacity_record.check(record, now=_NOW).reserve == "absent"
+
+    # An absent target is the documented fresh write, --keep-existing or not.
+    absent = tmp_path / "absent.json"
+    result, _quota = _write_pool(absent, keep_existing=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(absent.read_text(encoding="utf-8"))["reserve"] is None
 
 
 # --- read-only by construction, asserted by hash ------------------------------------

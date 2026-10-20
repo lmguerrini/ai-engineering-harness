@@ -7,7 +7,7 @@ write is read as the 2.5.0 shape it is — with the difference stated as a note
 rather than repaired on read, because a reader that rewrites is a second
 writer and the record would have two of them.
 
-Two decisions this module exists to hold:
+Three decisions this module exists to hold:
 
 *   **Per-element quarantine (D36).** A reader that refused a whole record
     because one pool entry was malformed would turn one bad edit into a total
@@ -20,6 +20,16 @@ Two decisions this module exists to hold:
     reader cannot parse is deciding, silently, that the entry is gone; that
     decision belongs to a person reading the quarantine sentence, not to a
     writer trying to be helpful.
+*   **A quota refresh is not a decision about the reserve.** `--keep-existing`
+    refreshes pools; the reserve already on the record is carried across as it
+    was read unless `--reserve` states a new one. An omitted flag is silence,
+    and a writer that reads silence as "clear it" loses a
+    declared reserve without anyone deciding to — while the public
+    `write(..., reserve=None)` keeps its explicitly clearing contract, because
+    SAYING `None` is a decision and omitting a flag is not. A reserve this
+    reader cannot read is refused under the same rule as a pool it cannot
+    read: carried across is the one thing a writer will not silently do with
+    it.
 
 Freshness is computed at READ time and never stored (D33): `check` judges each
 pool's observation against its own source's horizon at the moment it is asked,
@@ -326,6 +336,33 @@ def _reserve_state(document: object) -> str:
     return "declared"
 
 
+def _kept_reserve(document: object, *, path: str) -> "capacity.Reserve | None":
+    """The reserve already on the record, carried across a quota refresh.
+
+    Built by the same construction `_reserve_state` judges readability with —
+    `capacity.Reserve` — so what is kept is exactly what this module's own
+    reader could read, and nothing is invented: a field the record did not
+    state reads as the `UNKNOWN` this vocabulary uses for that, never as a
+    number. `None` means the record declares no reserve, and no reserve is
+    invented for it. A reserve that cannot be read is a named refusal, because
+    the one thing a writer will not do with it is carry it across silently.
+    """
+    raw = document.get("reserve") if isinstance(document, dict) else None
+    if raw is None:
+        return None
+    unreadable = _found(raw)
+    if isinstance(raw, dict):
+        try:
+            return capacity.Reserve(**raw)
+        except Exception as exc:
+            unreadable = _bounded(_sentence(exc))
+    raise IntegrityError(
+        "the existing record holds a reserve this reader could not read, and a writer never "
+        "silently discards what it could not read; state --reserve to replace it, or repair the "
+        "record first",
+        path=path, found=unreadable)
+
+
 def check(path: str | Path, *, now: float) -> CheckReport:
     """Read a record and report it — pools, quarantine, reserve, freshness.
 
@@ -484,7 +521,8 @@ def _cli(argv: list[str]) -> int:
                          help="dispatches already running against this pool")
     writing.add_argument("--reserve", metavar="NAME=N,NAME=N", default=None,
                          help="coordinator=N,result_consumption=N,repair_and_audit=N; "
-                              "absent leaves the record with no reserve")
+                              "absent keeps the record's existing reserve under --keep-existing, "
+                              "and otherwise leaves the record with no reserve")
     writing.add_argument("--keep-existing", action="store_true",
                          help="keep the record's other readable pools instead of replacing the file")
     writing.add_argument("--now", metavar="ISO8601|EPOCH", default=None,
@@ -519,7 +557,12 @@ def _cli(argv: list[str]) -> int:
     reserve = None if args.reserve is None else _reserve_from(args.reserve)
     pools = [pool]
     if args.keep_existing and Path(args.path).exists():
-        existing, quarantined = read_pools(args.path, now=now)
+        # ONE read of the record serves both decisions below: which pools are
+        # kept, and — where `--reserve` was omitted — which reserve is carried
+        # across. Two reads of a file a lane could be rewriting between them
+        # would be two records raced into one.
+        document = _load(args.path)
+        existing, quarantined = _pools_from(document)
         if quarantined:
             raise IntegrityError(
                 f"the existing record holds {len(quarantined)} entry(ies) this reader could not "
@@ -530,6 +573,13 @@ def _cli(argv: list[str]) -> int:
         # Same pool_id means this invocation is the newer reading of that pool;
         # every other id is kept as it was read.
         pools = [kept for kept in existing if kept.pool_id != pool.pool_id] + [pool]
+        if args.reserve is None:
+            # An omitted --reserve is silence about the reserve, not a decision
+            # to clear it — the distinction this rule exists for. An
+            # explicit --reserve already replaced it above; a record that
+            # declares none stays with none; one this reader cannot read is a
+            # refusal, never a silent null.
+            reserve = _kept_reserve(document, path=str(args.path))
     if args.dry_run:
         # The document, not a summary of it: what a dry run is FOR is showing a
         # person exactly the bytes that would land.
