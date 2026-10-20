@@ -1998,6 +1998,193 @@ def test_cli_eligibility_a_pinned_now_renders_byte_identical_reports(tmp_path, c
     assert capsys.readouterr().out != first, "fixture is inert: --now never moved the age"
 
 
+def _stale_capacity_documents(tmp_path):
+    """The routable pool of the original finding, on disk: a readable manifest
+    whose billing pool is authorised, and a capacity document observing that
+    pool at 2026-09-19T09:00:00Z — a reading every finite pin after it ages
+    STALE, so anything that reports it FRESH aged it against no moment at all."""
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [
+        {"pool_id": "vendor-a-membership", "remaining": 100, "unit": "req",
+         "observed_at": "2026-09-19T09:00:00+00:00"},
+    ]}), encoding="utf-8")
+    return manifest_path, capacity_doc
+
+
+_STALE_POOL = dict(pool_id="vendor-a-membership", remaining=100, unit="req",
+                   observed_at="2026-09-19T09:00:00+00:00")
+
+
+@pytest.mark.parametrize("clock", [
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="positive-infinity"),
+    pytest.param(float("-inf"), id="negative-infinity"),
+])
+def test_eligibility_refuses_a_non_finite_clock_before_a_stale_reading_passes(
+        tmp_path, clock):
+    """A clock of NaN read the pool observed 2026-09-19 as FRESH — `nan < 0`
+    and `nan > 3600` are both false, so no comparison refused anything —
+    infinity aged it by a number no moment could produce, and negative infinity
+    died inside the row on an integer conversion. None of them is a moment, so
+    the report refuses the clock itself and returns no report at all: nothing
+    stale is returned as fresh, because nothing is returned."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    with pytest.raises(RoutingError) as caught:
+        routing.eligibility_report(
+            log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+            capacity_pools=[capacity.Pool(**_STALE_POOL)],
+            authorised_pools=["vendor-a-membership"], environment={}, now=clock,
+        )
+    assert "not a finite instant" in str(caught.value), (
+        "the refusal did not name the clock that is not a moment"
+    )
+
+
+@pytest.mark.parametrize("clock", [
+    pytest.param(True, id="boolean-true"),
+    pytest.param(False, id="boolean-false"),
+    pytest.param("1789870000", id="epoch-as-a-string"),
+    pytest.param("nan", id="nan-as-a-string"),
+])
+def test_eligibility_refuses_a_clock_that_is_not_an_epoch_second(tmp_path, clock):
+    """A boolean is an int in Python and was silently aged against epoch 1 or
+    0; a string clock died in the subtraction with the interpreter's own words.
+    A value the report cannot read as a moment is refused as what it is, never
+    coerced into a clock."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    with pytest.raises(RoutingError) as caught:
+        routing.eligibility_report(log, task_class="T", purpose=ROUTINE,
+                                   manifests=[manifest], environment={},
+                                   now=clock)
+    assert "not an epoch second" in str(caught.value)
+    assert type(clock).__name__ in str(caught.value), (
+        "the refusal did not say what the clock was instead"
+    )
+
+
+def test_eligibility_refuses_a_non_finite_clock_before_reading_the_log(tmp_path):
+    """The refusal is the report's first act on its inputs: a log whose shape
+    would itself be refused is not read first, because the clock supplied
+    against it was not a moment at all."""
+    log = tmp_path / "observations.jsonl"
+    log.write_text("[1, 2, 3]\n", encoding="utf-8")
+    with pytest.raises(RoutingError) as caught:
+        routing.eligibility_report(str(log), task_class="T", now=float("nan"))
+    assert "not a finite instant" in str(caught.value)
+    assert "observation line" not in str(caught.value), (
+        "the log was read before the clock that could not age it was refused"
+    )
+
+
+@pytest.mark.parametrize("clock,expect_stale", [
+    pytest.param(None, None, id="absent-clock-is-the-real-clock"),
+    pytest.param(1789870000, True, id="finite-pin"),
+    pytest.param(1789870000.5, True, id="finite-pin-float"),
+    pytest.param(0, False, id="finite-zero"),
+    pytest.param(-1, False, id="finite-negative"),
+])
+def test_eligibility_keeps_the_real_clock_and_every_finite_epoch(tmp_path, clock,
+                                                                 expect_stale):
+    """The refusal takes only clocks that are not moments. `now=None` still
+    ages against the real clock; a finite pin still ages the 2026-09-19 reading
+    STALE (the original oracle: pinned 1789870000 does not read it FRESH and
+    does not permit eligibility); and a finite zero or negative pin still says
+    the reading is observed in the future — ordinary epochs the arithmetic
+    already knew how to age."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        capacity_pools=[capacity.Pool(**_STALE_POOL)],
+        authorised_pools=["vendor-a-membership"], environment={}, now=clock,
+    )
+    row = report.rows[0]
+    if expect_stale is None:
+        assert row.pool is not None and row.pool.age_seconds is not None, (
+            "the real clock never aged the reading"
+        )
+        return
+    if expect_stale:
+        assert row.pool.freshness == "STALE" and row.eligible is False
+        assert any("capacity reading is STALE" in reason for reason in row.reasons)
+    else:
+        assert row.pool.freshness == UNKNOWN and row.pool.age_seconds < 0
+        assert any("observed in the future" in reason for reason in row.reasons)
+
+
+@pytest.mark.parametrize("pin", ["nan", "inf", "-inf", "infinity", "1e999"])
+@pytest.mark.parametrize("mode", ["human", "json"])
+def test_cli_eligibility_refuses_a_now_that_is_not_a_finite_instant(
+        tmp_path, capsys, pin, mode):
+    """The CLI took `--now` with `type=float`, so `nan` and `inf` parsed as
+    clocks and the report rendered exit 0 — `nan` printing the 2026-09-19 pool
+    FRESH and ELIGIBLE — while `-inf` surfaced as an integer-conversion
+    refusal from inside the row. Every non-finite spelling is refused at the
+    boundary instead: exit 2, one sentence naming the clock, no report on
+    stdout in either mode."""
+    log = _confirmed_log(tmp_path)
+    manifest_path, capacity_doc = _stale_capacity_documents(tmp_path)
+    argv = ["--eligibility", "--observations", str(log), "--task-class", "T",
+            "--manifest", str(manifest_path), "--authorised-pool",
+            "vendor-a-membership", "--capacity", str(capacity_doc),
+            f"--now={pin}"]
+    if mode == "json":
+        argv.append("--json")
+    status = routing._cli(argv)
+    captured = capsys.readouterr()
+    assert status == 2, f"--now {pin} was accepted as a clock"
+    assert captured.out == "", "a refused clock still rendered a report"
+    assert "not a finite instant" in captured.err
+    assert "FRESH" not in captured.out, "a stale reading was reported fresh"
+    assert captured.err.count("\n") == 1, "the refusal is one sentence, not a traceback"
+    assert "Traceback" not in captured.err and "infinity to integer" not in captured.err
+
+
+def test_cli_eligibility_refuses_a_non_finite_now_before_reading_capacity(
+        tmp_path, capsys):
+    """The refusal precedes the reads: a capacity document that cannot be
+    parsed is not even opened when the clock pinned against it is not a moment,
+    so the diagnostic names the clock and not the document."""
+    log = _confirmed_log(tmp_path)
+    broken = tmp_path / "capacity.json"
+    broken.write_text("not a json document", encoding="utf-8")
+    status = routing._cli(["--eligibility", "--observations", str(log),
+                           "--task-class", "T", "--capacity", str(broken),
+                           "--now=nan"])
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "not a finite instant" in captured.err
+    assert "the capacity document could not be read" not in captured.err, (
+        "the capacity document was read before the clock was refused"
+    )
+
+
+def test_cli_eligibility_keeps_the_real_clock_and_a_finite_pin(tmp_path, capsys):
+    """Controls, so the refusal took only what it should: with no `--now` the
+    report renders against the real clock, and the finite pin from the original
+    finding renders STALE, byte-identically on a second run."""
+    log = _confirmed_log(tmp_path)
+    manifest_path, capacity_doc = _stale_capacity_documents(tmp_path)
+    argv = ["--eligibility", "--observations", str(log), "--task-class", "T",
+            "--manifest", str(manifest_path), "--authorised-pool",
+            "vendor-a-membership", "--capacity", str(capacity_doc)]
+    assert routing._cli(argv) == 0
+    assert "age" in capsys.readouterr().out, "the real clock never aged anything"
+
+    assert routing._cli(argv + ["--now=1789870000"]) == 0
+    pinned = capsys.readouterr().out
+    assert "STALE" in pinned and "FRESH" not in pinned, (
+        "a finite pin read the 2026-09-19 pool fresh"
+    )
+    assert "NOT ELIGIBLE" in pinned
+    assert routing._cli(argv + ["--now=1789870000"]) == 0
+    assert capsys.readouterr().out == pinned, "the same pin rendered two different reports"
+
+
 # =============================================================================
 # T2 round 3, N3 — where the client IS declared, at other vendors, say so
 # =============================================================================

@@ -44,6 +44,7 @@ stronger.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 import unicodedata
@@ -1300,6 +1301,37 @@ def _refuse_non_object_observation_lines(source: "str") -> None:
             )
 
 
+def _clock_refusal(now: object) -> "str | None":
+    """Why `now` cannot be the instant a report ages capacity against, or None
+    when it can.
+
+    A supplied clock is an INPUT, and it used to be fed straight into the
+    subtraction that ages a reading: `nan` compares false on both sides of the
+    freshness horizon, so a pool observed months earlier read FRESH and its row
+    said ELIGIBLE; `inf` aged every reading past every horizon; `-inf` reached
+    the row and died on an integer conversion; a boolean was aged as epoch 1 or
+    0 without a word; and a string died in the subtraction with the
+    interpreter's own words. None of those is a moment, and none is coerced
+    into one: `None` stays the real clock, and any finite int or float —
+    pinned, zero or negative, as the arithmetic already understood — stays an
+    epoch second. Only a float can be NaN or infinity, so only a float is
+    tested for it.
+    """
+    if now is None:
+        return None
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return (
+            f"a clock of {type(now).__name__} is not an epoch second; a value this report "
+            f"cannot read as a moment is refused, never coerced into one"
+        )
+    if isinstance(now, float) and not math.isfinite(now):
+        return (
+            f"a clock of {now!r} is not a finite instant; no capacity reading can be aged "
+            f"against a moment that never occurs"
+        )
+    return None
+
+
 def eligibility_report(
     observations_path: "str",
     *,
@@ -1328,6 +1360,11 @@ def eligibility_report(
             f"purpose {purpose!r} is not one of {', '.join(PURPOSES)}; a report labelled with a "
             "purpose nobody defined would be a report nobody could read"
         )
+    clock_refusal = _clock_refusal(now)
+    if clock_refusal is not None:
+        # Before the log, the manifests or any pool is read: a clock that is
+        # not a moment refuses the report before it can mis-age anything.
+        raise RoutingError(clock_refusal)
     _refuse_non_object_observation_lines(observations_path)
     manifests = tuple(manifests)
     pools = tuple(capacity_pools)
@@ -1680,6 +1717,15 @@ def _eligibility_cli(args) -> int:
     if not args.task_class:
         print("--eligibility requires --task-class", file=sys.stderr)
         return 2
+    # A supplied `--now` that is not a finite epoch second is refused before any
+    # document is read: `nan` read a months-old pool as FRESH because no
+    # comparison on it is true, and the refusal belongs to the clock, not to
+    # whatever it would have aged. The same sentence the report API raises is
+    # the sentence printed here, so both boundaries refuse alike.
+    clock_refusal = _clock_refusal(args.now)
+    if clock_refusal is not None:
+        print(f"--now {clock_refusal}", file=sys.stderr)
+        return 2
 
     subject = None
     if args.subject_producer is not None:
@@ -1832,7 +1878,8 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument(
         "--now", default=None, type=float, metavar="EPOCH_SECONDS",
         help="the instant the eligibility report ages capacity readings against; pin it and two "
-             "runs over one capacity document are byte-identical",
+             "runs over one capacity document are byte-identical. A finite epoch second: NaN and "
+             "infinity name no moment and are refused",
     )
     args = parser.parse_args(argv)
 

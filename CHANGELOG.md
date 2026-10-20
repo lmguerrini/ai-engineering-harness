@@ -18,6 +18,9 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- Capacity eligibility refuses non-finite and mistyped report clocks before reading observations;
+  finite deterministic clocks retain their behavior, with API and CLI boundary regressions.
+
 - `docs/RP2.6.0-DESIGN-P1-provider-registry-and-billing-safety.md` — the authoritative design, frozen before
   implementation, with its oracles; `docs/RP2.6.0-DESIGN-P0-third-provider-slot.md` — the design it
   falsified and supersedes, kept as history.
