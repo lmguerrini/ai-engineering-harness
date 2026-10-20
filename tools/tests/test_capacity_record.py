@@ -9,9 +9,11 @@ of a project untouched — asserted by hashing the tree, not by reading source.
 
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -310,3 +312,59 @@ def test_check_help_and_dry_run_are_readonly(tmp_path):
     # And no residue: the atomic writer's temporary files are gone.
     assert sorted(path.name for path in tmp_path.iterdir()) == \
         ["CAPACITY.json", "CAPACITY.json.pool-a.quota.json"]
+
+
+# --- bounded acquisition (opt-in max_bytes) --------------------------------------------
+#
+# `read_pools` is the OWNING reader of the capacity record, so the byte bound
+# is an argument TO it rather than a second parser beside it. `None` is the
+# legacy call and reads the whole file exactly as before; a bound is validated
+# before anything opens, enforced on the READ itself (a file that grows after a
+# prior `stat` is still capped), and refuses a nonregular file WITHOUT
+# BLOCKING — `open(2)` on a FIFO blocks in the open.
+
+
+def test_read_pools_takes_an_opt_in_byte_bound_enforced_on_the_read(tmp_path):
+    record = _two_pool_record(tmp_path)
+    # The legacy call is unchanged: the whole file, no bound, same answer.
+    pools, quarantined = capacity_record.read_pools(record, now=_NOW)
+    assert len(pools) == 2 and quarantined == []
+    # A bound that holds the file is invisible to the caller.
+    pools, quarantined = capacity_record.read_pools(
+        record, now=_NOW, max_bytes=record.stat().st_size)
+    assert len(pools) == 2 and quarantined == []
+    with pytest.raises(IntegrityError) as caught:
+        capacity_record.read_pools(record, now=_NOW, max_bytes=16)
+    assert "larger" in caught.value.render()
+    assert "capacity record" in caught.value.render()
+
+
+@pytest.mark.parametrize("bad", [True, False, 0, -1, 1.5, "100"])
+def test_a_bad_byte_bound_is_a_named_refusal_before_anything_opens(tmp_path, bad):
+    record = _two_pool_record(tmp_path)
+    with pytest.raises(IntegrityError) as caught:
+        capacity_record.read_pools(record, now=_NOW, max_bytes=bad)
+    assert "max_bytes" in caught.value.render()
+    assert "positive whole number" in caught.value.render()
+
+
+def test_a_fifo_record_is_refused_without_blocking(tmp_path):
+    fifo = tmp_path / "CAPACITY.json"
+    try:
+        os.mkfifo(fifo)
+    except (OSError, AttributeError, NotImplementedError) as exc:
+        pytest.skip(f"a FIFO cannot be created here ({exc})")
+    box = {}
+
+    def _read():
+        try:
+            box["value"] = capacity_record.read_pools(fifo, now=_NOW, max_bytes=1024)
+        except BaseException as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=_read, daemon=True)
+    thread.start()
+    thread.join(3.0)
+    assert not thread.is_alive(), "read_pools(max_bytes=...) blocked on a FIFO"
+    assert isinstance(box["error"], IntegrityError)
+    assert "not a regular file" in box["error"].render()

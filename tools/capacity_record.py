@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -106,10 +107,67 @@ def _iso_utc(now: float) -> str:
     return datetime.fromtimestamp(float(now), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _load(path: str | Path) -> object:
-    """The JSON document at `path`, or a stated refusal."""
+def _check_byte_bound(max_bytes: object) -> None:
+    """A caller-stated byte bound, validated BEFORE anything is opened.
+
+    Opt-in: `None` is the legacy call and never reaches here. Stated here rather
+    than in the caller so the one reader that opens the file is the one that
+    names what a bad bound is — same shape as `_document` building and
+    validating before anything opens.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise IntegrityError("max_bytes is a positive whole number of bytes",
+                             found=_found(max_bytes))
+
+
+def _read_capped(target: Path, max_bytes: int) -> str:
+    """At most `max_bytes` bytes of `target` as text, from a REGULAR file only.
+
+    The bound is on the READ itself (`max_bytes + 1`, so an oversized file is
+    detected by the extra byte rather than held), never on a prior `stat`: a
+    file that grows between a size check and its read is still capped. The open
+    is nonblocking and the descriptor's own type is checked before anything is
+    read, because `open(2)` on a FIFO BLOCKS IN THE OPEN — a capacity record
+    named at a FIFO is a refusal, not a wedged reader.
+    """
+    descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        mode = os.fstat(descriptor).st_mode
+        if not stat.S_ISREG(mode):
+            raise IntegrityError(
+                "the capacity record is not a regular file, so it cannot be read bounded",
+                path=str(target), found=oct(stat.S_IFMT(mode)))
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(descriptor, max_bytes + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(descriptor)  # every path: refused, capped or read
+    if len(raw) > max_bytes:
+        raise IntegrityError(
+            "the capacity record is larger than this reader will hold",
+            path=str(target), limit=max_bytes, size_at_least=len(raw))
+    return raw.decode("utf-8")
+
+
+def _load(path: str | Path, *, max_bytes: int | None = None) -> object:
+    """The JSON document at `path`, or a stated refusal.
+
+    `max_bytes` is opt-in and `None` by default: every legacy call reads the
+    whole file exactly as it always did. A caller that owns a published bound
+    passes it, and the bound is enforced by THIS reader on the read itself.
+    """
+    try:
+        text = (Path(path).read_text(encoding="utf-8") if max_bytes is None
+                else _read_capped(Path(path), max_bytes))
+        return json.loads(text)
+    except IntegrityError:
+        raise
     except OSError as exc:
         raise IntegrityError(
             "the capacity record cannot be read", path=str(path), error=type(exc).__name__
@@ -220,15 +278,24 @@ def write(
     return document
 
 
-def read_pools(path: str | Path, *, now: float) -> tuple[list[capacity.Pool], list[str]]:
+def read_pools(path: str | Path, *, now: float,
+               max_bytes: "int | None" = None) -> tuple[list[capacity.Pool], list[str]]:
     """The record's readable pools and its quarantine sentences. Never writes.
 
     `now` is accepted because every reader in this pack takes the caller's
     clock rather than reading one of its own; reading a pool judges its SHAPE
     only, and the freshness verdict belongs to `check`, which reports it at
     the moment it is asked.
+
+    `max_bytes` is OPT-IN and `None` by default: the legacy call reads the whole
+    file, and a caller that owns a published bound (the dashboard, which states
+    one) passes it here rather than re-implementing this reader to enforce it.
+    The bound is validated before anything is opened, applied to the read
+    itself, and a nonregular file is refused without blocking.
     """
-    return _pools_from(_load(path))
+    if max_bytes is not None:
+        _check_byte_bound(max_bytes)
+    return _pools_from(_load(path, max_bytes=max_bytes))
 
 
 @dataclass(frozen=True)

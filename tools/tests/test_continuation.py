@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 from pathlib import Path
@@ -724,3 +725,73 @@ def test_the_two_identity_field_lists_cannot_drift_apart():
     import qualification
 
     assert tuple(continuation._IDENTITY_FIELDS) == tuple(qualification.IDENTITY_FIELDS)
+
+
+# --- bounded acquisition of an untrusted record (opt-in max_bytes) ---------------------
+#
+# `load` owns the record's semantics, so the byte bound is an argument TO it
+# rather than a second parser beside it. `None` is the legacy call and reads
+# the whole file exactly as before; a bound is validated before anything opens,
+# enforced on the READ itself (not a prior `stat`, which a growing file defeats)
+# and applies to REGULAR FILES ONLY, because `open(2)` on a FIFO blocks in the
+# open and a bound on the read alone would still wedge the reader at the door.
+
+
+def _watched(fn, *, timeout=3.0):
+    """Run `fn()` off-thread and fail — not hang — if it blocks."""
+    box = {}
+
+    def _run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise AssertionError(f"load blocked and did not return within {timeout}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def test_load_takes_an_opt_in_byte_bound_enforced_on_the_read(tmp_path):
+    record = _record(actionable=("write the gate record",))
+    path = continuation.save(record, tmp_path / "CONTINUATION.json")
+    # The legacy call is unchanged: the whole file, no bound, same answer.
+    assert continuation.load(path).as_dict() == record.as_dict()
+    # A bound that holds the file is invisible to the caller — including one
+    # exactly at the file's size, which is the boundary of the extra byte.
+    assert continuation.load(path, max_bytes=path.stat().st_size).as_dict() \
+        == record.as_dict()
+    with pytest.raises(PreconditionError) as caught:
+        continuation.load(path, max_bytes=8)
+    assert "larger" in caught.value.render()
+    assert "continuation record" in caught.value.render()
+
+
+@pytest.mark.parametrize("bad", [True, False, 0, -1, 1.5, "100", float("nan")])
+def test_a_bad_byte_bound_is_a_named_refusal_before_anything_opens(tmp_path, bad):
+    """`True` is an `int` in Python and a boolean is not a number of bytes; a
+    float or a numeric string is a bound nobody can guarantee. Refused by name,
+    before the file is so much as opened."""
+    path = tmp_path / "CONTINUATION.json"
+    continuation.save(_record(), path)
+    with pytest.raises(PreconditionError) as caught:
+        continuation.load(path, max_bytes=bad)
+    assert "max_bytes" in caught.value.render()
+    assert "positive whole number" in caught.value.render()
+
+
+def test_a_fifo_record_is_refused_without_blocking(tmp_path):
+    fifo = tmp_path / "CONTINUATION.json"
+    try:
+        os.mkfifo(fifo)
+    except (OSError, AttributeError, NotImplementedError) as exc:
+        pytest.skip(f"a FIFO cannot be created here ({exc})")
+
+    with pytest.raises(PreconditionError) as caught:
+        _watched(lambda: continuation.load(fifo, max_bytes=1024))
+    assert "not a regular file" in caught.value.render()

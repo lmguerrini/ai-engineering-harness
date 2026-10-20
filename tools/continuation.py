@@ -57,6 +57,7 @@ import json
 import math
 import os
 import re
+import stat
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1216,10 +1217,77 @@ def _checked_wait(entry) -> dict:
     return checked
 
 
-def load(path: str | Path) -> ContinuationRecord:
-    target = Path(path)
+def _check_byte_bound(max_bytes: object) -> int:
+    """A caller-stated byte bound, validated BEFORE anything is opened.
+
+    Opt-in: `None` is the legacy call and never reaches here. A bound that is
+    not a positive whole number is a named refusal rather than an accident
+    later — `True` is an `int` in Python and a boolean is not a number of
+    bytes, and a float or a numeric string is a bound nobody can guarantee.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise PreconditionError("max_bytes is a positive whole number of bytes",
+                                found=repr(max_bytes)[:60])
+    return max_bytes
+
+
+def _read_capped(target: Path, max_bytes: int) -> str:
+    """At most `max_bytes` bytes of `target` as text, from a REGULAR file only.
+
+    The bound is enforced on the READ itself — `max_bytes + 1`, so an oversized
+    file is DETECTED by the extra byte rather than held — and never on a prior
+    `stat`: a file that grows between a size check and its read is still capped,
+    because the cap is the read. The open is nonblocking and the descriptor's
+    own type is checked before anything is read, because `open(2)` on a FIFO
+    BLOCKS IN THE OPEN: a record named at a FIFO is a refusal, not a wedged
+    reader. `OSError` and decode failures pass through to `load`'s existing
+    named refusals; the two refusals this reader owns are `PreconditionError`.
+    """
+    descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        mode = os.fstat(descriptor).st_mode
+        if not stat.S_ISREG(mode):
+            raise PreconditionError(
+                "the continuation record is not a regular file, so it cannot be read bounded",
+                path=str(target), found=oct(stat.S_IFMT(mode)))
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(descriptor, max_bytes + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(descriptor)  # every path: refused, capped or read
+    if len(raw) > max_bytes:
+        raise PreconditionError(
+            "the continuation record is larger than this reader will hold",
+            path=str(target), limit=max_bytes, size_at_least=len(raw))
+    return raw.decode("utf-8")
+
+
+def load(path: str | Path, *, max_bytes: int | None = None) -> ContinuationRecord:
+    """Load a record, optionally through a byte bound enforced on the read.
+
+    `max_bytes` is OPT-IN and `None` by default: every legacy call reads the
+    whole file exactly as it always did, and that must not change. A caller that
+    owns a published bound (the dashboard, which states one) passes it, and the
+    owning parser — this function — is the one place the bound is applied, so
+    no second parser is invented to enforce it. A nonregular file is refused
+    without blocking; a record past the bound is refused before the parser is
+    invited to hold it.
+    """
+    target = Path(path)
+    if max_bytes is not None:
+        max_bytes = _check_byte_bound(max_bytes)
+    try:
+        text = (_read_capped(target, max_bytes) if max_bytes is not None
+                else target.read_text(encoding="utf-8"))
+        raw = json.loads(text)
+    except PreconditionError:
+        raise
     except OSError as exc:
         raise PreconditionError("the continuation record cannot be read",
                                 path=str(target), error=str(exc)) from exc
