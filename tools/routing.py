@@ -1380,6 +1380,14 @@ def eligibility_report(
     #: manifest names it — neither an absent pool nor a reading — and the row
     #: carries the sentence rather than a bare id, so the coordinator reads WHY.
     quarantined_pools: "Mapping[str, str] | None" = None,
+    #: The project's cost policy (D32), supplied by `--project`. When present it
+    #: is AUTHORITATIVE for this report: its `authorised_pools` are THE pools
+    #: `routability` is asked about — a caller's `authorised_pools` are not
+    #: silently merged with or replaced by it — and its mode dispositions are
+    #: applied to every row BEFORE any favourable eligibility or capacity
+    #: conclusion. `None` (the default) keeps every existing caller's behaviour
+    #: exactly as it was.
+    cost_policy: "capacity.CostPolicy | None" = None,
 ) -> EligibilityReport:
     """Every configuration this task class has evidence for, joined to what it
     would bill and how fresh its capacity is. **Lists and explains; dispatches
@@ -1396,9 +1404,25 @@ def eligibility_report(
         # Before the log, the manifests or any pool is read: a clock that is
         # not a moment refuses the report before it can mis-age anything.
         raise RoutingError(clock_refusal)
+    if cost_policy is not None and not isinstance(cost_policy, capacity.CostPolicy):
+        # The same defence `capacity._cost_policy_refusal` makes of a route
+        # fingerprint: a policy-shaped object nobody can read is a caller
+        # defect, refused loudly rather than read generously.
+        raise RoutingError(
+            "the cost policy supplied to this report is not a capacity.CostPolicy; a policy "
+            "this report cannot read is not a policy, and billing would then be judged against "
+            "nothing"
+        )
     _refuse_non_object_observation_lines(observations_path)
     manifests = tuple(manifests)
     pools = tuple(capacity_pools)
+    if cost_policy is not None:
+        # THE POLICY IS AUTHORITATIVE (D32), not an input to be unioned with
+        # the caller's: a project's pinned policy authorises exactly the pools
+        # it names, and a flag or caller list beside it is how an unauthorised
+        # pool reads as an authorised one. The pools `routability` is asked
+        # about are therefore REPLACED here, in one place, by the policy's own.
+        authorised_pools = tuple(cost_policy.authorised_pools)
     quarantined = dict(quarantined_pools) if quarantined_pools else {}
     graded = qualification.qualifications_from_observations(observations_path)
 
@@ -1496,6 +1520,26 @@ def eligibility_report(
             else:
                 vendor = observed_vendor
         row_reasons.extend(route.reasons)
+        # THE PROJECT'S COST POLICY, BEFORE ANY FAVOURABLE CONCLUSION (D32
+        # invariant 6, as `capacity.gate` applies it before any arithmetic): a
+        # mode the policy does not positively name 'allow' is refused, never
+        # presumed, whatever the route's own proof and whatever the window
+        # hold — the same order the capacity gate states, so a policy refusal
+        # here can never be outranked by a FRESH pool or a ROUTABLE route. The
+        # mode disposition is asked ONLY where a manifest matched: a row with
+        # no manifest is already NOT_ROUTABLE_UNKNOWN and has no mode to ask
+        # about. `routability` keeps its own verdict and its own vocabulary —
+        # this adds the policy's refusal beside it, never a second spelling of
+        # either.
+        policy_refusal: tuple[str, ...] = ()
+        if cost_policy is not None and manifest is not None:
+            mode = manifest.billing.billing_mode
+            if not cost_policy.allows_mode(mode):
+                policy_refusal = (
+                    f"the project's cost policy does not allow billing mode {mode!r}; a mode it "
+                    f"does not positively name 'allow' is refused, never presumed (D29)",
+                )
+                row_reasons.extend(policy_refusal)
 
         pool_state = None
         # A DUPLICATE POOL ID IS AN AMBIGUOUS READING, never a list-order
@@ -1577,7 +1621,7 @@ def eligibility_report(
                 "observed refusal withdraws the verdict"
             )
         reasons.extend(f"not independent — {problem}" for problem in independence)
-        eligible = verdict.allowed and not independence
+        eligible = verdict.allowed and not independence and not policy_refusal
         if pool_state is not None:
             if pool_state.remaining != UNKNOWN and pool_state.remaining <= 0:
                 eligible = False
@@ -1636,6 +1680,12 @@ def eligibility_report(
         notes.append(
             "independence is checked against a HYPOTHETICAL fresh dispatch of each configuration, "
             "not an actual one"
+        )
+    if cost_policy is not None:
+        notes.append(
+            "the project cost policy was applied before any favourable eligibility or capacity "
+            "conclusion: its authorised pools and its billing-mode dispositions govern every row "
+            "(D32), and registration alone routes nothing"
         )
     return EligibilityReport(
         task_class=task_class, purpose=purpose, require_distinct_vendor=require_distinct_vendor,
@@ -1871,12 +1921,74 @@ def _eligibility_cli(args) -> int:
         return 2
 
     manifests = []
-    try:
-        for path in args.manifests:
-            manifests.append(provider_manifest.load(path))
-    except Exception as exc:
-        print(f"a provider manifest could not be read: {exc}", file=sys.stderr)
-        return 2
+    cost_policy = None
+    project_notes: list[str] = []
+    if args.project is not None:
+        # PROJECT MODE. The contract is the single source of the manifests and
+        # of billing authorisation, exactly as `--project` is the single source
+        # of every other declaration it carries (D10/D31/D32). An override
+        # beside it is refused outright rather than compared for agreement: a
+        # refusal cannot widen authorisation, while an "exact agreement" check
+        # is one more place for a silently-different pin to pass as the pinned
+        # one. `--manifest` would bypass the digest pin entirely and
+        # `--authorised-pool` would widen (or silently replace) the pools the
+        # project's cost policy authorises.
+        if args.manifests:
+            print(
+                "--project and --manifest cannot be combined: in project mode the contract's "
+                "digest-pinned providers: declarations are the single source of manifests, and a "
+                "manifest beside them would silently replace pinned project policy", file=sys.stderr)
+            return 2
+        if args.authorised_pools:
+            print(
+                "--project and --authorised-pool cannot be combined: in project mode the "
+                "contract's cost_policy authorises the billing pools, and a flag beside it would "
+                "widen or silently replace the pinned policy", file=sys.stderr)
+            return 2
+        from project_contract import ProjectContract, provider_bindings
+
+        try:
+            contract = ProjectContract.load(args.project)
+            bindings = provider_bindings(contract)
+        except Exception as exc:
+            print(
+                f"the project contract could not be read, or a declared provider manifest could "
+                f"not be bound: {exc}", file=sys.stderr)
+            return 2
+        manifests = [binding.manifest for binding in bindings]
+        if contract.cost_policy is None:
+            # EXPLICIT PROJECT MODE DOES NOT INHERIT THE LEGACY EXEMPTION. A
+            # contract that declares no cost policy authorises no pool and
+            # allows no mode — `capacity.CostPolicy`'s own documented fail-
+            # closed default — rather than falling back to judging billing by
+            # flags this invocation never supplied. The note says which of the
+            # two states produced the verdict, because "declared none" and
+            # "declared a policy that refuses everything" render alike and are
+            # different facts a coordinator may repair differently.
+            cost_policy = capacity.CostPolicy()
+            project_notes.append(
+                "the project contract declares no cost_policy: in project mode no pool is "
+                "authorised and no billing mode is allowed — the fail-closed default, never the "
+                "legacy --authorised-pool behaviour"
+            )
+        else:
+            cost_policy = contract.cost_policy
+        project_notes.append(
+            f"project mode: {len(manifests)} provider manifest(s) from {_bounded(args.project)} "
+            f"joined through provider_bindings, each verified against its declared digest and "
+            f"provider_id; registration alone routes nothing"
+        )
+        project_notes.append(
+            "project mode: the observation log and the capacity document stay explicit — "
+            "--project supplies neither, and no project observations file is read"
+        )
+    else:
+        try:
+            for path in args.manifests:
+                manifests.append(provider_manifest.load(path))
+        except Exception as exc:
+            print(f"a provider manifest could not be read: {exc}", file=sys.stderr)
+            return 2
 
     capacity_pools = []
     capacity_notes = []
@@ -1941,11 +2053,17 @@ def _eligibility_cli(args) -> int:
             manifests=manifests, capacity_pools=capacity_pools,
             authorised_pools=args.authorised_pools, environment=environment,
             quarantined_pools=quarantined_pools or None, now=args.now,
+            cost_policy=cost_policy,
         )
     except Exception as exc:
         print(f"the eligibility report could not be rendered: {exc}", file=sys.stderr)
         return 2
 
+    if project_notes:
+        # The project-mode disclosures render beside the report's own notes, in
+        # both the text render and `--json`, so a coordinator reading either
+        # sees which source produced the verdict and what it did not supply.
+        report = _replace(report, notes=report.notes + tuple(project_notes))
     if capacity_notes:
         report = _replace(
             report,
@@ -1990,6 +2108,16 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument("--subject-vendor", default=None, metavar="VENDOR")
     parser.add_argument("--manifest", dest="manifests", action="append", default=[], metavar="PATH",
                          help="a provider manifest to join against; repeatable")
+    parser.add_argument(
+        "--project", default=None, metavar="PROJECT.yaml",
+        help="with --eligibility, the project contract that supplies the digest-pinned provider "
+             "manifests (providers:, verified by provider_bindings) and the cost policy "
+             "(cost_policy: authorised pools and billing-mode dispositions) this report judges "
+             "billing against. Refused without --eligibility, and --manifest/--authorised-pool "
+             "are refused beside it. It supplies NEITHER the observation log NOR the capacity "
+             "document: those stay the explicit --observations/--capacity inputs, and no project "
+             "observations file is read",
+    )
     parser.add_argument("--capacity", default=None, metavar="CAPACITY.json")
     parser.add_argument("--authorised-pool", dest="authorised_pools", action="append", default=[],
                          metavar="ID", help="a billing_pool_id authorised for this dispatch; repeatable")
@@ -2004,6 +2132,15 @@ def _cli(argv: list[str]) -> int:
              "infinity name no moment and are refused",
     )
     args = parser.parse_args(argv)
+
+    if args.project is not None and not args.eligibility:
+        # Stated, never silently ignored: the routing-state path above reads no
+        # project declarations, and a `--project` it accepted there would be a
+        # flag that changed nothing while appearing to change everything.
+        print(
+            "--project supplies the eligibility report's project-pinned declarations; it is read "
+            "only with --eligibility", file=sys.stderr)
+        return 2
 
     if args.eligibility:
         return _eligibility_cli(args)

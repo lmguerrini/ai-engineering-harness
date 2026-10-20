@@ -2709,3 +2709,507 @@ def test_two_elements_of_one_pool_id_still_refuse_the_reading(tmp_path, capsys):
                in reason for reason in row["reasons"])
     assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row["reasons"])
     assert not any("was quarantined" in reason for reason in row["reasons"])
+
+
+# =============================================================================
+# `--eligibility --project`: the declared CLI join (D31/D32)
+#
+# The project contract is the single source of the manifests (pinned by digest
+# and provider identity, verified by `provider_bindings`) and of billing
+# authorisation (`cost_policy:` authorised pools and mode dispositions). Every
+# case below is the join a coordinator runs: a synthetic PROJECT.yaml, a
+# digest-pinned manifest, a confirmed log and an explicit capacity document.
+# =============================================================================
+
+
+def _write_project_manifest(root, document=None, name="providers/vendor-a-plan.json"):
+    """One provider manifest on disk where a `providers:` declaration pins it."""
+    from pathlib import Path
+
+    path = Path(root) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document if document is not None else _manifest_mapping()),
+                    encoding="utf-8")
+    return path
+
+
+def _providers_block(digest, locator="providers/vendor-a-plan.json"):
+    return (
+        "providers:\n"
+        "  - id: vendor-a-plan\n"
+        f"    locator: {locator}\n"
+        f"    digest: {digest}\n"
+        '    note: "authorised by decision-a-1"\n'
+    )
+
+
+def _cost_policy_block(pools=("vendor-a-membership",), modes=None):
+    """A `cost_policy:` block in the parser's subset. Modes default to the
+    template's own stance; every mode the block does not name is refused by
+    `cost_policy_from` itself, which is the fixture's own fail-closed rule."""
+    if modes is None:
+        modes = {"subscription": "allow", "local": "allow",
+                 "prepaid_existing": "refuse", "metered_api": "refuse"}
+    lines = ["cost_policy:", "  authorised_pools:"]
+    lines += [f"    - {pool}" for pool in pools] or ["    []"]
+    lines.append("  modes:")
+    lines += [f"    {mode}: {disposition}" for mode, disposition in modes.items()]
+    return "\n".join(lines) + "\n"
+
+
+def _project_contract(root, body):
+    from pathlib import Path
+
+    path = Path(root) / "PROJECT.yaml"
+    path.write_text("project:\n  name: eligibility-fixture\n" + body, encoding="utf-8")
+    return path
+
+
+def _capacity_document(root, *, age_s=60.0, remaining=100):
+    """The explicit capacity input: a 2.5-shaped readable element, exactly the
+    document a coordinator hands `--capacity`. `--project` never supplies it."""
+    document = root / "CAPACITY.json"
+    document.write_text(json.dumps({"pools": [{
+        "pool_id": "vendor-a-membership", "remaining": remaining, "unit": "req",
+        "observed_at": _pinned_iso(_PINNED_NOW - age_s),
+    }]}), encoding="utf-8")
+    return document
+
+
+def _project_argv(root, log, capacity_doc=None, *, extra=()):
+    argv = ["--eligibility", "--observations", str(log), "--task-class", "T",
+            "--project", str(root / "PROJECT.yaml")]
+    if capacity_doc is not None:
+        argv += ["--capacity", str(capacity_doc), "--now", str(_PINNED_NOW)]
+    return argv + list(extra)
+
+
+def test_project_mode_reports_the_established_route(tmp_path, capsys, monkeypatch):
+    """The join the scope declared: a synthetic project, a digest-pinned
+    provider and an allowed pool produce the established-route report —
+    ROUTABLE, eligible, availability SUPPOSED because a report dispatches
+    nothing."""
+    import os
+
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+
+    # Names only, and only the names a controlled environment carries: the
+    # process running the suite cannot be trusted to be free of *_API_KEY.
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    status = routing._cli(_project_argv(
+        tmp_path, log, _capacity_document(tmp_path),
+        extra=["--environment-from-current-process", "--json"]))
+    captured = capsys.readouterr()
+    assert status == 0, "the report refused to render:\n" + captured.out + captured.err
+    payload = json.loads(captured.out)
+    row = payload["rows"][0]
+    assert row["routability"] == provider_manifest.ROUTABLE
+    assert row["eligible"] is True
+    assert row["availability_supposed"] is True
+    assert row["provider_id"] == "vendor-a-plan"
+    notes = " ".join(payload["notes"])
+    assert "registration alone routes nothing" in notes
+    assert "no project observations file is read" in notes, (
+        "the report must document that --project supplies neither the log nor the capacity "
+        "document"
+    )
+
+
+def test_project_mode_local_route_needs_no_environment_flag(tmp_path, capsys):
+    """A `local` route is judged on its pool alone (`routability`'s own rule),
+    so the established-route report renders without the environment flag — the
+    same disposition vocabulary, no second parser."""
+    manifest_path = _write_project_manifest(
+        tmp_path, _manifest_mapping(billing_overrides={"billing_mode": "local"}))
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+
+    status = routing._cli(_project_argv(tmp_path, log, _capacity_document(tmp_path),
+                                        extra=["--json"]))
+    captured = capsys.readouterr()
+    assert status == 0, captured.err
+    row = json.loads(captured.out)["rows"][0]
+    assert row["routability"] == provider_manifest.ROUTABLE
+    assert row["eligible"] is True
+
+
+def test_project_mode_refuses_a_manifest_override(tmp_path, capsys):
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log, extra=["--manifest", str(manifest_path)]))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "--project and --manifest cannot be combined" in captured.err
+    assert "silently replace pinned project policy" in captured.err
+
+
+def test_project_mode_refuses_an_authorised_pool_override(tmp_path, capsys):
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(
+        tmp_path, log, extra=["--authorised-pool", "vendor-a-membership"]))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "--project and --authorised-pool cannot be combined" in captured.err
+
+
+def test_project_mode_without_a_providers_declaration_refuses_to_guess(tmp_path, capsys):
+    """A contract with no `providers:` block is 'nobody said', not 'none
+    declared': `provider_bindings` refuses, and project mode does not quietly
+    fall back to the legacy flags this invocation never supplied."""
+    _project_contract(tmp_path, _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "not the same as declaring none" in captured.err
+
+
+def test_project_mode_with_no_cost_policy_authorises_nothing(tmp_path, capsys):
+    """Explicit project mode does not inherit the legacy exemption: a contract
+    that declares no cost policy leaves every pool unauthorised and every mode
+    refused — the fail-closed default, stated as a note, never a silent
+    fallback to judging billing by flags nobody passed."""
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest))
+    log = _confirmed_log(tmp_path)
+
+    status = routing._cli(_project_argv(
+        tmp_path, log, _capacity_document(tmp_path),
+        extra=["--environment-from-current-process", "--json"]))
+    captured = capsys.readouterr()
+    assert status == 0, "the report still renders: it reports, it does not refuse to look"
+    payload = json.loads(captured.out)
+    row = payload["rows"][0]
+    assert row["routability"] == routing.NOT_ROUTABLE_UNAUTHORISED
+    assert row["eligible"] is False
+    notes = " ".join(payload["notes"])
+    assert "declares no cost_policy" in notes
+    assert "never the legacy --authorised-pool behaviour" in notes
+
+
+def test_project_mode_refuses_a_digest_drift(tmp_path, capsys):
+    """The pin has teeth at the eligibility join too: a manifest whose bytes
+    changed after the digest was recorded is a refusal, never an update."""
+    manifest_path = _write_project_manifest(tmp_path)
+    _project_contract(tmp_path, _providers_block("d" * 64) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "does not match the declared digest" in captured.err
+
+
+def test_project_mode_refuses_an_identity_mismatch(tmp_path, capsys):
+    """A locator is not an identity: the manifest at the pinned bytes declares
+    another provider, and the join refuses rather than read generously."""
+    document = _manifest_mapping()
+    document["provider_id"] = "somebody-else"
+    manifest_path = _write_project_manifest(tmp_path, document)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "not an identity" in captured.err
+
+
+def test_project_mode_refuses_a_missing_required_manifest(tmp_path, capsys):
+    """`required` governs absence only, and the default is required: a declared
+    locator with nothing installed blocks the report rather than exempting it."""
+    _project_contract(tmp_path, _providers_block("e" * 64) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "is not installed there" in captured.err
+
+
+def test_project_mode_refuses_an_unreadable_contract(tmp_path, capsys):
+    """An unreadable contract is a stated refusal (exit 2, a sentence), never
+    a traceback and never an empty report."""
+    from pathlib import Path
+
+    (tmp_path / "PROJECT.yaml").write_text("project:\n\tname: tabbed\n", encoding="utf-8")
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "could not be read" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_project_mode_a_metered_target_is_refused_whatever_it_costs(tmp_path, capsys):
+    """Registration routes nothing (D31/D34): the metered manifest is declared,
+    pinned and bound, and the report still refuses it — by routability's own
+    hard deny and by the policy, which may never allow metered (D32)."""
+    manifest_path = _write_project_manifest(
+        tmp_path, _manifest_mapping(billing_overrides={"billing_mode": "metered_api"}))
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log, _capacity_document(tmp_path),
+                                        extra=["--json"]))
+    captured = capsys.readouterr()
+    assert status == 0
+    row = json.loads(captured.out)["rows"][0]
+    assert row["routability"] == routing.NOT_ROUTABLE_BILLING
+    assert row["eligible"] is False
+    assert any("cost policy does not allow billing mode 'metered_api'" in reason
+               for reason in row["reasons"])
+
+
+def test_project_mode_a_policy_refused_mode_outranks_a_routable_route(
+        tmp_path, capsys, monkeypatch):
+    """THE order the task states: the project's billing policy is applied
+    BEFORE any favourable eligibility or capacity conclusion. Here the route is
+    fully established — pinned, authorised-by, credentialed, pool authorised,
+    FRESH — and the policy still refuses the mode, so the row is not eligible
+    and says so in the policy's own words."""
+    import os
+
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block(
+        modes={"subscription": "refuse", "local": "allow",
+               "prepaid_existing": "refuse", "metered_api": "refuse"}))
+    log = _confirmed_log(tmp_path)
+
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    status = routing._cli(_project_argv(
+        tmp_path, log, _capacity_document(tmp_path),
+        extra=["--environment-from-current-process", "--json"]))
+    captured = capsys.readouterr()
+    assert status == 0
+    row = json.loads(captured.out)["rows"][0]
+    assert row["routability"] == provider_manifest.ROUTABLE, (
+        "fixture is inert unless the route itself is established: the policy, not the route, "
+        "must be the thing that refuses"
+    )
+    assert row["eligible"] is False
+    assert any("cost policy does not allow billing mode 'subscription'" in reason
+               for reason in row["reasons"])
+
+
+def test_project_mode_an_unknown_target_is_not_routable_unknown(tmp_path, capsys):
+    """`providers: []` states the project routes through no declared provider:
+    the report renders and every row is NOT_ROUTABLE_UNKNOWN — a claim bound
+    and honoured, never a guess and never a legacy exemption."""
+    _project_contract(tmp_path, "providers: []\n" + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(tmp_path, log, _capacity_document(tmp_path),
+                                        extra=["--json"]))
+    captured = capsys.readouterr()
+    assert status == 0
+    row = json.loads(captured.out)["rows"][0]
+    assert row["routability"] == routing.NOT_ROUTABLE_UNKNOWN
+    assert row["eligible"] is False
+    assert any("no declared provider manifest covers this configuration" in reason
+               for reason in row["reasons"])
+
+
+def test_project_mode_a_poisoned_environment_name_refuses_the_route(
+        tmp_path, capsys, monkeypatch):
+    """Names only: a forbidden environment variable NAME poisons the route
+    exactly as it does on the legacy path, and its VALUE never prints."""
+    import os
+
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin",
+                                        "VENDOR_A_API_KEY": "must-not-print"})
+    status = routing._cli(_project_argv(
+        tmp_path, log, _capacity_document(tmp_path),
+        extra=["--environment-from-current-process", "--json"]))
+    captured = capsys.readouterr()
+    assert status == 0
+    assert "must-not-print" not in captured.out
+    row = json.loads(captured.out)["rows"][0]
+    assert row["routability"] == routing.NOT_ROUTABLE_BILLING
+    assert row["eligible"] is False
+
+
+def test_project_mode_keeps_the_capacity_sources_own_freshness(tmp_path, capsys):
+    """A STALE explicit capacity reading still refuses eligibility in project
+    mode, at the same horizon the legacy path ages it against: the policy join
+    changed the billing question, not the capacity question."""
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+
+    status = routing._cli(_project_argv(
+        tmp_path, log, _capacity_document(tmp_path, age_s=5 * 3600),
+        extra=["--json"]))
+    captured = capsys.readouterr()
+    assert status == 0
+    row = json.loads(captured.out)["rows"][0]
+    assert row["pool"]["freshness"] == "STALE"
+    assert row["eligible"] is False
+    assert any("capacity reading is STALE" in reason for reason in row["reasons"])
+
+
+def test_project_mode_refuses_a_clock_that_is_not_a_moment(tmp_path, capsys):
+    manifest_path = _write_project_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    _project_contract(tmp_path, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(tmp_path)
+    status = routing._cli(_project_argv(
+        tmp_path, log, _capacity_document(tmp_path), extra=["--now", "nan"]))
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "not a finite instant" in captured.err
+
+
+def test_project_is_refused_without_eligibility(tmp_path, capsys):
+    """The routing-state path reads no project declarations: a `--project` it
+    accepted there would be a flag that changed nothing while appearing to
+    change everything. Refused, stated, never ignored."""
+    log = _confirmed_log(tmp_path)
+    _project_contract(tmp_path, "")
+    status = routing._cli([str(log), "--project", str(tmp_path / "PROJECT.yaml")])
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "only with --eligibility" in captured.err
+
+
+def test_project_mode_is_read_only_over_the_project_it_reads(tmp_path, capsys):
+    """Eligibility reports and stores nothing: a real subprocess invocation
+    over a synthetic project must leave every file byte-identical — contract,
+    manifest, log and capacity document alike."""
+    import hashlib
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(tmp_path)
+    manifest_path = _write_project_manifest(root)
+    digest = provider_manifest.manifest_digest(manifest_path)
+    contract = _project_contract(root, _providers_block(digest) + _cost_policy_block())
+    log = _confirmed_log(root)
+    capacity_doc = _capacity_document(root)
+
+    def snapshot():
+        return {
+            str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(root.rglob("*")) if path.is_file()
+        }
+
+    before = snapshot()
+    result = subprocess.run(
+        [sys.executable, str(Path(routing.__file__).parent / "routing.py"),
+         "--eligibility", "--observations", str(log), "--task-class", "T",
+         "--project", str(contract), "--capacity", str(capacity_doc),
+         "--now", str(_PINNED_NOW)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    assert snapshot() == before, "the eligibility report wrote something"
+
+
+def test_the_legacy_manifest_and_pool_invocation_is_unchanged(tmp_path, capsys, monkeypatch):
+    """The 2.5/2.6 explicit invocation keeps its own report semantics: no
+    project, no policy, the caller's manifest and pools governing as before."""
+    import os
+
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    status = routing._cli(
+        ["--eligibility", "--observations", str(log), "--task-class", "T",
+         "--manifest", str(manifest_path), "--authorised-pool", "vendor-a-membership",
+         "--environment-from-current-process", "--capacity",
+         str(_capacity_document(tmp_path)), "--now", str(_PINNED_NOW), "--json"])
+    captured = capsys.readouterr()
+    assert status == 0, captured.err
+    payload = json.loads(captured.out)
+    row = payload["rows"][0]
+    assert row["routability"] == provider_manifest.ROUTABLE
+    assert row["eligible"] is True
+    assert "project mode" not in " ".join(payload["notes"]), (
+        "a report with no --project must not carry project-mode disclosures"
+    )
+
+
+# --- the API control: `eligibility_report(cost_policy=...)` --------------------
+
+
+def _policy(pools=("vendor-a-membership",), allowed=("subscription", "local")):
+    """A CostPolicy over the whole declared vocabulary, so a case can vary one
+    disposition and be refused for that alone."""
+    return capacity.CostPolicy(
+        authorised_pools=tuple(pools),
+        mode_dispositions={
+            mode: (capacity.ALLOW if mode in allowed else capacity.REFUSE_MODE)
+            for mode in provider_manifest.BILLING_MODES
+        },
+    )
+
+
+def test_the_report_applies_the_cost_policy_before_a_favourable_conclusion(tmp_path):
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    pool = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
+                         observed_at=_pinned_iso(_PINNED_NOW - 60))
+    refused = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[pool],
+        environment={}, now=_PINNED_NOW, cost_policy=_policy(allowed=("local",)))
+    row = refused.rows[0]
+    assert row.routability == provider_manifest.ROUTABLE, (
+        "fixture is inert: the route itself must be established so the POLICY refuses it"
+    )
+    assert row.eligible is False
+    assert any("cost policy does not allow billing mode 'subscription'" in reason
+               for reason in row.reasons)
+
+    allowed = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[pool],
+        environment={}, now=_PINNED_NOW, cost_policy=_policy())
+    assert allowed.rows[0].eligible is True
+
+
+def test_the_cost_policies_pools_are_authoritative_not_merged(tmp_path):
+    """A caller's `authorised_pools` are not unioned with the policy's: the
+    pinned policy is replaced-with never added-to, so a pool it does not name
+    stays unauthorised however the caller spells it."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={},
+        cost_policy=_policy(pools=(), allowed=("subscription", "local")))
+    row = report.rows[0]
+    assert row.routability == routing.NOT_ROUTABLE_UNAUTHORISED
+    assert row.eligible is False
+
+
+def test_without_a_cost_policy_the_callers_pools_still_govern(tmp_path):
+    """The regression guard for every existing caller: `cost_policy=None` (the
+    default) keeps the caller's authorised pools and the legacy verdict."""
+    log = _confirmed_log(tmp_path)
+    manifest = _provider_manifest()
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={})
+    assert report.rows[0].routability == provider_manifest.ROUTABLE
+
+
+def test_a_policy_object_nobody_can_read_is_refused(tmp_path):
+    log = _confirmed_log(tmp_path)
+    with pytest.raises(routing.RoutingError, match="not a capacity.CostPolicy"):
+        routing.eligibility_report(log, task_class="T", cost_policy=object())
