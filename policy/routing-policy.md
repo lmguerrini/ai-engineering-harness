@@ -97,6 +97,24 @@ loudly as an absent one.
 `unprobed` answer and ranks nothing. `policy/routing-table.md` is that view and
 says so.
 
+## Identity convention (D30)
+
+`family` denotes the model vendor, by convention; `client` — and, where one
+exists, the `gateway` it records — identifies the transport, never the vendor.
+A leg declared cross-provider is satisfied only by a distinct vendor on both
+sides, computed on the producer's derivation: two gateways of one model vendor
+are one vendor's reading, not two, and a vendor that is UNKNOWN — or recorded
+as something that is not a vendor slug — refuses the leg rather than passing
+it. A re-hosted model therefore keys a different configuration and the same
+vendor. Proof outranks naming: what the execution surface actually reported —
+the observed model, the route fingerprint's provider/gateway/credential
+reference/pool/mode — is the identity, and a requested alias or a client's own
+branding is a claim that never overwrites it. Generic examples only: `vendor-a`
+via `gateway-one` against `vendor-a` via `gateway-two` is not a cross-vendor
+leg; `vendor-a` against `vendor-b` is; `vendor-a` against an unrecorded vendor
+refuses. `vendor` and `gateway` are derivation fields — they add no
+qualification dimension and change no routing choice.
+
 ## The ladder, and the one way onto it
 
     DISCOVERED -> UNPROBED -> PROVISIONAL -> CONFIRMED
