@@ -13,7 +13,12 @@ import pytest
 
 from pathlib import Path
 
-from project_contract import ContractError, ProjectContract, parse_yaml_subset
+from project_contract import (
+    ContractError,
+    ProjectContract,
+    parse_yaml_subset,
+    provider_bindings,
+)
 
 
 def test_parses_the_shape_the_contract_template_actually_uses():
@@ -492,3 +497,280 @@ def test_a_relative_declaration_names_what_the_filesystem_says_it_names(
     assert resolved == str(project / declared), (
         f"the contract rewrote `{declared}` to {resolved!r}. An absolute declaration is "
         f"returned as declared; a relative one is rooted and otherwise left alone")
+
+
+# --- providers: and cost_policy: (D31/D32) ------------------------------------
+#
+# A provider is one declared manifest, pinned by digest the way an adapter is;
+# the cost policy names the pools a project authorises billing against and its
+# disposition for each billing mode. Both blocks are additive: a 2.5 contract
+# that carries neither keeps parsing exactly as before. Fixtures use invented
+# vendor names, per the convention test_provider_manifest.py states.
+
+import provider_manifest  # noqa: E402  (placed with the section it serves)
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+TEMPLATE = ROOT / "templates" / "PROJECT.yaml.template"
+
+
+def _manifest_document(**billing_overrides):
+    """One valid provider manifest for an invented vendor, overridable."""
+    billing = {
+        "billing_mode": "subscription", "billing_pool_id": "vendor-a-membership",
+        "windows": ["rolling_5h", "weekly"], "authorised_by": "decision-a-1",
+        "overage_enabled": False, "auto_topup_enabled": False,
+        "metered_fallback_enabled": False,
+    }
+    billing.update(billing_overrides)
+    return {
+        "schema": "runtime-pack-provider-1",
+        "provider_id": "vendor-a-plan",
+        "vendor": "vendor-a",
+        "gateway": "gateway-a.example",
+        "surfaces": [{"surface": "cli-a", "client": "worker-a@gateway-a.example",
+                      "protocol": "anthropic-compatible"}],
+        "adapter": "anthropic-compatible-worker",
+        "credential": {"kind": "subscription_key", "env_file_ref": "VENDOR_A_KEY_FILE",
+                       "generic_env_forbidden": ["VENDOR_A_API_KEY"]},
+        "billing": billing,
+        "capacity_observer": {"source": "human-reading", "freshness_horizon_s": 3600,
+                              "command": None},
+        "discovery": None,
+        "private_terms": ["plan-key-a"],
+    }
+
+
+def _write_manifest(root, document=None, name="providers/vendor-a-plan.json"):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document if document is not None else _manifest_document()),
+                    encoding="utf-8")
+    return path
+
+
+COST_POLICY_BLOCK = (
+    "cost_policy:\n"
+    "  authorised_pools:\n"
+    "    - vendor-a-membership\n"
+    "  modes:\n"
+    "    subscription: allow\n"
+    "    local: allow\n"
+    "    prepaid_existing: refuse\n"
+    "    metered_api: refuse\n"
+)
+
+# Every mode allowed, so a case below can vary ONE field and be refused for
+# that field alone. (`modes: {}` is itself outside the parser's subset — flow
+# mappings are refused — so a "valid" modes block is spelled out in full.)
+_FULL_MODES = (
+    "  modes:\n"
+    "    subscription: allow\n"
+    "    local: allow\n"
+    "    prepaid_existing: allow\n"
+    "    metered_api: refuse\n"
+)
+
+
+def _providers_block(digest, locator="providers/vendor-a-plan.json"):
+    return (
+        "providers:\n"
+        "  - id: vendor-a-plan\n"
+        f"    locator: {locator}\n"
+        f"    digest: {digest}\n"
+        '    note: "authorised by decision-a-1"\n'
+    )
+
+
+def test_a_contract_that_declares_neither_block_keeps_the_2_5_shape(tmp_path):
+    """The compatibility half of the deliverable: a contract from before these
+    declarations existed loads unchanged, and the new fields are the ABSENCE
+    they are documented to be — not an empty policy, not an empty registry."""
+    contract, pack = _write_contract(tmp_path, "project:\n  name: legacy\n")
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    assert loaded.providers is None
+    assert loaded.cost_policy is None
+
+
+def test_provider_declarations_parse_and_pin_like_adapter_declarations(tmp_path):
+    path = _write_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(path)
+    contract, pack = _write_contract(tmp_path, _providers_block(digest))
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    assert loaded.providers is not None and len(loaded.providers) == 1
+    declaration = loaded.providers[0]
+    assert declaration.id == "vendor-a-plan"
+    assert declaration.locator == "providers/vendor-a-plan.json"
+    assert declaration.digest == digest
+    assert declaration.required is True
+    assert declaration.note == "authorised by decision-a-1"
+
+
+def test_a_present_providers_block_with_no_entries_declares_none(tmp_path):
+    """Not the same as the block being absent: `None` is 'nobody said', `()` is
+    'somebody said none' — the same distinction `adapters:` makes."""
+    contract, pack = _write_contract(tmp_path, "providers: []\n")
+    assert ProjectContract.load(contract, pack_root=pack).providers == ()
+
+    bare, bare_pack = _write_contract(tmp_path / "b", "providers:\n")
+    assert ProjectContract.load(bare, pack_root=bare_pack).providers == ()
+
+
+@pytest.mark.parametrize("block", [
+    "providers: vendor-a-plan\n",
+    "providers:\n  - vendor-a-plan\n",
+    "providers:\n  - id: vendor-a-plan\n",
+    "providers:\n  - id: vendor-a-plan\n    locator: providers/x.json\n",
+    "providers:\n  - id: vendor-a-plan\n    locator: providers/x.json\n    digest: not-a-digest\n",
+    "providers:\n  - id: Vendor-A\n    locator: providers/x.json\n    digest: " + "a" * 64 + "\n",
+    "providers:\n  - id: vendor-a-plan\n    locator: providers/x.json\n    digest: " + "a" * 64 + "\n"
+    "    required: maybe\n",
+    "providers:\n  - id: vendor-a-plan\n    locator: providers/x.json\n    digest: " + "a" * 64 + "\n"
+    "    note: 7\n",
+    "providers:\n  - id: vendor-a-plan\n    locator: providers/x.json\n    digest: " + "a" * 64 + "\n"
+    "    isolation: worktree\n",
+    "providers:\n  - id: vendor-a-plan\n    locator: providers/x.json\n    digest: " + "a" * 64 + "\n"
+    "  - id: vendor-a-plan\n    locator: providers/y.json\n    digest: " + "b" * 64 + "\n",
+], ids=["not a list", "entry not a mapping", "no locator", "no digest", "bad digest",
+        "id not a slug", "required not a bool", "note not a string", "unknown field",
+        "id declared twice"])
+def test_a_providers_block_this_reader_cannot_read_exactly_is_refused(tmp_path, block):
+    contract, pack = _write_contract(tmp_path, block)
+    with pytest.raises(ContractError):
+        ProjectContract.load(contract, pack_root=pack)
+
+
+@pytest.mark.parametrize("bad_locator", [
+    "/" + "providers/x.json",
+    "~" + "/providers/x.json",
+    "x/" + ".." + "/providers/x.json",
+    "C:" + "\\providers\\x.json",
+    "\\" * 2 + "srv\\providers\\x.json",
+], ids=["absolute", "home-relative", "parent-escaping", "drive-rooted", "unc"])
+def test_a_locator_that_points_outside_the_project_is_refused(tmp_path, bad_locator):
+    """A manifest is project-declared data (D31): the locator is relative to
+    the contract, assembled at runtime so no path literal sits in this file."""
+    digest = "c" * 64
+    contract, pack = _write_contract(tmp_path, _providers_block(digest, locator=bad_locator))
+    with pytest.raises(ContractError, match="project-declared data"):
+        ProjectContract.load(contract, pack_root=pack)
+
+
+def test_a_cost_policy_parses_into_the_gate_s_own_vocabulary(tmp_path):
+    contract, pack = _write_contract(tmp_path, COST_POLICY_BLOCK)
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    assert loaded.cost_policy is not None
+    assert loaded.cost_policy.authorised_pools == ("vendor-a-membership",)
+    assert loaded.cost_policy.allows_mode("subscription")
+    assert loaded.cost_policy.allows_mode("local")
+    assert not loaded.cost_policy.allows_mode("metered_api")
+    assert not loaded.cost_policy.allows_mode("prepaid_existing")
+
+
+@pytest.mark.parametrize("block, complaint", [
+    ("cost_policy:\n", "declared with no content"),
+    ("cost_policy: []\n", "must be a mapping"),
+    ("cost_policy:\n  modes:\n    subscription: allow\n", "authorised_pools is required"),
+    ("cost_policy:\n  authorised_pools: []\n", "modes is required"),
+    ("cost_policy:\n  budget: 5\n" + _FULL_MODES, "does not implement"),
+    ("cost_policy:\n  authorised_pools: []\n  modes:\n    subscription: maybe\n", "'allow' or 'refuse'"),
+    ("cost_policy:\n  authorised_pools: []\n  modes:\n    barter: allow\n", "outside the declared"),
+    ("cost_policy:\n  authorised_pools: []\n  modes:\n    metered_api: allow\n", "never"),
+    ("cost_policy:\n  authorised_pools: vendor-a-membership\n" + _FULL_MODES, "must be a list"),
+    ("cost_policy:\n  authorised_pools: [Vendor A]\n" + _FULL_MODES, "billing-pool ids"),
+], ids=["bare key", "not a mapping", "no pools", "no modes", "unknown field",
+        "bad disposition", "unknown mode", "metered allowed", "pools scalar",
+        "pool not a slug"])
+def test_a_cost_policy_this_reader_cannot_read_exactly_is_refused(tmp_path, block, complaint):
+    """Every one of these would otherwise arrive at the gate as a permission or
+    as silence; each is refused with the sentence that names it."""
+    contract, pack = _write_contract(tmp_path, block)
+    with pytest.raises(ContractError, match=complaint):
+        ProjectContract.load(contract, pack_root=pack)
+
+
+def test_provider_bindings_load_pin_and_join_the_declared_manifests(tmp_path):
+    path = _write_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(path)
+    contract, pack = _write_contract(tmp_path, _providers_block(digest))
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    bindings = provider_bindings(loaded)
+    assert len(bindings) == 1
+    assert bindings[0].manifest.provider_id == "vendor-a-plan"
+    assert bindings[0].manifest.billing.billing_pool_id == "vendor-a-membership"
+    assert bindings[0].declaration.digest == digest
+
+
+def test_provider_bindings_refuse_a_drifted_manifest(tmp_path):
+    """The pin has teeth: a manifest whose bytes changed after the digest was
+    recorded is a refusal naming both halves, never an update."""
+    path = _write_manifest(tmp_path)
+    contract, pack = _write_contract(tmp_path, _providers_block("d" * 64))
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    with pytest.raises(ContractError) as caught:
+        provider_bindings(loaded)
+    message = str(caught.value)
+    assert "does not match the declared digest" in message
+    assert "d" * 12 in message and "will not update" in message
+
+
+def test_provider_bindings_refuse_an_identity_mismatch(tmp_path):
+    """A locator is not an identity: the manifest at the pinned bytes declares
+    another provider, and the join refuses rather than read generously."""
+    document = _manifest_document()
+    document["provider_id"] = "somebody-else"
+    path = _write_manifest(tmp_path, document)
+    digest = provider_manifest.manifest_digest(path)
+    contract, pack = _write_contract(tmp_path, _providers_block(digest))
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    with pytest.raises(ContractError, match="not an identity"):
+        provider_bindings(loaded)
+
+
+def test_provider_bindings_refuse_a_manifest_that_cannot_be_read(tmp_path):
+    path = tmp_path / "providers" / "vendor-a-plan.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+    digest = provider_manifest.manifest_digest(path)
+    contract, pack = _write_contract(tmp_path, _providers_block(digest))
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    with pytest.raises(ContractError, match="could not be read"):
+        provider_bindings(loaded)
+
+
+def test_required_governs_absence_only_for_providers_too(tmp_path):
+    """The adapter convention, carried across: `required: false` permits the
+    manifest to be ABSENT, and never permits it to be different."""
+    absent = (
+        "providers:\n"
+        "  - id: vendor-a-plan\n"
+        "    locator: providers/vendor-a-plan.json\n"
+        "    digest: " + "e" * 64 + "\n"
+        "    required: false\n"
+    )
+    contract, pack = _write_contract(tmp_path, absent)
+    loaded = ProjectContract.load(contract, pack_root=pack)
+    assert provider_bindings(loaded) == ()
+
+    _write_manifest(tmp_path)
+    drifted = ProjectContract.load(contract, pack_root=pack)
+    with pytest.raises(ContractError, match="does not match the declared digest"):
+        provider_bindings(drifted)
+
+
+def test_provider_bindings_refuse_to_guess_when_no_block_is_declared(tmp_path):
+    contract, pack = _write_contract(tmp_path, "project:\n  name: x\n")
+    with pytest.raises(ContractError, match="not the same as declaring none"):
+        provider_bindings(ProjectContract.load(contract, pack_root=pack))
+
+    empty, empty_pack = _write_contract(tmp_path / "b", "providers: []\n")
+    assert provider_bindings(ProjectContract.load(empty, pack_root=empty_pack)) == ()
+
+
+def test_the_shipped_template_still_parses_with_the_new_blocks(tmp_path):
+    """The template is the one document every new project starts from: it must
+    stay inside the parser's subset, carry the documented `providers:` key, and
+    NOT carry a live `cost_policy:` — that block ships commented out precisely
+    because a key with nothing under it is refused rather than guessed at."""
+    parsed = parse_yaml_subset(TEMPLATE.read_text(encoding="utf-8"))
+    assert "providers" in parsed and parsed["providers"] is None
+    assert "cost_policy" not in parsed

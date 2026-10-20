@@ -153,6 +153,81 @@ adapters:
   # this project dispatches through no adapter — that is a claim, and it
   # verifies.
 
+providers:
+  # DECLARED PROVIDER MANIFESTS — the routes this project may bill through
+  # (D31). A provider is ONE manifest file, schema `runtime-pack-provider-1`,
+  # validated by `tools/provider_manifest.py`; this block pins each one by
+  # digest exactly the way `adapters:` pins an adapter, because a manifest is
+  # declared material the pack cannot freeze, and a manifest nobody checked is
+  # a billing claim with nobody behind it. The registry has no slots and no
+  # count: adding a provider adds a file and an entry here, never a Core
+  # change.
+  #
+  # REGISTRATION ROUTES NOTHING. A manifest whose billing block carries
+  # `authorised_by: null`, no credential reference or no capacity observer is
+  # NOT_ROUTABLE for every purpose — activation is a recorded founder decision
+  # plus credential reference, observer configuration and qualification
+  # evidence, all data this declaration carries and none this reader invents.
+  # The pack's dormant fixture (`templates/providers/`) proves the seam.
+  #
+  # - id:        vendor-a-plan              # the provider_id the MANIFEST must declare;
+  #                                          # a locator is not an identity, and the bind refuses a mismatch
+  #   locator:   providers/vendor-a-plan.json   # relative to THIS file; a manifest is
+  #                                          # project-declared data and never absolute, home-relative
+  #                                          # or parent-escaping
+  #   digest:    <64-character lowercase sha256 of the manifest's bytes>
+  #   required:  true                       # governs ABSENCE ONLY, as for adapters: an installed
+  #                                          # manifest that does not match its digest blocks either way
+  #   note:      "authorised by DECISIONS.md Dxx; observer = human reading"
+  #
+  # To read the digest a qualified manifest currently hashes to — an
+  # OBSERVATION, never a verification, and nothing updates the declaration for
+  # you:
+  #
+  #   python3 <pack_root>/tools/adapter_pin.py --observe providers/vendor-a-plan.json
+  #
+  # The declarations are parsed the moment `PROJECT.yaml` is loaded, so a
+  # malformed entry fails with every other unreadable block; the binding —
+  # load, provider_id join, digest proof — is
+  # `project_contract.provider_bindings(contract)` for whatever tool needs the
+  # manifests behind them.
+  #
+  # OMITTING THIS BLOCK IS NOT THE SAME AS DECLARING NONE, and here the
+  # distinction has teeth: a contract with no `providers:` key is the 2.5 shape
+  # and keeps parsing unchanged, while **`providers: []`** states that this
+  # project routes through no declared provider — a claim `provider_bindings`
+  # will hand back as exactly nothing.
+
+# cost_policy:
+  # THE POOLS THIS PROJECT AUTHORISES BILLING AGAINST, and what it says about
+  # each billing mode (D32). Read by `tools/capacity.py` BEFORE any arithmetic:
+  # a dispatch whose route is not positively authorised here is refused with a
+  # sentence stating that no arithmetic was performed — the window, the reserve
+  # and the cost are never compared on a route the policy denies.
+  #
+  # THE WHOLE BLOCK IS OPTIONAL, and this template ships it commented out for
+  # that reason: a contract that declares no cost policy keeps the 2.5 gate
+  # behaviour (capacity judged, billing never), and a block written but left
+  # EMPTY is refused rather than read as "no policy" — a gate cannot guess
+  # whether an empty key meant nothing or something that failed to get written.
+  # Uncomment the `cost_policy:` line above and fill the block in as one
+  # deliberate act.
+  #
+  # authorised_pools:   # billing_pool_id values, explicit and complete; a pool not
+  #   - vendor-a-membership    # named here is not authorised whatever window stands behind it
+  # modes:              # a disposition for every mode you take a position on
+  #   subscription: allow
+  #   local: allow
+  #   prepaid_existing: refuse
+  #   metered_api: refuse    # `allow` here is REFUSED at validation: no route may
+  #                          # name a metered pool (D32) — exhausted subscription quota goes to
+  #                          # another authorised subscription or local pool, or PARK
+  #
+  # A MODE THIS BLOCK DOES NOT NAME IS REFUSED, never presumed allowed: the same
+  # direction D29 gives every unestablished billing fact, applied to the
+  # policy's own silence. Name what you allow and let the rest deny.
+
+
 requires:
   # WHICH PREREQUISITES THIS PROJECT MUST SATISFY before a capability opens.
   # Read by `tools/capability_open.py`, which is the single readiness path.

@@ -44,6 +44,28 @@ rehearsal that tested it could only pass on a hand-labelled fixture. It is a
 **precondition** here: a dispatch that does not state its authority class is
 refused before anything else is considered.
 
+## The cost policy, before the arithmetic (D32 invariant 6)
+
+A route that reaches this module has already passed whatever billing checks its
+caller made. **Cost is verified here anyway, before any arithmetic**, whenever
+the caller supplies the project's `cost_policy` — the pools that project
+authorises billing against and what it says about each billing mode — because a
+window that can carry the dispatch says nothing about whether the POOL may be
+billed at all. An unknown billing mode, a metered target, a mode or pool the
+policy does not positively authorise, or a billed route without an established
+fingerprint is refused with a sentence that states **no arithmetic was
+performed**; the window, the reserve and the cost are never compared on a route
+that fails here — nor is the reserve summed nor the reading aged, because the
+denial is reached before any capacity analysis at all and can be produced by a
+reserve whose total refuses to be computed. A caller that supplies no policy gets this module's 2.5
+behaviour exactly: the gate judged capacity, never billing, and a project that
+has not declared a cost policy changes nothing by upgrading the pack.
+
+The fingerprint a billed route must carry is `provider_manifest`'s — computed
+by whoever inspected the environment, supplied here as a fact. This module never
+reads an environment itself: names, never values, is that module's rule and a
+gate that went looking for credentials would be a gate positioned to leak one.
+
 ## Not dispatched is not dispatched-and-lost
 
 Three of the eight were the second. A record that cannot tell them apart cannot
@@ -54,9 +76,10 @@ learn anything from either, so the outcome vocabulary keeps them separate and
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime, timezone
-from dataclasses import dataclass
-from typing import Sequence
+from dataclasses import dataclass, field
+from typing import Mapping, Sequence
 
 import provider_manifest
 import resource_observation
@@ -73,6 +96,10 @@ __all__ = [
     "Verdict",
     "Decision",
     "DispatchOutcome",
+    "CostPolicy",
+    "cost_policy_from",
+    "ALLOW",
+    "REFUSE_MODE",
     "gate",
     "pool_from_observation",
 ]
@@ -87,6 +114,30 @@ UNKNOWN = "UNKNOWN"
 #: module does not know which it is looking at. It is the point past which
 #: silence about the age would itself be a claim.
 _STALE_READING_SECONDS = 3600.0
+
+
+def _caller_clock(now: object) -> "float | None":
+    """The optional caller clock, validated — a named refusal, never a traceback.
+
+    `gate` is the boundary a rehearsal hands its deterministic clock to, and a
+    clock that is not a finite number cannot age a reading in either direction:
+    `datetime.fromtimestamp` raises `ValueError`/`OverflowError` on NaN and the
+    infinities — an interpreter error where this pack has a word for a refusal —
+    while against a NaN every comparison is false, so `freshness` would answer
+    FRESH and the gate would DISPATCH on a reading nobody dated. `bool` is an
+    `int` in Python and is refused like every other non-number; `None` is the
+    default and stays the clock, exactly as before.
+    """
+    if now is None:
+        return None
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        raise IntegrityError(
+            "`now` is a finite number of epoch seconds, or None for the clock; a moment nobody "
+            "can compare cannot age a reading, and every comparison against a non-finite one "
+            "is false — so it would pass every freshness guard rather than fail one",
+            found=(type(now).__name__ if not isinstance(now, (int, float)) else repr(now)),
+        )
+    return now
 
 
 def _age_seconds(observed_at, now: "float | None" = None) -> "float | None":
@@ -423,6 +474,197 @@ class Reserve:
         return self.total != UNKNOWN
 
 
+#: D32: what a cost policy may say about a billing mode. Exactly two words,
+#: and no third — a disposition a policy does not state positively is REFUSE_MODE,
+#: the same direction D29 gives every unestablished billing fact.
+ALLOW = "allow"
+REFUSE_MODE = "refuse"
+
+#: The closed disposition vocabulary, stated once so a refusal can name it.
+_MODE_DISPOSITIONS = (ALLOW, REFUSE_MODE)
+
+#: A billing-pool id, on the same slug shape `provider_manifest` requires of a
+#: manifest's `billing_pool_id` — one vocabulary for one fact, so a pool this
+#: module joins against is spelled the way the manifest that declared it is.
+_POOL_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+#: The only keys a `cost_policy:` block implements. An unread key is a
+#: declaration the project believes it made — the same rule `adapter_pin`
+#: applies to `adapters:` and `provider_manifest` to a manifest.
+_COST_POLICY_FIELDS = frozenset({"authorised_pools", "modes"})
+
+
+def _fail_closed_dispositions() -> dict:
+    """Every billing mode refused: the posture of a policy that names no mode.
+
+    Materialised rather than implied, so the fail-closed default is a value a
+    report can print and a test can read — `metered_api: refuse` is right there
+    in the mapping instead of being an absence somebody has to remember.
+    """
+    return {mode: REFUSE_MODE for mode in provider_manifest.BILLING_MODES}
+
+
+@dataclass(frozen=True)
+class CostPolicy:
+    """The pools a project authorises billing against, and what it says about
+    each billing mode (D32 invariant 6: verified before dispatch, before any
+    arithmetic).
+
+    Declared by the project in `PROJECT.yaml cost_policy:` and parsed by
+    :func:`cost_policy_from`; constructed directly only by callers that want
+    the fail-closed default, which authorises no pool and allows no mode.
+
+    `authorised_pools` is explicit and complete: a pool not named in it is not
+    authorised, whatever provider, credential or window stands behind it.
+    `mode_dispositions` covers every mode in `provider_manifest.BILLING_MODES`
+    — a mode the declaration omitted lands here as REFUSE_MODE, never as a
+    presumption of permission, and `metered_api` can never be ALLOW (D32
+    invariant 4: exhausted subscription quota goes to another authorised
+    subscription or local pool, or PARK — never metered).
+    """
+
+    authorised_pools: tuple[str, ...] = ()
+    mode_dispositions: Mapping[str, str] = field(default_factory=_fail_closed_dispositions)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.authorised_pools, tuple) or not all(
+            isinstance(pool, str) and _POOL_SLUG.fullmatch(pool)
+            for pool in self.authorised_pools
+        ):
+            raise IntegrityError(
+                "a cost policy's authorised_pools are billing-pool ids — lowercase slugs — and "
+                "a pool id nobody can spell is not a pool this policy authorised",
+                found=repr(self.authorised_pools),
+            )
+        if len(set(self.authorised_pools)) != len(self.authorised_pools):
+            raise IntegrityError(
+                "a cost policy names each authorised pool once; a pool carried twice is two "
+                "answers to one question", found=repr(self.authorised_pools),
+            )
+        if not isinstance(self.mode_dispositions, Mapping):
+            raise IntegrityError(
+                "a cost policy's mode_dispositions is a mapping of billing mode to disposition",
+                found=repr(self.mode_dispositions),
+            )
+        modes = tuple(self.mode_dispositions)
+        if set(modes) != set(provider_manifest.BILLING_MODES):
+            # Materialised at parse; a direct construction that names only some
+            # modes would silently allow none and still claim to be a policy.
+            raise IntegrityError(
+                "a cost policy states a disposition for every billing mode",
+                found=", ".join(modes) or "none",
+                known=", ".join(provider_manifest.BILLING_MODES),
+            )
+        for mode, disposition in self.mode_dispositions.items():
+            if disposition not in _MODE_DISPOSITIONS:
+                raise IntegrityError(
+                    f"a cost policy's disposition for {mode!r} is one of two words",
+                    found=repr(disposition), known=", ".join(_MODE_DISPOSITIONS),
+                )
+            if mode == "metered_api" and disposition == ALLOW:
+                # Frozen before implementation (D32 invariant 4): no route may
+                # name a metered pool, so no cost policy may allow one. A
+                # founder decision authorising a capped metered pool is a new
+                # decision record, not an `allow` here.
+                raise IntegrityError(
+                    "a cost policy may not allow 'metered_api': exhausted subscription quota goes "
+                    "to another authorised subscription or local pool, or PARK — never to a "
+                    "metered one (D32)",
+                )
+
+    def allows_mode(self, mode: str) -> bool:
+        return self.mode_dispositions.get(mode) == ALLOW
+
+    def authorises_pool(self, pool_id: str) -> bool:
+        return pool_id in self.authorised_pools
+
+
+def cost_policy_from(value: object) -> CostPolicy:
+    """Parse a `cost_policy:` block, refusing anything it cannot read exactly.
+
+    Takes the mapping the contract parser produces. Every malformed declaration
+    raises; there is no path through this function that turns "could not read
+    the policy" into "no policy", because a gate handed no policy is a gate
+    that runs the 2.5 arithmetic on routes nobody authorised.
+
+    Two refusals are worth naming because they are the ones a reader might
+    expect to be permissive and are not. A mode the `modes:` block omits is
+    REFUSE_MODE, not presumed allowed — D29's rule that an unestablished
+    billing fact is a denied one, applied to the policy's own silence. And
+    `metered_api: allow` is refused outright: no cost policy this pack reads
+    may authorise a metered route, whatever window it has (D32 invariant 4).
+    """
+    if value is None:
+        raise IntegrityError(
+            "cost_policy is declared with no content. It names its authorised pools and its "
+            "disposition for each billing mode explicitly, or the block is omitted entirely — "
+            "a key with nothing under it states nothing, and a gate cannot guess whether that "
+            "was 'no policy' or 'a policy I failed to write'",
+        )
+    if not isinstance(value, Mapping):
+        raise IntegrityError(
+            "`cost_policy:` must be a mapping", found=type(value).__name__
+        )
+    unknown = sorted(set(value) - _COST_POLICY_FIELDS)
+    if unknown:
+        raise IntegrityError(
+            "`cost_policy:` declares field(s) this gate does not implement",
+            unknown=", ".join(str(key) for key in unknown),
+            known=", ".join(sorted(_COST_POLICY_FIELDS)),
+        )
+
+    if "authorised_pools" not in value:
+        raise IntegrityError(
+            "cost_policy.authorised_pools is required and explicit: the pools a project "
+            "authorises billing against are named, never inferred from what turns up",
+        )
+    pools = value.get("authorised_pools")
+    if not isinstance(pools, (list, tuple)):
+        raise IntegrityError(
+            "cost_policy.authorised_pools must be a list of billing-pool ids",
+            found=type(pools).__name__,
+        )
+    for pool in pools:
+        if not isinstance(pool, str):
+            raise IntegrityError(
+                "cost_policy.authorised_pools entries are billing-pool id strings",
+                found=type(pool).__name__,
+            )
+
+    if "modes" not in value:
+        raise IntegrityError(
+            "cost_policy.modes is required: a policy states its disposition for each billing "
+            "mode, and a mode it does not name is refused rather than presumed",
+        )
+    modes = value.get("modes")
+    if not isinstance(modes, Mapping):
+        raise IntegrityError(
+            "cost_policy.modes must be a mapping of billing mode to allow or refuse",
+            found=type(modes).__name__,
+        )
+    for mode, disposition in modes.items():
+        if mode not in provider_manifest.BILLING_MODES:
+            raise IntegrityError(
+                "cost_policy.modes names a billing mode outside the declared vocabulary",
+                found=repr(mode), known=", ".join(provider_manifest.BILLING_MODES),
+            )
+        if not isinstance(disposition, str) or disposition not in _MODE_DISPOSITIONS:
+            raise IntegrityError(
+                f"cost_policy.modes[{mode!r}] is 'allow' or 'refuse'",
+                found=repr(disposition), known=", ".join(_MODE_DISPOSITIONS),
+            )
+
+    # An omitted mode is materialised as refused HERE, at parse, so the object
+    # a gate holds carries the whole policy and not a silence somebody has to
+    # interpret the same way twice.
+    declared = _fail_closed_dispositions()
+    declared.update({mode: disposition for mode, disposition in modes.items()})
+    return CostPolicy(
+        authorised_pools=tuple(pools),
+        mode_dispositions=declared,
+    )
+
+
 @dataclass(frozen=True)
 class Dispatch:
     """One proposed dispatch, and what it would cost."""
@@ -435,6 +677,17 @@ class Dispatch:
     authority_class: str = ""
     allowed_executor_class: str = ""
     allowed_fallback_routes: tuple[str, ...] = ()
+    #: **The billing-route proof, supplied as a fact.** What
+    #: `provider_manifest.fingerprint` established about the exact route this
+    #: dispatch would take — provider, gateway, client, credential REFERENCE,
+    #: pool, mode and the three negative facts — computed by whoever inspected
+    #: the environment, never by this module. Read only under a supplied
+    #: :class:`CostPolicy`: a `subscription` or `prepaid_existing` route must
+    #: carry one before its arithmetic runs (D32), a `local` route may omit it
+    #: and is judged on its pool alone, exactly as `routability` judges local.
+    #: A caller that supplies no policy supplies no fingerprint and loses
+    #: nothing — the field is unread, as it was before it existed.
+    route_fingerprint: object | None = None
     estimated_cost: float | str = UNKNOWN
     #: What it will cost to read and verify the result. Separate from the cost
     #: of producing it, because they are spent at different moments and only
@@ -502,56 +755,135 @@ class Decision:
         return "\n".join(lines)
 
 
-def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None = None) -> Decision:
+#: The sentence every cost-policy refusal carries. A refusal that names the
+#: window, the reserve or a figure that "would remain" is a refusal the
+#: arithmetic produced, and this precondition exists precisely so that a route
+#: the policy denies never gets one of those: the two are distinguishable by
+#: reading the decision, which is the only interface a coordinator has.
+_NO_ARITHMETIC = (
+    "NO ARITHMETIC WAS PERFORMED: this refusal was reached before the window, the reserve or "
+    "the cost was compared, so no figure in it was computed and none came out favourable"
+)
+
+
+def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
+                         common: dict) -> "Decision | None":
+    """The pre-arithmetic cost-policy precondition, or None when it passes.
+
+    First refusal wins, in the order D29/D32 state: an unestablished billing
+    mode is hard deny before anything else is asked; a metered target is denied
+    whatever the window holds; a mode the policy does not positively allow is
+    denied before the pool is asked; an unauthorised pool is denied before the
+    route's proof is asked; and a billed route without an established
+    fingerprint — or one whose proof, run through the same `routability` the
+    eligibility report uses, is anything but ROUTABLE — is denied before the
+    arithmetic runs. `local` alone may omit the fingerprint, which is
+    `routability`'s own rule for local: no billing pool, nothing to overrun.
+
+    This function never reads `reserve` and never touches `pool.remaining`:
+    that is not an implementation detail but the property itself, and the
+    counting oracle in the suite proves it by watching `Reserve.total` stay at
+    ZERO — `gate` reaches this precondition before the unknowns bookkeeping
+    that used to sum the reserve on denied routes too, so a denial is produced
+    even by a reserve whose total raises if touched.
+    """
+    mode = pool.billing_mode
+    if mode == UNKNOWN:
+        return Decision(**common, verdict=Verdict.REFUSE, why=(
+            f"the billing mode of pool {pool.pool_id} is not established, and an unestablished "
+            f"billing mode is hard deny (D29). {_NO_ARITHMETIC}"))
+    if mode == "metered_api":
+        return Decision(**common, verdict=Verdict.REFUSE, why=(
+            f"pool {pool.pool_id} bills as 'metered_api', and a metered target is refused "
+            f"whatever the window holds: no route may name a metered pool (D29/D32). "
+            f"{_NO_ARITHMETIC}"))
+    if not policy.allows_mode(mode):
+        return Decision(**common, verdict=Verdict.REFUSE, why=(
+            f"the project's cost policy does not allow billing mode {mode!r}; a mode it does "
+            f"not positively name 'allow' is refused, never presumed (D29). {_NO_ARITHMETIC}"))
+    if not policy.authorises_pool(pool.pool_id):
+        return Decision(**common, verdict=Verdict.REFUSE, why=(
+            f"pool {pool.pool_id!r} is not among the pools the project's cost policy authorises "
+            f"({', '.join(policy.authorised_pools) or 'none'}); an unauthorised pool reaches no "
+            f"arithmetic whatever window stands behind it. {_NO_ARITHMETIC}"))
+
+    fingerprint = dispatch.route_fingerprint
+    if fingerprint is not None and not isinstance(
+        fingerprint, provider_manifest.RouteFingerprint
+    ):
+        # A caller that supplies a proof-shaped object that is not a proof is a
+        # caller defect, refused loudly rather than read generously — the same
+        # rule the pool-id mismatch at the top of `gate` applies.
+        raise IntegrityError(
+            "the route fingerprint supplied for this dispatch is not a provider_manifest "
+            "RouteFingerprint; a billing proof nobody can read is not a billing proof",
+            task_id=dispatch.task_id, pool_id=pool.pool_id,
+            found=type(fingerprint).__name__,
+        )
+    if fingerprint is None:
+        if mode in ("subscription", "prepaid_existing"):
+            return Decision(**common, verdict=Verdict.REFUSE, why=(
+                f"the route this dispatch would take carries no established fingerprint, and a "
+                f"{mode} route is routable only when every field of its fingerprint is positively "
+                f"established — provider, gateway, client, credential reference, pool, mode and "
+                f"the three negative facts (D29/D32). {_NO_ARITHMETIC}"))
+        return None
+
+    if fingerprint.billing_pool_id != pool.pool_id or fingerprint.billing_mode != mode:
+        raise IntegrityError(
+            "the route fingerprint was established against a different route than this dispatch "
+            "names; a proof about another pool does not clear this one",
+            task_id=dispatch.task_id, pool_id=pool.pool_id,
+            fingerprint_pool=fingerprint.billing_pool_id,
+            fingerprint_mode=fingerprint.billing_mode,
+        )
+    verdict = provider_manifest.routability(
+        fingerprint, authorised_pools=policy.authorised_pools)
+    if verdict.disposition != provider_manifest.ROUTABLE:
+        return Decision(**common, verdict=Verdict.REFUSE, why=(
+            "billing safety refuses this exact route: "
+            + "; ".join(verdict.reasons)
+            + f". {_NO_ARITHMETIC}"))
+    return None
+
+
+def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None = None,
+         cost_policy: "CostPolicy | None" = None) -> Decision:
     """Whether issuing this dispatch is safe, given what is known.
 
-    Order is deliberate. Authority first, because no amount of capacity makes
-    rerouting a decision acceptable. Then the arithmetic where it can be done,
-    then the conservative posture where it cannot. Nothing here queues, retries
-    or chooses what to run next.
+    Order is deliberate. The caller's clock is validated first, because a
+    verdict aged at a moment nobody can compare is not a verdict. Authority
+    next, because no amount of capacity makes rerouting a decision acceptable.
+    Then — when a cost policy is supplied — the billing route, because no
+    window, however deep, authorises a pool the project has not authorised
+    (D32 invariant 6, before any arithmetic). Both precede ANY capacity
+    analysis: on a route they deny the reserve is never summed, the reading is
+    never aged and no unknown is named, which is what makes "NO ARITHMETIC WAS
+    PERFORMED" a report of fact rather than a hope — the refusal can be
+    produced by a reserve whose total refuses to be computed at all. Then the
+    arithmetic where it can be done, then the conservative posture where it
+    cannot. Nothing here queues, retries or chooses what to run next.
 
     `now` is the moment freshness is judged at, supplied by the caller so a
-    rehearsal can reproduce a verdict; absent, it is the clock.
+    rehearsal can reproduce a verdict; absent, it is the clock. Supplied, it
+    must be a finite number and never a bool, and anything else is a named
+    refusal rather than an interpreter error. `cost_policy` is the project's
+    declared cost policy, if it declared one; absent, this gate judges capacity
+    exactly as it did before the field existed and never billing — a 2.5
+    contract loses nothing by upgrading.
     """
-    # HOW OLD THE READING IS, surfaced as an unknown rather than aged against a
-    # built-in ceiling. The class docstring says the moment matters as much as
-    # the figure and `gate` never looked at it: a reading from 2020 produced a
-    # confident DISPATCH with no unknowns. What "too old" means depends on the
-    # window and the provider — EXCEPT where the reading itself carries the
-    # answer: a pool with an observation is judged by that source's own horizon
-    # (D33), and the sentence it gets names the horizon rather than this
-    # module's reporting ceiling. One sentence for one fact, so where the
-    # observation speaks, the age line is not also added.
+    now = _caller_clock(now)
     if dispatch.pool_id != pool.pool_id:
         raise IntegrityError(
             "this dispatch was measured against a different pool than the one it names",
             task_id=dispatch.task_id, dispatch_pool=dispatch.pool_id, measured=pool.pool_id,
         )
 
-    unknowns = []
-    if pool.observation is not None:
-        observed = resource_observation.from_record(pool.observation)
-        moment = (datetime.now(timezone.utc).timestamp() if now is None else now)
-        if observed.freshness(moment) == "STALE":
-            unknowns.append(
-                "the pool's own observation is STALE at its source's horizon "
-                f"({observed.freshness_reason(moment)})")
-    else:
-        age = _age_seconds(pool.observed_at, now=now)
-        if age is not None and age > _STALE_READING_SECONDS:
-            unknowns.append(f"whether a reading {age / 3600:.0f}h old still describes this window")
-    if not pool.known:
-        unknowns.append(f"how much of pool {pool.pool_id} remains")
-    if pool.kind == PoolKind.UNKNOWN:
-        unknowns.append("whether this pool is shared with the coordinator")
-    if not reserve.declared:
-        unknowns.append("the reserve this project holds back")
-    if dispatch.estimated_cost == UNKNOWN:
-        unknowns.append("what this dispatch would cost")
-    if dispatch.result_consumption_cost == UNKNOWN:
-        unknowns.append("what reading the result would cost")
+    # A refusal reached before any capacity analysis names NO unknowns and
+    # quotes no figures, because naming them is part of the analysis these
+    # preconditions exist to precede.
     common = dict(task_id=dispatch.task_id, pool_id=pool.pool_id,
-                  unknowns=tuple(unknowns), resets_at=pool.resets_at)
+                  unknowns=(), resets_at=pool.resets_at)
 
     # --- authority, before anything about capacity ---------------------------
     if dispatch.reroute_to and dispatch.reroute_to != dispatch.allowed_executor_class:
@@ -565,6 +897,63 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
                 f"{dispatch.reroute_to!r} is not among the fallback routes this task declared "
                 f"({', '.join(dispatch.allowed_fallback_routes) or 'none'}); a reroute to an "
                 "undeclared executor is a routing decision nobody recorded"))
+
+    # --- the cost policy, before any arithmetic (D32 invariant 6) --------------
+    if cost_policy is not None:
+        refused = _cost_policy_refusal(dispatch, pool, cost_policy, common)
+        if refused is not None:
+            return refused
+
+    # --- how old the reading is, surfaced rather than judged ------------------
+    #
+    # HOW OLD THE READING IS, surfaced as an unknown rather than aged against a
+    # built-in ceiling. The class docstring says the moment matters as much as
+    # the figure and `gate` never looked at it: a reading from 2020 produced a
+    # confident DISPATCH with no unknowns. What "too old" means depends on the
+    # window and the provider — EXCEPT where the reading itself carries the
+    # answer: a pool with an observation is judged by that source's own horizon
+    # (D33), and the sentence it gets names the horizon rather than this
+    # module's reporting ceiling. One sentence for one fact, so where the
+    # observation speaks, the age line is not also added.
+    unknowns = []
+    if pool.observation is not None:
+        observed = resource_observation.from_record(pool.observation)
+        moment = (datetime.now(timezone.utc).timestamp() if now is None else now)
+        verdict = observed.freshness(moment)
+        # NOT ONLY STALE. The owning reader has four verdicts and the other
+        # three — UNKNOWN, UNAVAILABLE, and a reading dated in the future as
+        # UNKNOWN's cause — establish nothing about this moment, so none of
+        # them may buy a clean DISPATCH with no unknowns named. Each is
+        # disclosed in that source's own words and conservatism does the rest;
+        # nothing here is refused outright.
+        if verdict != "FRESH":
+            unknowns.append(
+                f"the pool's own observation is {verdict} at its source's horizon "
+                f"({observed.freshness_reason(moment)})")
+    else:
+        age = _age_seconds(pool.observed_at, now=now)
+        if age is not None and age > _STALE_READING_SECONDS:
+            unknowns.append(f"whether a reading {age / 3600:.0f}h old still describes this window")
+        elif age is not None and age < 0:
+            # The owning reader's own rule for a future moment, given to a
+            # legacy declaration too: a reading dated after `now` is not
+            # evidence about `now`. Disclosed, not denied — a legacy pool keeps
+            # the posture it has always had.
+            unknowns.append(
+                f"whether a reading {-age:.0f}s in the future describes this window; a "
+                "reading from the future is not evidence about now")
+    if not pool.known:
+        unknowns.append(f"how much of pool {pool.pool_id} remains")
+    if pool.kind == PoolKind.UNKNOWN:
+        unknowns.append("whether this pool is shared with the coordinator")
+    if not reserve.declared:
+        unknowns.append("the reserve this project holds back")
+    if dispatch.estimated_cost == UNKNOWN:
+        unknowns.append("what this dispatch would cost")
+    if dispatch.result_consumption_cost == UNKNOWN:
+        unknowns.append("what reading the result would cost")
+    common = dict(task_id=dispatch.task_id, pool_id=pool.pool_id,
+                  unknowns=tuple(unknowns), resets_at=pool.resets_at)
 
     # --- the arithmetic, where it can be done --------------------------------
     if pool.known and reserve.declared and dispatch.estimated_cost != UNKNOWN:

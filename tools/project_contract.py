@@ -44,12 +44,16 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 
-from errors import GateRefusal
+from errors import GateRefusal, IntegrityError
 from instrument import read_rule
 
 __all__ = [
     "ContractError",
     "ProjectContract",
+    "ProviderDeclaration",
+    "ProviderBinding",
+    "provider_declarations_from",
+    "provider_bindings",
     "parse_yaml_subset",
     "DEFAULT_TERMS_RELATIVE",
     "PUBLICATION_INTENTS",
@@ -66,6 +70,23 @@ PUBLICATION_INTENTS = ("internal", "public")
 _COMMENT = re.compile(r"(?:^|\s)#.*$")
 _KEY = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_.\-]*)\s*:(?:\s+(?P<value>.*))?$")
 _ITEM = re.compile(r"^-(?:\s+(?P<value>.*))?$")
+
+#: The fields a `providers:` entry implements. Closed exactly the way an
+#: adapter declaration's are, because the two blocks do the same job for
+#: different declared material: an unread field is a declaration the project
+#: believes it made, and D31 makes the manifest the one place a route's billing
+#: facts may come from.
+_PROVIDER_FIELDS = frozenset({"id", "locator", "digest", "required", "note"})
+
+#: A provider id, on the slug shape `provider_manifest` requires of a manifest's
+#: own `provider_id`. Restated here rather than imported privately; drift cannot
+#: silence anything, because `provider_bindings` still refuses an entry whose
+#: manifest declares a different `provider_id`, and that check runs through the
+#: real validator.
+_PROVIDER_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+#: A sha256 digest, spelled the way `adapter_pin.DIGEST_ALGORITHM` writes one.
+_PROVIDER_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ContractError(GateRefusal):
@@ -638,6 +659,18 @@ class ProjectContract:
     #: manufactures findings as readily as a weak one misses them, and the
     #: resolution that produced them used to be invisible in every report.
     default_terms_source: object | None = None
+    #: Declared provider manifests (D31), parsed at load so a malformed one
+    #: raises when every other unreadable block does. ``None`` means the
+    #: contract has no `providers:` block at all — the 2.5 shape, which this
+    #: reader keeps parsing exactly as before; ``()`` means the block is present
+    #: and declares none, which is a claim, not an omission.
+    providers: tuple | None = None
+    #: The project's cost policy (D32): the pools it authorises billing against
+    #: and its disposition for each billing mode, parsed into a
+    #: ``capacity.CostPolicy``. ``None`` means the contract declares none, and a
+    #: caller that then supplies no policy to the capacity gate keeps the 2.5
+    #: behaviour — this field adds a refusal, never a permission.
+    cost_policy: object | None = None
 
     @classmethod
     def load(cls, path: str | Path, *, pack_root: str | Path | None = None) -> "ProjectContract":
@@ -778,6 +811,8 @@ class ProjectContract:
             default_terms_source=default_terms_source,
             publication_intent=intent,
             reproducible_by=tuple(reproducible),
+            providers=_load_providers(raw),
+            cost_policy=_load_cost_policy(raw),
         )
 
     def repository(self, override: str | None = None) -> str:
@@ -863,6 +898,211 @@ def _load_project_context(raw: dict, contract_path: Path) -> object | None:
             raw.get("project_context"), declared_in=contract_path.parent)
     except project_context.ContextError as exc:
         raise ContractError(str(exc)) from exc
+
+
+@dataclass(frozen=True)
+class ProviderDeclaration:
+    """One provider this project declares it may route to (D31).
+
+    A provider is a manifest file, schema `runtime-pack-provider-1`, and this
+    declaration pins it the way an `adapters:` entry pins an adapter: identity,
+    locator and digest. The locator is the manifest's location and never its
+    identity — `provider_bindings` refuses an entry whose manifest declares a
+    different `provider_id` than the one named here, so a path is not allowed
+    to answer for a provider.
+
+    `required` governs ABSENCE only, as it does for an adapter: a provider
+    declared `required: false` whose locator is not installed is a permitted
+    absence, while one that is installed and does not match its digest blocks
+    either way.
+    """
+
+    id: str
+    locator: str
+    digest: str
+    required: bool = True
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class ProviderBinding:
+    """One declared provider, bound to the pinned manifest data behind it.
+
+    Carries the declaration and the loaded `provider_manifest.ProviderManifest`
+    together, because neither is useful alone: the declaration says what the
+    project pinned, the manifest says what the route bills as, and the join —
+    digest, provider_id — is what `provider_bindings` proved to hand this over.
+    """
+
+    declaration: ProviderDeclaration
+    manifest: object
+
+
+def provider_declarations_from(value: object) -> tuple[ProviderDeclaration, ...]:
+    """Parse a `providers:` block, refusing anything it cannot read exactly.
+
+    The `adapters:` convention (D31: "digest-pinned like an adapter"), applied
+    to declared provider manifests: every malformed entry raises, unknown fields
+    are refused by name, and an id may be declared once. A checker that skipped
+    an entry it could not parse would report "every provider declared" while
+    having pinned fewer than were written.
+    """
+    if value is None:
+        # A present block with nothing under it declares none — the same
+        # reading `adapter_pin.declarations_from` gives a bare `adapters:` key,
+        # and distinct from the block being absent, which `ProjectContract`
+        # reports as None so a caller can refuse to guess.
+        return ()
+    if not isinstance(value, list):
+        raise ContractError(
+            f"`providers:` must be a list of declarations, found {type(value).__name__}"
+        )
+
+    seen: set[str] = set()
+    out: list[ProviderDeclaration] = []
+    for position, entry in enumerate(value, start=1):
+        where = f"providers[{position}]"
+        if not isinstance(entry, dict):
+            raise ContractError(f"{where} is not a mapping, found {type(entry).__name__}")
+
+        unknown = sorted(set(entry) - _PROVIDER_FIELDS)
+        if unknown:
+            raise ContractError(
+                f"{where} declares field(s) this contract does not implement",
+                unknown=", ".join(str(key) for key in unknown),
+                known=", ".join(sorted(_PROVIDER_FIELDS)),
+            )
+
+        identifier = entry.get("id")
+        if not isinstance(identifier, str) or not _PROVIDER_SLUG.fullmatch(identifier):
+            raise ContractError(
+                f"{where}.id is a provider id — the slug the manifest's own provider_id uses"
+            )
+        if identifier in seen:
+            raise ContractError(f"{where}.id is declared twice")
+        seen.add(identifier)
+
+        locator = entry.get("locator")
+        if not isinstance(locator, str) or not locator.strip():
+            raise ContractError(f"{where}.locator is missing")
+        locator = locator.strip()
+        segments = locator.replace("\\", "/").split("/")
+        if (locator.startswith(("/", "~", "\\")) or ".." in segments
+                or re.match(r"^[A-Za-z]:", locator)):
+            raise ContractError(
+                f"{where}.locator is a path relative to the contract: a manifest is "
+                "project-declared data (D31) and an absolute, home-relative, drive-rooted or "
+                "parent-escaping locator points outside it"
+            )
+
+        digest = entry.get("digest")
+        if not isinstance(digest, str) or not _PROVIDER_DIGEST.fullmatch(digest):
+            raise ContractError(
+                f"{where}.digest is a 64-character lowercase sha256 of the manifest's bytes"
+            )
+
+        required = entry.get("required", True)
+        if not isinstance(required, bool):
+            raise ContractError(f"{where}.required must be true or false")
+
+        note = entry.get("note")
+        if note is not None and not isinstance(note, str):
+            raise ContractError(f"{where}.note must be a string")
+
+        out.append(ProviderDeclaration(
+            id=identifier, locator=locator, digest=digest,
+            required=required, note=note,
+        ))
+    return tuple(out)
+
+
+def provider_bindings(contract: "ProjectContract") -> tuple[ProviderBinding, ...]:
+    """Load every declared provider manifest and prove the pin holds.
+
+    For each declaration: the locator is resolved against the contract's own
+    directory (never the process's — the rule `repository()` already states),
+    the manifest is read by `provider_manifest.load`, its `provider_id` must
+    equal the declared id, and the digest of its bytes must equal the declared
+    digest. A mismatch is a refusal naming both halves, never an update: a
+    checker that refreshed its own expectation on mismatch is a checker that
+    always passes.
+
+    `required: false` governs absence only, as for adapters: a locator that is
+    not installed is skipped, while one that is installed and is not the pinned
+    manifest blocks whatever `required` says.
+    """
+    declared = getattr(contract, "providers", None)
+    if declared is None:
+        raise ContractError(
+            "the project contract carries no providers declaration to bind. This is not the "
+            "same as declaring none: write `providers: []` to state that this project routes "
+            "through no declared provider, and this will bind that claim instead of refusing "
+            "to guess"
+        )
+    import provider_manifest
+
+    root = Path(contract.path).parent
+    bindings: list[ProviderBinding] = []
+    for declaration in declared:
+        path = root / declaration.locator
+        if not path.exists():
+            if not declaration.required:
+                continue
+            raise ContractError(
+                f"provider {declaration.id!r} is declared at {declaration.locator} and is not "
+                "installed there"
+            )
+        try:
+            manifest = provider_manifest.load(path)
+        except IntegrityError as exc:
+            raise ContractError(
+                f"the provider manifest declared for {declaration.id!r} could not be read: "
+                f"{exc.cause}"
+            ) from exc
+        if manifest.provider_id != declaration.id:
+            raise ContractError(
+                f"the manifest at {declaration.locator} declares provider "
+                f"{manifest.provider_id!r}, not {declaration.id!r}; a locator is not an identity"
+            )
+        actual = provider_manifest.manifest_digest(path)
+        if actual != declaration.digest:
+            raise ContractError(
+                f"the manifest for provider {declaration.id!r} does not match the declared "
+                f"digest (declared {declaration.digest[:12]}, found {actual[:12]}). Re-qualify "
+                "the provider and record the new digest deliberately; this reader will not "
+                "update it"
+            )
+        bindings.append(ProviderBinding(declaration=declaration, manifest=manifest))
+    return tuple(bindings)
+
+
+def _load_providers(raw: dict) -> tuple | None:
+    """The declared providers, parsed at load so a malformed one raises here."""
+    if "providers" not in raw:
+        return None
+    return provider_declarations_from(raw.get("providers"))
+
+
+def _load_cost_policy(raw: dict) -> object | None:
+    """The declared cost policy, parsed at load like every other block.
+
+    Lazily imports `capacity` — the module whose gate consumes the policy and
+    therefore the one that owns its vocabulary — for the same cycle-avoidance
+    reason `adapter_pin` and `project_context` are imported lazily. The parse
+    happens during `load` so an unreadable policy fails at the same moment
+    every other unreadable block does (D10), not at the first dispatch.
+    """
+    if "cost_policy" not in raw:
+        return None
+    import capacity
+
+    try:
+        return capacity.cost_policy_from(raw.get("cost_policy"))
+    except IntegrityError as exc:
+        raise ContractError(
+            exc.cause + "".join(
+                f"; {key}: {value}" for key, value in sorted(exc.detail.items()))
+        ) from exc
 
 
 def _optional_str(value: object) -> str | None:

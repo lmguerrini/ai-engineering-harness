@@ -6,10 +6,12 @@ caution rather than either a fabricated number or a deadlock.
 """
 
 import dataclasses
+import math
 
 import pytest
 
 import capacity
+import provider_manifest as pm
 import resource_observation
 from capacity import (
     UNKNOWN,
@@ -580,6 +582,135 @@ def test_gate_judges_freshness_against_the_clock_when_no_now_is_given():
     assert aged.verdict != Verdict.DISPATCH
 
 
+# --- the readings freshness cannot establish -------------
+#
+# Only STALE was treated conservatively, so every verdict the owning reader
+# produces that establishes NOTHING about this moment bought a clean DISPATCH
+# with no unknowns named: UNKNOWN (a reading dated in the future, or one whose
+# horizon or moment cannot be read) and UNAVAILABLE (a source that exposed no
+# window to age).
+
+
+def test_a_future_observation_cannot_earn_a_clean_dispatch():
+    """The owning reader calls a reading dated after `now` UNKNOWN — a moment
+    that has not happened establishes nothing about this one — and the gate
+    took that as good news: nothing was STALE, so a future reading produced a
+    confident DISPATCH with no unknowns named."""
+    future = capacity.pool_from_observation(
+        _quota_observation(_NOW + 3600), pool_id="p1", kind=PoolKind.INDEPENDENT,
+        window=WindowKind.ROLLING, window_name="rolling_5h")
+    decision = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), future,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert decision.verdict != Verdict.DISPATCH
+    assert decision.may_dispatch, "disclosed, not denied — the conservative posture"
+    assert decision.verdict == Verdict.DISPATCH_SERIALLY
+    disclosed = " ".join(decision.unknowns)
+    assert "UNKNOWN" in disclosed and "future" in disclosed
+
+    # The bound: the same reading, dated inside its horizon, dispatches cleanly.
+    in_horizon = capacity.pool_from_observation(
+        _quota_observation(_NOW - 60), pool_id="p1", kind=PoolKind.INDEPENDENT,
+        window=WindowKind.ROLLING, window_name="rolling_5h")
+    clean = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), in_horizon,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert clean.verdict == Verdict.DISPATCH and not clean.unknowns
+
+
+def test_an_observation_that_exposes_no_window_cannot_earn_a_clean_dispatch():
+    """UNAVAILABLE is the verdict for a source that exposed nothing to age, and
+    the gate ignored it for the same reason it ignored UNKNOWN. A numeric figure
+    sitting beside such an observation is a declaration, not a reading this
+    source made, and it may not buy a clean DISPATCH either."""
+    nothing_exposed = Pool(
+        pool_id="p1", remaining=100, kind=PoolKind.INDEPENDENT,
+        observed_at="2026-09-10T00:25:40Z",
+        observation=_quota_observation(_NOW - 60, windows=[
+            {"name": "rolling_5h", "availability": "UNAVAILABLE"}]).as_record())
+    decision = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), nothing_exposed,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert decision.verdict == Verdict.DISPATCH_SERIALLY
+    assert decision.may_dispatch
+    assert any("UNAVAILABLE" in u for u in decision.unknowns)
+    assert not any("STALE" in u for u in decision.unknowns), decision.unknowns
+
+
+def test_a_legacy_reading_dated_in_the_future_is_disclosed_rather_than_believed():
+    """The 2.5-shaped declaration had the same hole: the age went negative, no
+    threshold was passed, and a reading dated after `now` produced a clean
+    DISPATCH. Disclosed now, by the owning reader's own rule — and without a
+    blanket denial of legacy pools: the fresh and stale controls either side
+    keep the verdicts they have always had."""
+    future = Pool(pool_id="p1", remaining=100, kind=PoolKind.INDEPENDENT,
+                  observed_at=capacity._iso_utc(_NOW + 3600))
+    decision = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), future,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert decision.verdict == Verdict.DISPATCH_SERIALLY
+    assert any("future" in u for u in decision.unknowns)
+
+    fresh = Pool(pool_id="p1", remaining=100, kind=PoolKind.INDEPENDENT,
+                 observed_at=capacity._iso_utc(_NOW - 60))
+    clean = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), fresh,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert clean.verdict == Verdict.DISPATCH and not clean.unknowns
+
+    ancient = Pool(pool_id="p1", remaining=100, kind=PoolKind.INDEPENDENT,
+                   observed_at=capacity._iso_utc(_NOW - 7200))
+    aged = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), ancient,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert aged.verdict == Verdict.DISPATCH_SERIALLY
+    assert any("old" in u for u in aged.unknowns)
+
+
+# --- the caller's clock ---------------------------------------
+#
+# `now` is an input this gate answers from. NaN and the infinities reached the
+# interpreter as ValueError/OverflowError on a legacy pool and answered FRESH on
+# an observation-bearing one — because every comparison against a NaN is false —
+# so the boundary refuses a clock it cannot compare, by name.
+
+
+@pytest.mark.parametrize("clock", [
+    math.nan,
+    math.inf,
+    -math.inf,
+    True,
+    False,
+    "1789000000.0",
+], ids=["nan", "plus infinity", "minus infinity", "true", "false", "a string"])
+def test_a_clock_that_cannot_be_compared_is_a_named_refusal_not_a_traceback(clock):
+    legacy = _pool(remaining=100, kind=PoolKind.INDEPENDENT,
+                   observed_at=capacity._iso_utc(_NOW - 60))
+    observed = capacity.pool_from_observation(
+        _quota_observation(_NOW - 60), pool_id="p1", kind=PoolKind.INDEPENDENT,
+        window=WindowKind.ROLLING, window_name="rolling_5h")
+    for pool in (legacy, observed):
+        with pytest.raises(IntegrityError) as caught:
+            capacity.gate(_dispatch(estimated_cost=1, result_consumption_cost=1), pool,
+                          Reserve(coordinator=1, result_consumption=1, repair_and_audit=1),
+                          now=clock)
+        assert "finite number of epoch seconds" in caught.value.render()
+
+
+def test_a_finite_caller_clock_keeps_judging_deterministically():
+    """The bound on the boundary: an int and a float are both finite clocks,
+    `None` stays the clock (proven above), and the verdict each produces is the
+    verdict the reading deserves."""
+    fresh = capacity.pool_from_observation(
+        _quota_observation(_NOW - 60), pool_id="p1", kind=PoolKind.INDEPENDENT,
+        window=WindowKind.ROLLING, window_name="rolling_5h")
+    for clock in (_NOW, int(_NOW)):
+        decision = capacity.gate(
+            _dispatch(estimated_cost=1, result_consumption_cost=1), fresh,
+            Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=clock)
+        assert decision.verdict == Verdict.DISPATCH and not decision.unknowns
+
+
 def test_a_pool_from_an_observation_takes_its_figures_from_the_window():
     """The observation, not the caller, supplies the figure: remaining is the
     window's own stated remaining, else 100 minus what it says is used, else
@@ -616,3 +747,446 @@ def test_a_pool_from_an_observation_takes_its_figures_from_the_window():
             window=WindowKind.ROLLING, window_name="monthly")
     rendered = caught.value.render()
     assert "monthly" in rendered and "rolling_5h" in rendered and "weekly" in rendered
+
+
+# --- the cost-policy precondition (D32 invariant 6) ---------------------------
+#
+# Billing safety is a proof about the exact route, and it is verified BEFORE
+# the arithmetic: no window, however deep, authorises a pool the project has
+# not authorised. The fixtures use invented vendor names, per the convention
+# test_provider_manifest.py's own header states; the one vocabulary for a
+# billing fact is provider_manifest's, which is why the fingerprints here are
+# built by that module rather than restated.
+
+
+def _route_manifest(**billing_overrides):
+    """One subscription manifest for pool-a, overridable field by field."""
+    billing = {
+        "billing_mode": "subscription", "billing_pool_id": "pool-a",
+        "windows": ["rolling_5h"], "authorised_by": "decision-t4",
+        "overage_enabled": False, "auto_topup_enabled": False,
+        "metered_fallback_enabled": False,
+    }
+    billing.update(billing_overrides)
+    return pm.ProviderManifest.from_mapping({
+        "schema": "runtime-pack-provider-1",
+        "provider_id": "vendor-a-plan", "vendor": "vendor-a",
+        "gateway": "gateway-a.example",
+        "surfaces": [{"surface": "cli-a", "client": "worker-a@gateway-a.example",
+                      "protocol": "anthropic-compatible"}],
+        "adapter": "anthropic-compatible-worker",
+        "credential": {"kind": "subscription_key", "env_file_ref": "VENDOR_A_KEY_FILE",
+                       "generic_env_forbidden": ["VENDOR_A_API_KEY"]},
+        "billing": billing,
+        "capacity_observer": {"source": "human-reading", "freshness_horizon_s": 3600,
+                              "command": None},
+        "discovery": None, "private_terms": ["plan-key-a"],
+    })
+
+
+def _local_manifest():
+    """A local route on pool-a: no credential, no observer, its pool alone."""
+    document = {
+        "schema": "runtime-pack-provider-1",
+        "provider_id": "vendor-a-plan", "vendor": "vendor-a",
+        "gateway": "gateway-a.example",
+        "surfaces": [{"surface": "cli-a", "client": "worker-a@gateway-a.example",
+                      "protocol": "anthropic-compatible"}],
+        "adapter": "anthropic-compatible-worker",
+        "credential": {"kind": "subscription_key", "env_file_ref": None,
+                       "generic_env_forbidden": ["VENDOR_A_API_KEY"]},
+        "billing": {"billing_mode": "local", "billing_pool_id": "pool-a",
+                    "windows": [], "authorised_by": None,
+                    "overage_enabled": False, "auto_topup_enabled": False,
+                    "metered_fallback_enabled": False},
+        "capacity_observer": None, "discovery": None, "private_terms": [],
+    }
+    return pm.ProviderManifest.from_mapping(document)
+
+
+def _policy(**overrides):
+    """The project's cost policy: pool-a authorised, subscription and local allowed."""
+    document = {
+        "authorised_pools": ["pool-a"],
+        "modes": {"subscription": "allow", "local": "allow",
+                  "prepaid_existing": "refuse", "metered_api": "refuse"},
+    }
+    document.update(overrides)
+    return capacity.cost_policy_from(document)
+
+
+def _deep_subscription_pool(**overrides):
+    """A window that could carry any dispatch here, on an authorised pool."""
+    fields = dict(pool_id="pool-a", remaining=10_000, kind=PoolKind.INDEPENDENT,
+                  billing_mode="subscription")
+    fields.update(overrides)
+    return _pool(**fields)
+
+
+_FULL_RESERVE = dict(coordinator=1, result_consumption=1, repair_and_audit=1)
+
+
+def _cheap_dispatch(pool_id="pool-a", **overrides):
+    fields = dict(pool_id=pool_id, estimated_cost=1, result_consumption_cost=1)
+    fields.update(overrides)
+    return _dispatch(**fields)
+
+
+_NO_ARITHMETIC = "NO ARITHMETIC WAS PERFORMED"
+
+
+def test_an_authorised_subscription_route_with_an_established_fingerprint_reaches_the_arithmetic():
+    """The positive case: everything the policy demands is positively
+    established, and the gate then runs exactly the arithmetic it always ran."""
+    fingerprint = pm.fingerprint(_route_manifest(), environment={})
+    assert pm.routability(fingerprint, authorised_pools=("pool-a",)).disposition == pm.ROUTABLE
+    decision = capacity.gate(
+        _cheap_dispatch(route_fingerprint=fingerprint), _deep_subscription_pool(),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.DISPATCH
+    assert "would remain" in decision.why, "the arithmetic ran and said so"
+
+
+def test_an_authorised_route_still_meets_the_capacity_gates_after_the_policy_passes():
+    """The policy is a gate BEFORE the gates, not a replacement for them: an
+    authorised route on a spent window gets the arithmetic's own refusal, with
+    the reset named — proof the precondition passes and hands on."""
+    fingerprint = pm.fingerprint(_route_manifest(), environment={})
+    decision = capacity.gate(
+        _dispatch(pool_id="pool-a", estimated_cost=500, result_consumption_cost=1,
+                  route_fingerprint=fingerprint),
+        _deep_subscription_pool(remaining=10, resets_at="2026-10-21T00:00Z"),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.REFUSE_UNTIL_RESET
+    assert "the pool holds" in decision.why
+    assert _NO_ARITHMETIC not in decision.why
+
+
+def test_a_metered_target_is_refused_before_the_arithmetic_on_a_window_that_could_hold_it():
+    """The flip that proves ordering: the SAME dispatch, pool and reserve
+    produce the arithmetic's DISPATCH when no policy is supplied — the 2.5
+    semantics, kept verbatim — and the policy's REFUSE, stating no arithmetic
+    was performed, when one is. Were the precondition after the arithmetic,
+    this verdict could not exist."""
+    pool = _pool(pool_id="pool-metered", remaining=10_000, kind=PoolKind.INDEPENDENT,
+                 billing_mode="metered_api")
+    dispatch = _cheap_dispatch(pool_id="pool-metered")
+    reserve = Reserve(**_FULL_RESERVE)
+
+    legacy = capacity.gate(dispatch, pool, reserve)
+    assert legacy.verdict == Verdict.DISPATCH, (
+        "without a policy this gate judges capacity, never billing — the documented 2.5 "
+        "behaviour, which this precondition must not change")
+
+    refused = capacity.gate(dispatch, pool, reserve,
+                            cost_policy=_policy(authorised_pools=["pool-a", "pool-metered"]))
+    assert refused.verdict == Verdict.REFUSE
+    assert not refused.may_dispatch
+    assert refused.outcome == capacity.DispatchOutcome.NOT_DISPATCHED
+    assert "metered_api" in refused.why
+    assert _NO_ARITHMETIC in refused.why
+    assert "would remain" not in refused.why
+
+
+def test_an_unestablished_billing_mode_is_refused_before_the_arithmetic():
+    pool = _pool(pool_id="pool-a", remaining=10_000, kind=PoolKind.INDEPENDENT)
+    reserve = Reserve(**_FULL_RESERVE)
+    refused = capacity.gate(_cheap_dispatch(), pool, reserve, cost_policy=_policy())
+    assert refused.verdict == Verdict.REFUSE
+    assert "billing mode" in refused.why and _NO_ARITHMETIC in refused.why
+
+    legacy = capacity.gate(_cheap_dispatch(), pool, reserve)
+    assert legacy.verdict == Verdict.DISPATCH, "no policy, no billing judgement: 2.5 unchanged"
+
+
+def test_a_pool_the_policy_does_not_authorise_is_refused_before_the_arithmetic():
+    fingerprint = pm.fingerprint(_route_manifest(), environment={})
+    decision = capacity.gate(
+        _cheap_dispatch(pool_id="somebody-elses-pool", route_fingerprint=fingerprint),
+        _deep_subscription_pool(pool_id="somebody-elses-pool"),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.REFUSE
+    assert "not among the pools" in decision.why and _NO_ARITHMETIC in decision.why
+    assert "would remain" not in decision.why
+
+
+def test_a_mode_the_policy_does_not_name_is_refused_rather_than_presumed():
+    policy = _policy(modes={"subscription": "allow"})  # local, prepaid, metered: unsaid
+    assert set(policy.mode_dispositions) == set(pm.BILLING_MODES)
+    pool = _pool(pool_id="pool-a", remaining=10_000, kind=PoolKind.INDEPENDENT,
+                 billing_mode="local")
+    decision = capacity.gate(_cheap_dispatch(), pool, Reserve(**_FULL_RESERVE),
+                             cost_policy=policy)
+    assert decision.verdict == Verdict.REFUSE
+    assert "'local'" in decision.why and _NO_ARITHMETIC in decision.why
+
+    legacy = capacity.gate(_cheap_dispatch(), pool, Reserve(**_FULL_RESERVE))
+    assert legacy.verdict == Verdict.DISPATCH, "a local pool with no policy keeps 2.5"
+
+
+def test_a_local_route_needs_no_fingerprint_and_is_judged_on_its_pool_alone():
+    """`routability`'s own rule for local, carried into the gate: no billing
+    pool to overrun, so no proof required — the arithmetic runs."""
+    decision = capacity.gate(
+        _cheap_dispatch(), _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT,
+                                 billing_mode="local"),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.DISPATCH
+    assert "would remain" in decision.why
+
+
+def test_a_local_route_with_a_live_metered_fact_is_refused_even_though_local_needs_no_proof():
+    fingerprint = pm.fingerprint(_local_manifest(), environment={"VENDOR_A_API_KEY": "x"})
+    assert fingerprint.metered_fallback_enabled is True
+    decision = capacity.gate(
+        _cheap_dispatch(route_fingerprint=fingerprint),
+        _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT, billing_mode="local"),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.REFUSE
+    assert "billing safety refuses this exact route" in decision.why
+    assert _NO_ARITHMETIC in decision.why
+
+
+def test_a_billed_route_without_an_established_fingerprint_is_refused_before_the_arithmetic():
+    decision = capacity.gate(_cheap_dispatch(), _deep_subscription_pool(),
+                             Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.REFUSE
+    assert "no established fingerprint" in decision.why and _NO_ARITHMETIC in decision.why
+    assert "would remain" not in decision.why
+
+
+@pytest.mark.parametrize("billing_overrides, environment, flag, expected", [
+    ({"metered_fallback_enabled": True}, {}, "metered_fallback_enabled", True),
+    ({"metered_fallback_enabled": None}, {}, "metered_fallback_enabled", UNKNOWN),
+    ({}, None, "metered_fallback_enabled", UNKNOWN),
+    ({"overage_enabled": None}, {}, "overage_enabled", UNKNOWN),
+    ({"auto_topup_enabled": None}, {}, "auto_topup_enabled", UNKNOWN),
+], ids=["declared true", "never claimed", "no environment read", "overage unknown",
+        "auto topup unknown"])
+def test_a_fingerprint_with_an_unestablished_fact_is_refused_whatever_the_window(
+        billing_overrides, environment, flag, expected):
+    """UNKNOWN is hard deny and True is worse; either way the route never
+    reaches the arithmetic, on a window that could carry it."""
+    fingerprint = pm.fingerprint(_route_manifest(**billing_overrides), environment=environment)
+    assert getattr(fingerprint, flag) == expected
+    decision = capacity.gate(
+        _cheap_dispatch(route_fingerprint=fingerprint), _deep_subscription_pool(),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.REFUSE
+    assert "billing safety refuses this exact route" in decision.why
+    assert _NO_ARITHMETIC in decision.why
+    assert "would remain" not in decision.why
+
+
+def test_a_poisoned_environment_cannot_turn_a_refusal_into_permission():
+    """The exact poisoning O5 names: a pay-as-you-go credential NAME present
+    beside an authorised subscription route. The fingerprint carries the fact,
+    the gate refuses on it, and no value travels into any output."""
+    secret = "value-that-must-not-print"
+    fingerprint = pm.fingerprint(_route_manifest(), environment={"VENDOR_A_API_KEY": secret})
+    assert fingerprint.metered_fallback_enabled is True
+    decision = capacity.gate(
+        _cheap_dispatch(route_fingerprint=fingerprint), _deep_subscription_pool(),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert decision.verdict == Verdict.REFUSE and not decision.may_dispatch
+    assert secret not in decision.render()
+
+    # And poison cannot AUTHORISE either: an unauthorised pool stays refused
+    # whatever the environment holds, for the pool's own reason.
+    elsewhere = pm.fingerprint(
+        _route_manifest(billing_pool_id="somebody-elses-pool"),
+        environment={"VENDOR_A_API_KEY": secret})
+    refused = capacity.gate(
+        _cheap_dispatch(pool_id="somebody-elses-pool", route_fingerprint=elsewhere),
+        _deep_subscription_pool(pool_id="somebody-elses-pool"),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert refused.verdict == Verdict.REFUSE
+    assert "not among the pools" in refused.why and _NO_ARITHMETIC in refused.why
+
+
+def test_exhausted_quota_cannot_nominate_a_metered_alternative():
+    """D32 invariant 4 as the gate meets it. The subscription window is spent,
+    the coordinator reaches for the reroute it declared, and the alternative
+    pool is metered with a window a thousand deep: the first decision is the
+    arithmetic's own reset refusal (the route was authorised, the arithmetic
+    ran), and the second — the metered alternative — is refused before any
+    arithmetic, so it can never become the nomination."""
+    dispatch = _dispatch(pool_id="pool-a", estimated_cost=500, result_consumption_cost=1,
+                         allowed_fallback_routes=("independent-worker",),
+                         reroute_to="independent-worker",
+                         route_fingerprint=pm.fingerprint(_route_manifest(), environment={}))
+    reserve = Reserve(**_FULL_RESERVE)
+    spent = capacity.gate(dispatch, _deep_subscription_pool(remaining=10), reserve,
+                          cost_policy=_policy())
+    assert spent.verdict == Verdict.REFUSE_UNTIL_RESET
+
+    metered = _pool(pool_id="pool-metered", remaining=1_000_000, kind=PoolKind.INDEPENDENT,
+                    billing_mode="metered_api")
+    nomination = capacity.gate(
+        _dispatch(pool_id="pool-metered", estimated_cost=500, result_consumption_cost=1,
+                  allowed_fallback_routes=("independent-worker",),
+                  reroute_to="independent-worker"),
+        metered, reserve, cost_policy=_policy(
+            authorised_pools=["pool-a", "pool-metered"]))
+    assert nomination.verdict == Verdict.REFUSE
+    assert not nomination.may_dispatch
+    assert nomination.outcome == capacity.DispatchOutcome.NOT_DISPATCHED
+    assert "metered_api" in nomination.why and _NO_ARITHMETIC in nomination.why
+    assert "1e+" not in nomination.why and "would remain" not in nomination.why
+
+
+def test_the_cost_policy_refusal_is_proven_to_precede_the_arithmetic_by_a_counting_oracle(
+        monkeypatch):
+    """A spy, not a sentence: a policy refusal reads `Reserve.total` ZERO
+    times — not even the unknowns bookkeeping that used to sum it on denied
+    routes — while the same inputs under an authorising policy (or no policy at
+    all) reach it three times and more. If the precondition ever moved below
+    the arithmetic, or the bookkeeping back above the precondition, this count
+    would say so."""
+    accesses = {"count": 0}
+    real_total = capacity.Reserve.total.fget
+
+    def counting(self):
+        accesses["count"] += 1
+        return real_total(self)
+
+    monkeypatch.setattr(capacity.Reserve, "total", property(counting))
+
+    fingerprint = pm.fingerprint(_route_manifest(), environment={})
+    dispatch = _cheap_dispatch(route_fingerprint=fingerprint)
+    pool = _deep_subscription_pool()
+    reserve = Reserve(**_FULL_RESERVE)
+
+    refused = capacity.gate(dispatch, pool, reserve,
+                            cost_policy=_policy(authorised_pools=["some-other-pool"]))
+    assert refused.verdict == Verdict.REFUSE and _NO_ARITHMETIC in refused.why
+    assert accesses["count"] == 0, (
+        "the cost-policy refusal read the reserve's total, which is arithmetic — summing the "
+        "reserve on a route the sentence says no arithmetic was performed on"
+    )
+
+    permitted = capacity.gate(dispatch, pool, reserve, cost_policy=_policy())
+    assert permitted.verdict == Verdict.DISPATCH
+    assert accesses["count"] >= 3
+
+    legacy = capacity.gate(dispatch, pool, reserve)
+    assert legacy.verdict == Verdict.DISPATCH
+    assert accesses["count"] >= 6
+
+
+def test_a_denied_billing_route_refuses_without_any_capacity_analysis(monkeypatch):
+    """The refusal has to be reachable by inputs that refuse to be analysed at
+    all. The gate built its unknowns — summing the reserve through `declared`,
+    ageing the reading through `from_record` — BEFORE the cost-policy
+    precondition, so a denied metered route performed the very arithmetic its
+    sentence says was not performed, and a reserve that cannot be totalled
+    crashed the refusal instead of producing it."""
+    observed_pool = Pool(
+        pool_id="pool-metered", remaining=1_000_000, kind=PoolKind.INDEPENDENT,
+        billing_mode="metered_api", observed_at=capacity._iso_utc(_NOW - 60),
+        observation=_quota_observation(_NOW - 60).as_record())
+
+    def detonating_total(self):
+        raise AssertionError("the reserve was summed on a route the policy denies")
+
+    def no_freshness_analysis(record):
+        raise AssertionError("a reading was aged on a route the policy denies")
+
+    monkeypatch.setattr(capacity.Reserve, "total", property(detonating_total))
+    monkeypatch.setattr(resource_observation, "from_record", no_freshness_analysis)
+
+    denied = capacity.gate(
+        _cheap_dispatch(pool_id="pool-metered"), observed_pool,
+        Reserve(**_FULL_RESERVE),
+        cost_policy=_policy(authorised_pools=["pool-a", "pool-metered"]))
+    assert denied.verdict == Verdict.REFUSE and not denied.may_dispatch
+    assert "metered_api" in denied.why and _NO_ARITHMETIC in denied.why
+    assert "would remain" not in denied.why
+    assert denied.unknowns == (), "nothing was analysed, so nothing was left unestablished"
+
+    # The bound: an authorised route on the same terms reaches the capacity
+    # analysis the denial skipped — proven by that analysis being what answers.
+    monkeypatch.undo()
+    fingerprint = pm.fingerprint(_route_manifest(), environment={})
+    authorised = capacity.gate(_cheap_dispatch(route_fingerprint=fingerprint),
+                               _deep_subscription_pool(), Reserve(**_FULL_RESERVE),
+                               cost_policy=_policy())
+    assert authorised.verdict == Verdict.DISPATCH
+    assert "would remain" in authorised.why
+
+
+def test_a_fingerprint_proved_about_another_pool_does_not_clear_this_one():
+    """A caller defect, refused loudly like the pool-id mismatch at the top of
+    the gate: a proof about pool-a answers nothing about pool-b."""
+    fingerprint = pm.fingerprint(_route_manifest(), environment={})
+    with pytest.raises(IntegrityError) as caught:
+        capacity.gate(
+            _cheap_dispatch(pool_id="pool-b", route_fingerprint=fingerprint),
+            _deep_subscription_pool(pool_id="pool-b"),
+            Reserve(**_FULL_RESERVE),
+            cost_policy=_policy(authorised_pools=["pool-a", "pool-b"]))
+    assert "different route" in caught.value.render()
+
+
+def test_a_fingerprint_shaped_object_that_is_not_a_proof_is_refused_loudly():
+    with pytest.raises(IntegrityError) as caught:
+        capacity.gate(_cheap_dispatch(route_fingerprint=object()), _deep_subscription_pool(),
+                      Reserve(**_FULL_RESERVE), cost_policy=_policy())
+    assert "RouteFingerprint" in caught.value.render()
+
+
+# --- the cost policy's own vocabulary ------------------------------------------
+
+
+def test_a_policy_that_names_no_mode_refuses_every_mode_by_material_default():
+    policy = capacity.cost_policy_from({"authorised_pools": ["pool-a"], "modes": {}})
+    assert set(policy.mode_dispositions) == set(pm.BILLING_MODES)
+    assert not any(policy.allows_mode(mode) for mode in pm.BILLING_MODES)
+
+    bare = capacity.CostPolicy()
+    assert bare.authorised_pools == () and not bare.allows_mode("subscription")
+
+
+@pytest.mark.parametrize("bad", [
+    None,
+    "subscription only",
+    ["pool-a"],
+    {},
+    {"modes": {"subscription": "allow"}},
+    {"authorised_pools": []},
+    {"authorised_pools": ["pool-a"], "modes": {"subscription": "allow"}, "reserve": 5},
+    {"authorised_pools": ["pool-a"], "modes": {"subscription": "maybe"}},
+    {"authorised_pools": ["pool-a"], "modes": {"barter": "allow"}},
+    {"authorised_pools": ["pool-a"], "modes": {"metered_api": "allow"}},
+    {"authorised_pools": "pool-a", "modes": {}},
+    {"authorised_pools": [7], "modes": {}},
+    {"authorised_pools": ["Pool A"], "modes": {}},
+    {"authorised_pools": ["pool-a", "pool-a"], "modes": {}},
+    {"authorised_pools": ["pool-a"], "modes": ["subscription"]},
+], ids=["bare key", "scalar", "list", "empty", "no pools", "no modes", "unknown field",
+        "unknown disposition", "unknown mode", "metered allowed", "pools scalar",
+        "pool not a string", "pool not a slug", "pool twice", "modes not a mapping"])
+def test_the_cost_policy_parser_refuses_what_it_cannot_read_exactly(bad):
+    """No path through the parser turns 'could not read the policy' into 'no
+    policy', because a gate handed no policy runs the 2.5 arithmetic on routes
+    nobody authorised."""
+    with pytest.raises(IntegrityError):
+        capacity.cost_policy_from(bad)
+
+
+def test_metered_api_can_never_be_allowed_by_a_policy():
+    """Pinned twice, at the parse and at the object, so neither half can grow
+    the permission the other refuses."""
+    with pytest.raises(IntegrityError, match="never"):
+        capacity.cost_policy_from({"authorised_pools": [], "modes": {"metered_api": "allow"}})
+    with pytest.raises(IntegrityError):
+        capacity.CostPolicy(authorised_pools=(), mode_dispositions={
+            **{mode: capacity.REFUSE_MODE for mode in pm.BILLING_MODES},
+            "metered_api": capacity.ALLOW})
+
+
+def test_an_omitted_mode_is_materialised_as_refused_and_readable():
+    policy = _policy(modes={"subscription": "allow", "metered_api": "refuse"})
+    assert policy.mode_dispositions["local"] == capacity.REFUSE_MODE
+    assert policy.mode_dispositions["prepaid_existing"] == capacity.REFUSE_MODE
+    assert policy.allows_mode("subscription") and not policy.allows_mode("local")
