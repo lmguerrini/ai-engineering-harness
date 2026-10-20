@@ -218,8 +218,24 @@ def _staged_additions(repository: str | Path) -> list[str]:
     # told "the index holds no additions" — that would make an unread
     # repository read as a clean report at the one gate where that must never
     # happen.
+    #
+    # `--no-renames`, because rename detection is a *summary* over a delete+add
+    # pair and this question is about the paths HEAD does not hold. A committed
+    # `ordinary.txt` moved with `git mv ordinary.txt secret.local` answers R100
+    # — one rename record, which `--diff-filter=A` drops — so the destination,
+    # a path no commit has ever contained, read as already-committed tracked
+    # product and the report said clean with it staged for the next commit.
+    # Detection does not need `git mv`: identical content staged under a new
+    # name after the source's removal pairs the same way. With detection off
+    # the pair is a D and an A, and the destination arrives as the addition it
+    # factually is. New and copied destinations were already A records — for
+    # them this flag changes nothing. It overrides any `diff.renames` the
+    # repository or its owner configured, which is the point: the meaning of
+    # "absent from HEAD, present in the index" must not depend on the subject's
+    # own settings.
     answer = gitread.probe(
-        repository, "diff", "--no-ext-diff", "--cached", "--name-only", "--diff-filter=A", "-z",
+        repository, "diff", "--no-ext-diff", "--no-renames", "--cached", "--name-only",
+        "--diff-filter=A", "-z",
         # Declared empty on purpose. `git diff --name-only` has no documented
         # negative exit — it prints nothing and exits 0 when there is nothing
         # to report — so every non-zero status is a failure to look.

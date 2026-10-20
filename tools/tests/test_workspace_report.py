@@ -134,15 +134,32 @@ class _GitReads:
     """The owner's side of the reads classification makes, as fixture state.
 
     ``committed`` is HEAD, ``staged`` the additions the index holds beyond it,
-    ``others`` the untracked listing. `--cached` answers with committed ∪
-    staged because that is what an index is. Nothing here invokes Git, which
-    is the point: the seam is the boundary, not the logic behind it.
+    ``others`` the untracked listing, ``renames`` the (source, destination)
+    pairs the index holds as moves of committed paths. `--cached` answers with
+    committed ∪ staged ∪ every rename destination, because that is what an
+    index is: `ls-files` lists what the index holds and never detects a rename.
+
+    The staged-addition read is the one place rename detection is real, so the
+    fixture models Git's two behaviors exactly. Asked without `--no-renames`,
+    a detected pair is ONE record under status R and `--diff-filter=A` drops
+    it — the staged destination goes unreported.
+    Asked with it, the pair is a D and an A and the destination is an addition
+    like any other. A fixture that answered destinations either way would make
+    the rename tests below pass with the fix reverted, pretending the
+    destination into the pending set; `test_the_seam_distinguishes...` pins
+    this model so that cannot happen silently.
+
+    Every staged-addition query the shipped code made is kept in ``queries``,
+    so a test can hold the flags themselves to account. Nothing here invokes
+    Git, which is the point: the seam is the boundary, not the logic behind it.
     """
 
-    def __init__(self, *, committed=(), staged=(), others=()):
+    def __init__(self, *, committed=(), staged=(), others=(), renames=()):
         self.committed = tuple(committed)
         self.staged = tuple(staged)
         self.others = tuple(others)
+        self.renames = tuple(renames)
+        self.queries: list[tuple[str, ...]] = []
 
     def install(self, monkeypatch):
         reads = self
@@ -152,13 +169,23 @@ class _GitReads:
             verb, *rest = arguments
             if verb == "ls-files":
                 assert "--cached" in rest or "--others" in rest, arguments
-                wanted = {*reads.committed, *reads.staged} if "--cached" in rest else set(reads.others)
+                in_index = {
+                    *reads.committed, *reads.staged,
+                    *{destination for _source, destination in reads.renames},
+                }
+                wanted = in_index if "--cached" in rest else set(reads.others)
                 assert text is False, "every path enumeration in this module is -z"
                 return b"".join(
                     path.encode("utf-8", "surrogateescape") + b"\x00" for path in sorted(wanted)
                 )
             if verb == "diff" and "--diff-filter=A" in rest:
-                return "".join(path + "\x00" for path in sorted(reads.staged))
+                reads.queries.append(tuple(arguments))
+                additions = set(reads.staged)
+                if "--no-renames" in rest:
+                    additions.update(
+                        destination for _source, destination in reads.renames
+                    )
+                return "".join(path + "\x00" for path in sorted(additions))
             if verb == "diff" and "--check" in rest:
                 return ""          # no whitespace damage in these fixtures
             raise AssertionError(
@@ -342,11 +369,154 @@ def test_the_cli_still_exits_zero_for_an_untracked_private_artifact(
     assert capsys.readouterr().out.strip() == "workspace: 1 tracked, 1 ignored, 0 generated"
 
 
+# --- Destination rename detection must report staged private additions ----
+#
+# The native baseline: `git mv committedordinary.txt
+# renamed.local`, actual `git diff --cached` status R100, `_staged_additions`
+# [] and `classify_workspace(ignored_private=('*.local',))` reporting CLEAN
+# with `tracked_product=['renamed.local']` — a private path staged for the
+# next commit, read as already-committed product, because `--diff-filter=A`
+# had been trusting rename detection to say what is new. A rename's
+# destination is a path no commit has ever held; detection is a summary over
+# the delete+add pair that hides exactly that fact. The owning read now passes
+# `--no-renames`, and the tests below hold the seam to the real query
+# semantics: the fixture answers detection on AND off the way Git does, so
+# these pass only while the shipped read actually disables detection.
+
+
+def test_the_staged_addition_read_turns_rename_detection_off(monkeypatch, tmp_path):
+    """The flag is the fix, so the flags are what the query is held to.
+
+    `--no-renames` is the one switch that makes a rename's destination visible
+    to `--diff-filter=A`. The rest of the query is pinned too: HEAD..index,
+    names only, NUL-separated, additions only, no external diff program the
+    repository could name.
+    """
+    reads = _GitReads(committed=("tracked.txt",)).install(monkeypatch)
+    assert workspace_report._staged_additions(tmp_path / "repo") == []
+    assert reads.queries == [
+        ("diff", "--no-ext-diff", "--no-renames", "--cached", "--name-only",
+         "--diff-filter=A", "-z")
+    ], "the staged-addition read changed shape"
+
+
+def test_the_seam_distinguishes_detection_from_no_detection(monkeypatch, tmp_path):
+    """Anti-vacuity for every rename test in this file.
+
+    The fixture must answer the pre-fix query the way Git answered it in the
+    baseline — one R record, dropped by `--diff-filter=A` — or the tests below
+    would pass with `--no-renames` reverted, a destination quietly pretended
+    into the pending set. Both behaviors are asked for here, one flag apart,
+    against the same fixture state.
+    """
+    _GitReads(
+        committed=("tracked.txt",),
+        renames=(("committedordinary.txt", "renamed.local"),),
+    ).install(monkeypatch)
+    as_production_shipped_it = gitread._run(
+        tmp_path / "repo", "diff", "--no-ext-diff", "--no-renames", "--cached",
+        "--name-only", "--diff-filter=A", "-z",
+    )
+    as_the_baseline_asked_it = gitread._run(
+        tmp_path / "repo", "diff", "--no-ext-diff", "--cached", "--name-only",
+        "--diff-filter=A", "-z",
+    )
+    assert as_production_shipped_it == "renamed.local\x00"
+    assert as_the_baseline_asked_it == "", "the fixture forgot that detection hides the destination"
+
+
+def test_a_rename_destination_is_an_addition_once_detection_is_off(monkeypatch, tmp_path):
+    """The owning read's answer for the baseline's exact index state."""
+    _GitReads(
+        committed=("tracked.txt",),
+        renames=(("committedordinary.txt", "renamed.local"),),
+    ).install(monkeypatch)
+    assert workspace_report._staged_additions(tmp_path / "repo") == ["renamed.local"]
+
+
+def test_a_renamed_private_destination_blocks_not_read_as_tracked_product(
+    monkeypatch, tmp_path
+):
+    """A private destination staged by a move must be reported: `renamed.local`
+    from a committed ordinary file is a private addition on its way into history, not
+    one more piece of committed product — which is the clean report the native
+    baseline measured."""
+    _GitReads(
+        committed=("tracked.txt",),
+        renames=(("committedordinary.txt", "renamed.local"),),
+    ).install(monkeypatch)
+    report = workspace_report.classify_workspace(
+        tmp_path / "repo", ignored_private=("*.local",)
+    )
+    assert [(f.path, f.pattern) for f in report.staged_private] == [
+        ("renamed.local", "*.local")
+    ]
+    assert report.tracked_product == ["tracked.txt"]
+    assert report.ignored_private == []
+    assert report.unknown == []
+    assert report.clean is False
+    rendered = report.render()
+    assert "staged private addition: renamed.local" in rendered
+    assert "classified private by: *.local" in rendered
+
+
+def test_a_renamed_destination_nobody_declared_is_unknown_and_blocks(monkeypatch, tmp_path):
+    """The finding does not narrow to private: a renamed-in path with no
+    declaration at all is still an unclassified pending addition."""
+    _GitReads(
+        committed=("tracked.txt",),
+        renames=(("committedordinary.txt", "moved.txt"),),
+    ).install(monkeypatch)
+    report = workspace_report.classify_workspace(tmp_path / "repo")
+    assert report.staged_private == []
+    assert report.unknown == ["moved.txt"]
+    assert report.tracked_product == ["tracked.txt"]
+    assert report.clean is False
+
+
+def test_a_renamed_generated_destination_stays_generated_and_clean(monkeypatch, tmp_path):
+    """Scope: a renamed destination the project declared regenerable is not
+    smuggled into the private finding."""
+    _GitReads(
+        committed=("tracked.txt",),
+        renames=(("build/old.out", "build/regenerated.out"),),
+    ).install(monkeypatch)
+    report = workspace_report.classify_workspace(
+        tmp_path / "repo", safe_generated=("build/",)
+    )
+    assert report.safe_generated == ["build/regenerated.out"]
+    assert report.staged_private == []
+    assert report.unknown == []
+    assert report.clean
+
+
+def test_the_deleted_source_of_a_rename_is_not_itself_a_finding(monkeypatch, tmp_path):
+    """No scope creep: the move's source is in HEAD and gone from the index —
+    a deletion, which is not this report's question, and it must not surface
+    in any bucket."""
+    _GitReads(
+        committed=("tracked.txt",),
+        renames=(("committedordinary.txt", "renamed.local"),),
+    ).install(monkeypatch)
+    report = workspace_report.classify_workspace(
+        tmp_path / "repo", ignored_private=("*.local",)
+    )
+    everywhere = {
+        *report.tracked_product, *report.ignored_private, *report.safe_generated,
+        *report.unknown, *[finding.path for finding in report.staged_private],
+    }
+    assert "committedordinary.txt" not in everywhere
+
+
 # --- Staged private additions against real Git ----------------------------------------
 #
 # These need a real repository, so they need the Core Git read barrier and
 # cannot be executed inside the worker OS sandbox. They are UNVERIFIED here
-# and are the coordinator's fixtures to run.
+# and are the coordinator's fixtures to run. The rename block at the end is
+# It reproduces the native baseline (`git mv` of a committed
+# ordinary file to a private destination, actual status R100) and the paths
+# either side of it, so `--no-renames` is judged by Git rather than by this
+# file's own model of it.
 
 
 def test_a_staged_private_addition_blocks_closure(repo):
@@ -390,3 +560,114 @@ def test_a_committed_private_path_is_not_reclassified(repo):
     assert report.staged_private == []
     assert report.ignored_private == []
     assert report.clean
+
+
+def test_real_git_confirms_the_flag_is_what_exposes_the_destination(repo):
+    """Ask Git whether the staged move hides the destination: one index
+    state, one flag apart. Without `--no-renames` the pair is a single R100
+    record and `--diff-filter=A` sees nothing; with it the pair is D + A and
+    the destination is named."""
+    (repo / "committedordinary.txt").write_text("committed content\n")
+    _git(repo, "add", "committedordinary.txt")
+    _git(repo, "commit", "--quiet", "-m", "an ordinary committed file")
+    _git(repo, "mv", "committedordinary.txt", "renamed.local")
+
+    def additions(*extra):
+        result = subprocess.run(
+            ["git", "diff", "--cached", "--name-only", "--diff-filter=A", "-z", *extra],
+            cwd=str(repo), capture_output=True, text=True, check=True,
+        )
+        return [path for path in result.stdout.split("\x00") if path]
+
+    assert additions() == []
+    assert additions("--no-renames") == ["renamed.local"]
+
+
+def test_a_renamed_committed_file_to_a_private_destination_blocks_closure(repo):
+    """The native baseline itself, as the fix's acceptance: `git mv
+    committedordinary.txt renamed.local` — actual status R100, and previously
+    a CLEAN report counting `renamed.local` as tracked product with
+    `staged_private` empty."""
+    (repo / "committedordinary.txt").write_text("committed content\n")
+    _git(repo, "add", "committedordinary.txt")
+    _git(repo, "commit", "--quiet", "-m", "an ordinary committed file")
+    _git(repo, "mv", "committedordinary.txt", "renamed.local")
+    index_before = (repo / ".git" / "index").read_bytes()
+
+    report = workspace_report.classify_workspace(repo, ignored_private=("*.local",))
+
+    assert [(f.path, f.pattern) for f in report.staged_private] == [
+        ("renamed.local", "*.local")
+    ]
+    assert report.tracked_product == ["tracked.txt"]
+    assert report.ignored_private == []
+    assert report.unknown == []
+    assert report.clean is False
+    assert "staged private addition: renamed.local" in report.render()
+    assert "classified private by: *.local" in report.render()
+    # Read-only semantics: the move is the owner's, not this tool's.
+    assert (repo / "renamed.local").read_text() == "committed content\n"
+    assert not (repo / "committedordinary.txt").exists()
+    assert (repo / ".git" / "index").read_bytes() == index_before
+
+
+def test_rename_detection_without_mv_still_cannot_hide_the_destination(repo):
+    """`git mv` is only metadata; detection pairs on content. With the source
+    removed and identical bytes staged under a private name, `git diff
+    --cached` answers R100 all the same — so the fix must not depend on how
+    the pair got into the index."""
+    (repo / "committedordinary.txt").write_text("committed content\n")
+    _git(repo, "add", "committedordinary.txt")
+    _git(repo, "commit", "--quiet", "-m", "an ordinary committed file")
+    _git(repo, "rm", "-q", "committedordinary.txt")
+    (repo / "secret.local").write_text("committed content\n")
+    _git(repo, "add", "secret.local")
+    report = workspace_report.classify_workspace(repo, ignored_private=("*.local",))
+    assert [(f.path, f.pattern) for f in report.staged_private] == [
+        ("secret.local", "*.local")
+    ]
+    assert report.tracked_product == ["tracked.txt"]
+    assert report.clean is False
+
+
+def test_a_committed_file_staged_with_an_ordinary_modification_stays_tracked(repo):
+    """`--no-renames` widened the pending set by exactly the rename
+    destinations. A committed file staged with a modification is an M record,
+    stays tracked product, and reports clean."""
+    (repo / "tracked.txt").write_text("committed content, revised\n")
+    _git(repo, "add", "tracked.txt")
+    report = workspace_report.classify_workspace(repo, ignored_private=("*.local",))
+    assert report.tracked_product == ["tracked.txt"]
+    assert report.staged_private == []
+    assert report.unknown == []
+    assert report.clean
+
+
+def test_a_new_destination_whose_source_remains_is_a_plain_addition(repo):
+    """A copy-shaped destination: the committed source stays, so there is no
+    deletion to pair with and the destination was an A record all along. The
+    fix must not have disturbed that route."""
+    (repo / "committedordinary.txt").write_text("committed content\n")
+    _git(repo, "add", "committedordinary.txt")
+    _git(repo, "commit", "--quiet", "-m", "an ordinary committed file")
+    (repo / "duplicate.local").write_text("committed content\n")
+    _git(repo, "add", "--force", "duplicate.local")
+    report = workspace_report.classify_workspace(repo, ignored_private=("*.local",))
+    assert [f.path for f in report.staged_private] == ["duplicate.local"]
+    assert report.tracked_product == ["committedordinary.txt", "tracked.txt"]
+    assert report.clean is False
+
+
+def test_a_rename_destination_with_a_unicode_space_name_is_reported_verbatim(repo):
+    """The evidence carries the real destination path, not one Git would have
+    C-quoted without `-z`."""
+    (repo / "committed ordinary.txt").write_text("committed content\n")
+    _git(repo, "add", "committed ordinary.txt")
+    _git(repo, "commit", "--quiet", "-m", "an ordinary committed file")
+    _git(repo, "mv", "committed ordinary.txt", "renamed café notes.local")
+    report = workspace_report.classify_workspace(repo, ignored_private=("*.local",))
+    assert [f.path for f in report.staged_private] == ["renamed café notes.local"]
+    rendered = report.render()
+    assert "staged private addition: renamed café notes.local" in rendered
+    assert "\\303" not in rendered, "a quoted path escaped the report verbatim"
+    assert report.clean is False
