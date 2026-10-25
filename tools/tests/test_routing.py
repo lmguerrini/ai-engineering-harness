@@ -68,6 +68,56 @@ def _candidate(identity=IDENTITY, *, grade="confirmed", validated=2, availabilit
     )
 
 
+def test_a_new_family_with_a_safe_billing_route_stays_unprobed_for_routine_work():
+    """Billing safety does not qualify a newly registered configuration."""
+    third_family = replace(IDENTITY, family="family-third")
+    candidate = _candidate(third_family, grade="unprobed", validated=0)
+
+    assert routing.disposition_with_routability(
+        provider_manifest.ROUTABLE, candidate.availability, candidate.grade.grade,
+    ) == "UNPROBED"
+    assert not eligibility(
+        candidate, purpose=ROUTINE, routability=provider_manifest.ROUTABLE,
+    ).allowed
+    assert eligibility(
+        candidate, purpose=PROBE, routability=provider_manifest.ROUTABLE,
+    ).allowed
+
+
+def test_a_new_family_with_a_not_routable_billing_route_is_refused_for_every_purpose():
+    """The same unprobed configuration cannot use an unsafe route, even for PROBE."""
+    third_family = replace(IDENTITY, family="family-third")
+    candidate = _candidate(third_family, grade="unprobed", validated=0)
+
+    for purpose in routing.PURPOSES:
+        assert routing.disposition_with_routability(
+            routing.NOT_ROUTABLE_UNAUTHORISED, candidate.availability, candidate.grade.grade,
+        ) == routing.NOT_ROUTABLE_UNAUTHORISED
+        verdict = eligibility(
+            candidate, purpose=purpose, routability=routing.NOT_ROUTABLE_UNAUTHORISED,
+        )
+        assert not verdict.allowed, purpose
+        assert any("billing safety refuses this route" in r for r in verdict.reasons), (purpose, verdict.reasons)
+
+
+def test_a_new_family_is_routine_eligible_only_with_confirmed_grade_and_availability():
+    """A safe route, confirmed task grade and observed availability are all required."""
+    third_family = replace(IDENTITY, family="family-third")
+    candidate = _candidate(third_family, grade="confirmed", validated=2,
+                           availability=AVAILABLE)
+
+    assert routing.disposition_with_routability(
+        provider_manifest.ROUTABLE, candidate.availability, candidate.grade.grade,
+    ) == "QUALIFIED"
+    assert eligibility(
+        candidate, purpose=ROUTINE, routability=provider_manifest.ROUTABLE,
+    ).allowed
+    assert not eligibility(
+        replace(candidate, availability=UNKNOWN), purpose=ROUTINE,
+        routability=provider_manifest.ROUTABLE,
+    ).allowed
+
+
 SUBJECT = Derivation(producer="the-implementer", session="the-session", provider="vendor-a",
                      surface="a-surface")
 

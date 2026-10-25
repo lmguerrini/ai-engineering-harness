@@ -104,6 +104,30 @@ def test_a_dormant_manifest_registers_unchanged_and_is_not_routable():
     assert verdict.disposition == pm.NOT_ROUTABLE_UNAUTHORISED
 
 
+@pytest.mark.parametrize(("change", "expected"), [
+    ("authorisation", pm.NOT_ROUTABLE_UNAUTHORISED),
+    ("credential", pm.NOT_ROUTABLE_CREDENTIAL),
+    ("observation", pm.NOT_ROUTABLE_UNKNOWN),
+])
+def test_a_subscription_route_stays_not_routable_while_a_required_proof_is_missing(
+        change, expected):
+    """A subscription needs authorisation, a named credential and an observer
+    before the route can be used."""
+    mapping = _manifest()
+    if change == "authorisation":
+        mapping["billing"]["authorised_by"] = None
+    elif change == "credential":
+        mapping["credential"]["env_file_ref"] = None
+    else:
+        mapping["capacity_observer"] = None
+    manifest = pm.ProviderManifest.from_mapping(mapping)
+    fp = pm.fingerprint(manifest, environment={})
+
+    verdict = pm.routability(fp, authorised_pools=("vendor-a-membership",))
+
+    assert verdict.disposition == expected
+
+
 def test_the_dormant_templates_digest_is_reachable_the_same_way_an_adapters_is():
     digest = pm.manifest_digest(TEMPLATE)
     assert len(digest) == 64

@@ -1057,6 +1057,48 @@ def test_exhausted_quota_cannot_nominate_a_metered_alternative():
     assert "1e+" not in nomination.why and "would remain" not in nomination.why
 
 
+def test_exhausted_quota_lists_only_authorised_subscription_or_local_alternatives():
+    """When the authorised subscription is exhausted, only an authorised
+    subscription or local pool may be offered; other candidates are refused."""
+    policy = _policy(authorised_pools=["pool-a", "pool-b", "pool-c"])
+    reserve = Reserve(**_FULL_RESERVE)
+    exhausted = capacity.gate(
+        _cheap_dispatch(pool_id="pool-a", route_fingerprint=pm.fingerprint(
+            _route_manifest(), environment={})),
+        _pool(pool_id="pool-a", remaining=0, billing_mode="subscription"), reserve,
+        cost_policy=policy,
+    )
+    assert exhausted.verdict == Verdict.REFUSE_UNTIL_RESET
+
+    subscription = _route_manifest(billing_pool_id="pool-b")
+    local = dataclasses.replace(
+        _local_manifest(),
+        billing=dataclasses.replace(_local_manifest().billing, billing_pool_id="pool-c"),
+    )
+    unauthorised = _route_manifest(billing_pool_id="pool-d")
+    metered = _route_manifest(billing_pool_id="pool-e", billing_mode="metered_api")
+    candidates = (
+        ("pool-b", "subscription", pm.fingerprint(subscription, environment={})),
+        ("pool-c", "local", None),
+        ("pool-d", "subscription", pm.fingerprint(unauthorised, environment={})),
+        ("pool-e", "metered_api", pm.fingerprint(metered, environment={})),
+    )
+    listed = []
+    for pool_id, mode, fingerprint in candidates:
+        decision = capacity.gate(
+            _cheap_dispatch(pool_id=pool_id, route_fingerprint=fingerprint),
+            _pool(pool_id=pool_id, remaining=100, billing_mode=mode), reserve,
+            cost_policy=policy,
+        )
+        if decision.may_dispatch:
+            listed.append((pool_id, mode))
+        elif pool_id in ("pool-d", "pool-e"):
+            assert decision.verdict == Verdict.REFUSE
+
+    assert set(listed) <= {("pool-b", "subscription"), ("pool-c", "local")}
+    assert {"pool-b", "pool-c"} <= {pool_id for pool_id, _ in listed}
+
+
 def test_the_cost_policy_refusal_is_proven_to_precede_the_arithmetic_by_a_counting_oracle(
         monkeypatch):
     """A spy, not a sentence: a policy refusal reads `Reserve.total` ZERO

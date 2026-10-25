@@ -294,6 +294,40 @@ def test_a_stale_observation_is_rendered_as_stale_never_as_live(tmp_path):
     assert cell.fields["freshness"] == "STALE"
 
 
+def test_each_rendered_capacity_window_has_one_of_the_four_freshness_states(tmp_path):
+    """Every observed window carries exactly one freshness verdict, including
+    UNKNOWN when its age cannot be determined."""
+    import time as _time
+
+    cases = (
+        ("fresh", _time.time() - 60,
+         {"name": "rolling_5h", "used_percentage": 60, "remaining_percentage": 40}),
+        ("stale", 946684800.0,
+         {"name": "rolling_5h", "used_percentage": 60, "remaining_percentage": 40}),
+        ("unknown", _time.time() + 3600,
+         {"name": "rolling_5h", "used_percentage": 60, "remaining_percentage": 40}),
+        ("unavailable", _time.time() - 60,
+         {"name": "rolling_5h", "availability": "UNAVAILABLE"}),
+    )
+    states = ("FRESH", "STALE", "UNKNOWN", "UNAVAILABLE")
+    rendered = []
+    for name, observed_at, window in cases:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        path = _observed_capacity(case_dir, observed_at, windows=[window])
+        rendered.extend(line.strip() for line in projection._capacity_panel(path).render().splitlines()
+                        if line.strip().startswith("rolling_5h:"))
+
+    assert len(rendered) == 4
+    for (name, _, _), line in zip(cases, rendered):
+        carried = [state for state in states if
+                   re.search(rf"· {state} \(age |: {state} \(not exposed by the source\)", line)]
+        assert len(carried) == 1, f"{name} rendered {carried!r}: {line}"
+    assert [next(state for state in states if
+                 re.search(rf"· {state} \(age |: {state} \(not exposed by the source\)", line))
+            for line in rendered] == ["FRESH", "STALE", "UNKNOWN", "UNAVAILABLE"]
+
+
 def test_an_unreadable_contract_is_reported_rather_than_skipped(project_root):
     (project_root / "PROJECT.yaml").write_text("project:\n  - this is not a mapping\n")
     view = projection.project(project_root)
