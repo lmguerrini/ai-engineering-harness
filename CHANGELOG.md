@@ -30,8 +30,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 - Adopted-provider publication terms use the existing precision tiers, preserving legitimate
   statistical content while detecting deliberate provider attribution on naming surfaces.
 
-- Capacity eligibility refuses non-finite and mistyped report clocks before reading observations;
-  finite deterministic clocks retain their behavior, with API and CLI boundary regressions.
+- Capacity eligibility refuses a report clock that is not a finite epoch second — NaN, infinity,
+  a boolean, a string — before the log, the manifests or any pool is read, as `RoutingError` at the
+  API and exit 2 at the CLI; a finite clock, pinned, zero or negative, keeps the arithmetic it
+  already had.
 
 - `docs/RP2.6.0-DESIGN-P1-provider-registry-and-billing-safety.md` — the authoritative design, frozen before
   implementation, with its oracles; `docs/RP2.6.0-DESIGN-P0-third-provider-slot.md` — the design it
@@ -79,11 +81,65 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
   freshness and age, and a 2.5.0-shaped record exactly as before.
 - `templates/CAPACITY.json.template` — a valid record that reads STALE by construction.
 - `tools/tests/test_capacity_record.py` — the writer's round trip, quarantine, refusal and no-write oracles.
+- `tools/live_dashboard.py` — the opt-in live Dashboard's transport and snapshot adapter, new in this line
+  and read-only end to end: a small loopback HTTP/SSE server that binds `127.0.0.1` only, answers GET on
+  exactly the three routes it chose itself (`/` the page, `/api/snapshot`, `/events`), validates the Host
+  header against its own loopback port so a DNS-rebinding probe is refused, takes no path from any request,
+  sends no CORS header and writes nothing anywhere. It is a projection, not an authority: a project's state
+  is `continuation.derive`'s answer, the next unblocked action mirrors `projection`'s own rule, freshness is
+  computed at read time against the caller's clock and never stored, capacity rows are
+  `capacity_record.read_pools` readings with their own freshness verdicts, progress and ETA come only from
+  named machine-readable evidence, and workers are only the continuation's declared `evidence.workers` rows
+  — no provider is polled, no account is asked, and there is no scheduler here. Native capacity authority is
+  kept: each exposed observation window renders on its own row with its own name, availability and native
+  counters, an observation keeps its own timestamps and window values, a percentage shows only where a
+  denominator is established, a `CAPACITY.json` that is present but unreadable stays a visible refusal with
+  empty rows, and the coordinator's published `evidence.resource_observations` records supply window rows
+  only where that file's absence is positively established by its own metadata, never inferred from a read
+  that failed. One observer thread and one cache serve every client, re-deriving only when a declared source
+  signature changes, a declared deadline crosses or a bounded floor elapses, with every read bounded
+  (`--registry` required; `--port`, `--interval`, `--stale-after`, `--derive-floor`, `--once`, `--html`).
+  Nothing existing reads it: projects, pins, records and the global companions are unchanged until a
+  coordinator points it at a registry.
+- `tools/dashboard.html` — the black Mission Control page that route serves: one self-contained file
+  (inline script and style behind a `default-src 'none'` content security policy) with a Mission state
+  panel of grouped global state tokens, a Next decision panel carrying the next declared action from the
+  records, observed-reading tiles, a per-project overview card that opens into an expandable Project
+  Verification view, and a Data Health group that reports source validity separately from the connection
+  state, which reports transport only. Honesty is the render rule: progress, ETA and worker totals state a
+  value only where the record's own machine-readable evidence carries one and otherwise say so with the
+  reason, a declared worker is aged from its own `updated_at`, a requested model or provider is never
+  promoted to an observed one, and there is no synthetic production metric and no invented history. The
+  updates are real — the page consumes the SSE stream with initial fetch, heartbeats and reconnect backoff —
+  and the search/state/tier/telemetry filters operate on the live snapshot. It holds no approval, dispatch
+  or any other control: it is a read-only projection, and browser/Safari visual acceptance is pending, not
+  claimed here.
+- `tools/tests/test_live_dashboard.py`, `tools/tests/test_dashboard_ui.py` and
+  `tools/tests/dashboard_ui_oracles.js` — the Dashboard's checks, offline and unit-level only. The first
+  holds the adapter to what this entry states: state from `continuation.derive`, freshness ageing with the
+  clock alone, a content-signature revision, progress and ETA from validated evidence, native capacity
+  authority (unreadable metadata refused, fallback only on established absence, observations keeping their
+  own timestamps and window values), read-only bounded observing, and the SSE and routing/Host behaviour
+  through their pure functions. The other two drive the page's own inline script, extracted unmodified into
+  a Node `vm` sandbox against a minimal DOM collaborator, through the production intake, SSE-snapshot,
+  render/filter and timer paths. These are software checks, not acceptance: no browser is launched, so they
+  are not the visual acceptance named above.
+- `docs/LIVE-DASHBOARD.md` — the Dashboard's operator and telemetry-contract guide: how to run it (the
+  `--once` offline check and the loopback server), the registry shape, where each reading on a project row
+  comes from, the three optional evidence contracts, capacity authority and its one fallback, the HTTP/SSE
+  surface, the page's read-only controls and safe rendering, and source-contract troubleshooting. The files
+  above remain the authority; the guide claims nothing they do not carry.
+
+**Node runtime for browser-module tests.** `tools/tests/node_runtime.py` resolves Node from `RP_NODE` or `PATH`,
+  and fails explicitly when no usable runtime is available; `tools/tests/test_node_runtime.py` covers that selection.
 
 ### What a consumer will notice
 
-Every existing public name and signature still answers as it did (`tools/surface_diff.py` over the baseline
-reports additions only); what changes is what a caller is TOLD, recorded here as each addition lands:
+The signature grade stays the freeze's derivation — `tools/surface_diff.py` over `aa55575b..HEAD`,
+stated at the top of this entry — and is not restated here as an accomplished fact. What is
+established now is that this line changes what a caller is TOLD, in new modes and in renders that
+existed before this release, and the consumer changes established below are recorded here as
+each lands:
 
 - `tools/routing.py`: an observation's `derivation` may now carry `vendor` and `gateway`; a leg declared
   cross-provider is refused when both sides share a **vendor**, whatever gateway served them (`provider` is
@@ -93,16 +149,96 @@ reports additions only); what changes is what a caller is TOLD, recorded here as
   (`Vendor-A` / `vendor-a`, `vendor_a` / `vendor_b`) or carried prose (`Acme Corp`) satisfied the leg in 2.5.0
   and refuses now — fail-closed, by D30. `eligibility(...)` accepts an optional `routability`: `None` asks
   nothing, exactly `ROUTABLE` passes, anything else refuses every purpose. `routing.py --eligibility` is a new
-  report mode whose JSON rows carry `availability_supposed` and whose report carries `quarantined`; a
-  non-slug `--subject-vendor` is refused with exit 2; `--now` pins the ageing moment. The existing report
-  mode is byte-for-byte unchanged.
+  report mode whose JSON rows carry `availability_supposed` and `billing_reasons` and whose report carries
+  `quarantined`; a non-slug `--subject-vendor` is refused with exit 2; `--now` pins the ageing moment, and a
+  `--now` that is not a finite epoch second — NaN, infinity, a boolean, a string — is refused before any
+  document is read, as `RoutingError` at the API and exit 2 at the CLI.
+- **One existing render changes where a value outgrows it.** The ranked report (`design_audit_route`,
+  `RouteReport.render`) bounds every field a human reads: an ordinary task class still heads the report as its
+  own repr (`'T'`, never `T` — pinned word for word in the suite, with the whole ordinary render pinned beside
+  it), while a value that is over-long or carries a newline or an invisible character is cut at a visible `…`
+  and can start no line of the report — a ten-thousand-character producer with a forged status line inside it
+  once rendered as a line of the report's own. The bound is at the render only: the report's own fields and
+  `as_dict` keep the exact values a machine joins on, so no fact, count, seat or selection is trimmed. The
+  eligibility report bounds every echo and every reason the same way — a reason is cut at 512 characters with
+  the cut visible — while its machine fields, `billing_pool_id` included, keep their exact values; JSON escapes
+  by construction and is not where the bound lives. No whole output is claimed unchanged: ordinary reports
+  render exactly as they did, and hostile ones render bounded where they used to render the hostility.
+- **The eligibility report's `billing:` line is explained by billing evidence.** `EligibilityRow` gains
+  `billing_reasons` — appended with a safe default, so a row constructed without it keeps the legacy
+  first-reason render — carrying the routability owner's own sentences, the manifest-join facts and the
+  project cost policy's refusal, and `as_dict` exposes the array beside `reasons`. Quoting `reasons[0]` on
+  that line printed a CRITICAL row's availability refusal on a `billing: ROUTABLE` line while the
+  authorized-subscription sentence sat later in the same tuple.
+- **An exact repeated manifest is one declaration.** The same manifest supplied twice — one file named by
+  two `--manifest` flags — no longer refuses a valid single route as an "ambiguity" that claimed one client
+  was declared on two surfaces. Only exact repeats go: two manifests that share a client, a vendor or
+  anything else and differ anywhere are two declarations, and the ambiguity between them stays refused,
+  counted by manifest rather than by (manifest, surface) pair — one manifest declaring a client on two of
+  its own surfaces is one manifest with an ambiguous surface, not two manifests.
+- **What the report refuses, and what it quarantines, is named.** An observation line that parses to
+  something other than an object — `[1, 2, 3]`, `null`, `4` — is refused before `qualification` reads the
+  log, as `observation line N is a list, not an object` (exit 2 from the CLI), on the owning reader's line
+  rule: a JSONL record ends at a line feed, so a literal U+2028 or U+2029 inside a JSON string is content
+  and does not split the record. An unparseable line stays the owning reader's own refusal. A capacity
+  document that is not an object, or whose `pools` is not a list, reads no pool and says so as a note; a
+  document that repeats a key is refused outright; an unreadable pool element is quarantined with a
+  sentence — unknown keys named, types named, a quantity or moment no float can represent named in words —
+  and the row whose manifest names that pool reads its capacity as quarantined, not as absent. A pool id
+  carried by two elements, or by one element and a quarantine, is an ambiguous reading and is refused,
+  never resolved by list order; the report's `quarantined` field counts one sentence per unreadable
+  element, named or not.
+- **Project mode binds the eligibility report to the contract.** `--project PROJECT.yaml` is read only
+  with `--eligibility`; `--manifest` and `--authorised-pool` beside it are refused rather than compared,
+  because a flag beside the pin would bypass or widen it. The contract's `providers:` declarations are the
+  single source of manifests — each locator resolved against the contract's own directory, each manifest's
+  `provider_id` checked against the declared id and its digest against the declared digest, a mismatch
+  refused naming both halves and never updated — and a contract with no `providers:` declaration at all is
+  refused rather than guessed (`providers: []` states the claim). Its `cost_policy` is authoritative: the
+  pools it names replace the caller's `authorised_pools` rather than joining them, its mode dispositions
+  are applied to every row before any favourable eligibility or capacity conclusion, `metered_api` can
+  never be allowed by any policy, and a contract that declares no `cost_policy` authorises no pool and
+  allows no mode — the fail-closed default, stated in a note. The project supplies neither the observation
+  log nor the capacity document: those stay the explicit `--observations`/`--capacity` inputs.
 - `tools/provider_manifest.py` is new: a project that declares no manifest sees nothing change.
-- `tools/resource_observation.py`: `--provider-quota PATH` and `--human-reading …` are new modes; the status-line
-  path is unchanged; `as_record()` carries new keys (provider, pool, provenance, horizon, per-window natives,
-  availability) that `from_record` reads back. `tools/capacity.py`: a `Pool` declared as before still reads and
-  gates as before; one carrying an `observation` is aged by its source's horizon. `CAPACITY.json` written by
-  `capacity_record.py` declares `schema: runtime-pack-capacity-1`; a record without it is read as a 2.5.0 record
-  and says so.
+- `tools/resource_observation.py`: `--provider-quota PATH` and `--human-reading …` are new modes;
+  `as_record()` carries new keys (provider, pool, provenance, horizon, per-window natives, availability) that
+  `from_record` reads back, refusing an unknown key by name. The quota document is read strictly — not UTF-8,
+  not JSON, not an object, another schema, an unknown key at any level, nesting or size beyond the reader's
+  bounds: each is a refusal, never an observation of UNKNOWN windows. A window's name is its identity:
+  non-empty printable text, each name once per observation, and a name the source never exposed looks up as
+  UNAVAILABLE rather than as an exposed window whose figures happen to be missing; a window declared
+  UNAVAILABLE carries no figures at all — a percentage on one is refused. Percentages are read only where a
+  denominator is established, with the natives preserved otherwise. The status-line reader keeps its inputs
+  and its tolerance — a payload that will not parse is still an observation with the reason in a note, not
+  an exception: every figure it would have carried reads UNKNOWN and both windows read UNAVAILABLE, while its
+  source, provenance, the caller-supplied moment and the source's own horizon stay recorded — and a window the
+  payload did not carry is now read as UNAVAILABLE, never absent and never zero, so a source
+  that exposes no window cannot be FRESH.
+- `tools/capacity.py`: a `Pool` declared as before still reads and gates as before, and a caller that supplies
+  no cost policy gets the 2.5 behaviour exactly — the gate judged capacity, never billing. A pool carrying an
+  `observation` is aged by its source's own horizon into FRESH, STALE, UNKNOWN or UNAVAILABLE, and **UNKNOWN
+  and UNAVAILABLE are different facts**: UNAVAILABLE is a verdict about the READING — no window is carried,
+  or every window the record carries is itself marked UNAVAILABLE, so nothing was read to age — while the
+  same record still carries its provider, pool, provenance and observed_at and the projection renders them,
+  and a window carried as UNAVAILABLE keeps its name and carries no figures; UNKNOWN is a reading that
+  cannot be aged (no finite moment,
+  no horizon, or dated in the future, the size of which the row carries). In the eligibility report a STALE or
+  UNAVAILABLE pool is not eligible, an exhausted pool (0 remaining) refuses with REFUSE_UNTIL_RESET or a human
+  PARK decision, never a metered alternative, and capacity the report could not establish — quarantined,
+  absent or unageable — says `capacity UNKNOWN: dispatch serially`, never on a CRITICAL row. Reserves stay the
+  project's own three-part declaration — there is no universal reserve percentage — and a cost-policy refusal
+  is reached before any arithmetic and says so. `CAPACITY.json` written by `capacity_record.py` declares
+  `schema: runtime-pack-capacity-1`; a record without it is read as a 2.5.0 record and says so.
+- **The observation log's readers refuse by name, in one owner's error.** A JSONL record ends at a line feed,
+  so a literal U+2028 or U+2029 inside a JSON string is content, not a boundary. `qualification`'s own reader
+  refuses a parsed non-object as `…line N is a list, not an object`; `backend_contract.grades_from_observations`
+  — which `qualification.priors_from_observations` is — raises `BackendContractError`, not the interpreter's
+  raw `JSONDecodeError`, for a line that will not parse and refuses the same non-object shape in the same
+  words, so a caller of the priors path gets the owner's sentence naming the physical line of the log — the
+  parser's own words riding along inside it — where it used to get a raw `JSONDecodeError` whose line and
+  column are relative to the one fragment handed to the parser (line 1 of that fragment, whatever the log's
+  line) and so said nothing about which line of the log was broken.
 - `tools/tests/test_readonly_modes.py` is new: every touched tool's `--help`, an unrecognised flag and its
   default read path are executed against a fixture governance directory and must leave it byte-identical;
   two negative controls prove the check discriminates. It changes no tool.

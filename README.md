@@ -145,6 +145,7 @@ Derived from the tracked tree, not maintained by hand
     │   ├── design_record.py        a design frozen before the implementation it governs
     │   ├── projection.py           one read-only view, rebuilt from disk and storing nothing
     │   ├── console.py              many projects, one page; it arranges projections and decides nothing
+    │   ├── live_dashboard.py       the live dashboard's transport: loopback HTTP/SSE over derived snapshots
     │   ├── activity.py             two histories: when code changed, and what durable artifacts can date
     │   ├── confine.py              the sandbox profile a dispatched worker runs under
     │   ├── continuation.py         coordinator state derived from artifacts, so silence has a name

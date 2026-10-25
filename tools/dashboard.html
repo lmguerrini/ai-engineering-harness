@@ -1,0 +1,3741 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Mission Control — Live Dashboard</title>
+<style>
+  /* Black Mission Control theme — MONOCHROME BY DEFAULT.
+     Palette measured from docs/mission-control-reference/*.svg — VISUAL
+     authority only; none of their synthetic numbers, projects, history,
+     approvals, percentages or ETAs appears in this file:
+       canvas #000000 · panels #0c0c0c/#111111 · inner borders #2e2e2e ·
+       subtle borders #2b2b2b · emphasis border #4d4d4d · tracks #3a3a3a ·
+       fills #cfcfcf/#e8e8e8 · text #ffffff/#b8b8b8/#9c9c9c/#7c7c7c.
+     Hierarchy is a white/grey scale: the ink carries emphasis, the greys
+     carry structure. Normal states — live connection, fresh source, live or
+     progressing project, waiting, idle, unknown — are WHITE/GREY, never
+     green or amber. Semantic colour is reserved for genuinely critical
+     readings only (owner refusals, attention states, blocked work, errors):
+     tinted text plus a 1px border, never a wash. Noncritical source
+     warnings keep their restrained tint inside the Data Health surfaces,
+     where warnings are the point.
+     System fonts only; no external font, library, tracker or network asset. */
+  :root{
+    --bg:#000000; --panel:#0c0c0c; --panel2:#111111; --raise:#1a1a1a;
+    --line:#2b2b2b; --line2:#2e2e2e; --edge:#4d4d4d;
+    --track:#3a3a3a; --fill:#cfcfcf; --fill2:#e8e8e8;
+    --ink:#ffffff; --body:#b8b8b8; --muted:#9c9c9c; --faint:#7c7c7c;
+    --ok:#4fb286; --warn:#d9a23f; --bad:#e0685c; --idle:#8f8f8f;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0; background:#000000; color:var(--body);
+    font:15px/1.5 var(--sans);
+  }
+  a{color:var(--ink)}
+  .wrap{max-width:1240px;margin:0 auto;padding:0 24px 64px;min-width:0}
+  .skip{position:absolute;left:-9999px;top:0;background:#fff;color:#000;padding:8px 14px;z-index:10;border-radius:6px}
+  .skip:focus{left:12px;top:12px}
+  :focus{outline:none}
+  :focus-visible{outline:2px solid var(--fill2);outline-offset:2px;border-radius:4px}
+
+  /* ---------- app shell: persistent rail + view column ---------- */
+  /* Materially different product architecture from the stacked report: the
+     page is a small destination-based application. A 160px rail carries the
+     six implemented destinations and the transport indicator; the content
+     column swaps one view at a time. Views are presentation cuts over the
+     SAME validated snapshot — no view invents data another lacks. */
+  .shell{display:grid;grid-template-columns:160px minmax(0,1fr);min-height:100vh}
+  .rail{position:sticky;top:0;align-self:start;height:100vh;display:flex;flex-direction:column;gap:14px;
+    padding:20px 14px 16px;border-right:1px solid var(--line);background:#000000}
+  .brand{display:flex;flex-direction:column;gap:3px}
+  .brand-line{font:600 11px/1 var(--mono);color:var(--ink);letter-spacing:.04em}
+  .rail-sub{font:400 12px/1.3 var(--sans);color:var(--muted);margin:0}
+  .railnav{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:2px}
+  .railbtn{display:block;width:100%;text-align:left;font:600 12.5px/1 var(--sans);color:var(--body);
+    background:transparent;border:1px solid transparent;border-radius:8px;padding:9px 10px;cursor:pointer;
+    min-height:36px}
+  .railbtn:hover{color:var(--ink);border-color:var(--line2)}
+  .railbtn.on{color:var(--ink);background:var(--raise);border-color:var(--edge)}
+  .railfoot{margin-top:auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;
+    padding-top:14px;border-top:1px solid var(--line)}
+  .pill-static{font:600 9.5px/1 var(--mono);letter-spacing:.12em;color:var(--muted);
+    border:1px solid var(--edge);border-radius:999px;padding:5px 9px;white-space:nowrap}
+  .schema{font:10.5px/1 var(--mono);color:var(--faint);letter-spacing:.02em;overflow-wrap:anywhere}
+  .conn{display:flex;align-items:center;flex-wrap:wrap}
+  .conn .dot{width:8px;height:8px;border-radius:50%;background:var(--faint);margin-right:7px;flex:none}
+  /* transport is a normal state, not a verdict: live and reconnecting stay on
+     the white/grey scale; only offline/error (the connection actually failed)
+     take the restrained critical tint */
+  .conn.t-live .dot{background:var(--fill2);animation:pulse 2.4s ease-in-out infinite}
+  .conn.t-reconnecting .dot{background:var(--muted);animation:pulse 1.1s ease-in-out infinite}
+  .conn.t-offline .dot,.conn.t-error .dot{background:var(--bad)}
+  .conn .t{font:600 12px var(--sans);color:var(--ink);letter-spacing:.02em}
+  .conn .sub{font-size:11.5px;color:var(--muted);margin-left:8px}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  .kicker{font:600 11px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+
+  .content{min-width:0;max-width:100%;padding:16px 24px 56px}
+  /* the content header is a wrap row whose items must be shrinkable: the
+     title pill and the health badge may not push the document past the
+     viewport — they wrap to their own line and their text wraps inside */
+  .viewbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px;min-width:0}
+  .viewbar>*{min-width:0}
+  h1{font:600 20px/1.2 var(--sans);color:var(--ink);letter-spacing:-.01em;margin:0}
+  .viewtitle{font:600 10.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--muted);
+    padding:5px 10px;border:1px solid var(--line2);border-radius:999px;white-space:nowrap}
+  .viewh{font:600 10.5px/1 var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--faint);
+    margin:0 0 12px;padding-bottom:9px;border-bottom:1px solid var(--line)}
+  .viewh:focus{outline:none}
+  .viewh:focus-visible{outline:2px solid var(--fill2);outline-offset:4px}
+  .view[hidden]{display:none!important}
+  /* the source-health pointer is neutral chrome until it counts a CRITICAL
+     refusal or data-quality note; a plain source-warning count needs no alarm
+     colour on every view */
+  .healthbadge{font:600 11px/1.4 var(--mono);color:var(--body);background:transparent;cursor:pointer;
+    border:1px solid var(--edge);border-radius:999px;padding:5px 11px;min-height:28px;letter-spacing:.02em;
+    max-width:100%;min-width:0;overflow-wrap:anywhere;text-align:left}
+  .healthbadge.h-crit{color:var(--bad);border-color:#4a2b27}
+  .backoverview{margin-left:auto;min-height:30px;padding:5px 12px}
+  .viewnote{font-size:12.5px;color:var(--muted);margin:0 0 14px;max-width:88ch}
+  .dh-intro{border:1px solid var(--line2);border-radius:10px;background:var(--panel);padding:12px 16px;margin-bottom:14px}
+  .dh-intro p{font-size:12.5px;color:var(--body);margin:0 0 8px;max-width:96ch}
+  .dh-intro p:last-child{margin-bottom:0}
+  .dh-intro b{color:var(--ink)}
+  .banners{margin-top:0}
+
+  /* ---------- overview project rows: one scannable line per project ----------
+     Every track is bounded (minmax(0,…)) and every cell takes min-width:0, so
+     long untrusted tokens wrap instead of widening the document past the
+     viewport — the geometry defect is fixed at the track level, never by
+     clipping. */
+  .ovrows{display:flex;flex-direction:column;min-width:0}
+  .ovrow{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) minmax(0,1.7fr) minmax(0,1.3fr) auto;
+    gap:4px 14px;align-items:center;padding:7px 2px;border-bottom:1px solid #161616;min-width:0}
+  .ovrow>*{min-width:0}
+  .ovrow:last-child{border-bottom:0}
+  .ovname{font:600 15px/1.35 var(--sans);color:var(--ink);word-break:break-word;overflow-wrap:anywhere}
+  .ovname .pid{margin-top:1px}
+  .ovst{display:flex;flex-direction:column;gap:3px;align-items:flex-start}
+  .ovprog{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
+  /* the row's ring is enlarged so the count it paints beside stays the visual
+     lead of its row; the ring stays decorative paint over the same counts */
+  .ovprog .proring{width:40px;height:40px;flex:none}
+  .ovprog .proring::after{inset:6px}
+  .ovprog .proring .proring-pct{font-size:10.5px}
+  .ovprog .counts{font:600 13px var(--mono);color:var(--ink);font-variant-numeric:tabular-nums}
+  .ovprog .unavail{font-size:12px;color:var(--muted)}
+  /* the declared progress scope rides as one quiet wrapping line inside the
+     same flex row (its own full-width basis) so the count/ring cannot be
+     misread as whole-release completion; it wraps instead of enlarging cards */
+  .ovprog .ovscope{flex:1 1 100%;min-width:0;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+  .ovmeta{font:12px/1.55 var(--mono);color:var(--muted);word-break:break-word;overflow-wrap:anywhere}
+  .ovmeta b{color:var(--body);font-weight:600}
+  .ovbtn{font:600 11.5px/1 var(--sans);color:var(--ink);background:transparent;cursor:pointer;
+    border:1px solid var(--edge);border-radius:7px;padding:6px 10px;min-height:28px;white-space:nowrap}
+  .ovbtn:hover{border-color:var(--fill2)}
+  .segbar{display:flex;width:100%;max-width:240px;height:7px;border-radius:4px;overflow:hidden;
+    background:var(--track);margin-top:6px}
+  .segbar span{height:100%}
+  .seg-a{background:var(--fill2)}
+  .seg-q{background:#8f8f8f}
+  .seg-b{background:var(--bad)}
+  .seg-c{background:var(--fill)}
+  .capgroup{margin-top:16px}
+  .capgroup:first-child{margin-top:0}
+  .caphead{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 14px;padding-bottom:6px;
+    border-bottom:1px solid var(--line2)}
+  .caphead h3{font:600 14px/1.3 var(--sans);color:var(--ink);margin:0;word-break:break-word;overflow-wrap:anywhere}
+  .actlist,.caplist{display:flex;flex-direction:column}
+
+  /* ---------- hero: mission state + next decision ----------
+     Proportion follows the reference concept (overall state panel wider than
+     the next-action panel, roughly 3:2). The hero is COMPACT by design: one
+     mono headline, ONE line of actual state, and at most the blocker reading
+     as a chip — the tier/methodology diagnostics moved into the collapsible
+     Data Health detail and the secondary readings disclosure below. Two
+     columns hold at the 1000px reference width (they stack only under 760px),
+     so the project list is reachable in the first screen. */
+  .hero{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:14px;margin-top:14px}
+  .panel{background:var(--panel);border:1px solid var(--line2);border-radius:12px;padding:13px 16px;min-width:0}
+  .panel.emph{border-color:var(--edge)}
+  .panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;
+    margin-bottom:8px;min-width:0}
+  .panel-head .when{font:11px var(--mono);color:var(--faint)}
+  .ms-token{font:600 20px/1.2 var(--mono);color:var(--ink);letter-spacing:.01em;
+    font-variant-numeric:tabular-nums;word-break:break-word}
+  .ms-lead{font-size:12.5px;color:var(--body);margin-top:4px;word-break:break-word;overflow-wrap:anywhere}
+  .ms-chips{display:flex;flex-direction:column;align-items:stretch;gap:0;margin-top:8px;
+    border-top:1px solid var(--line2)}
+  .chip{font:11px/1.5 var(--mono);color:var(--muted);border:0;border-radius:0;padding:4px 0 3px;
+    background:transparent;max-width:100%;word-break:break-word;overflow-wrap:anywhere}
+  .chip+.chip{border-top:1px solid #161616}
+  .chip b{color:var(--ink);font-weight:600}
+  .chip.c-warn{color:var(--warn)}
+  .chip.c-bad{color:var(--bad)}
+  .na-title{font:600 14.5px/1.35 var(--sans);color:var(--ink);word-break:break-word;overflow-wrap:anywhere}
+  .na-sub{font:11.5px/1.55 var(--mono);color:var(--muted);margin-top:6px;word-break:break-word;overflow-wrap:anywhere}
+  .na-actions{margin-top:10px;display:flex;flex-wrap:wrap;gap:8px}
+  .btn{font:600 12.5px var(--sans);border-radius:7px;padding:7px 14px;min-height:32px;cursor:pointer;
+    background:transparent;border:1px solid var(--edge);color:var(--ink)}
+  .btn:hover{border-color:var(--fill2)}
+  .btn-primary{background:#ffffff;color:#000000;border-color:#ffffff}
+  .btn-primary:hover{background:var(--fill2)}
+
+  /* ---------- observed readings strip: 4-6 short readings ----------
+     Each reading is a short value, a SHORT label (never a sentence dressed
+     as a label) and one concise unavailable note. Density is part of the
+     contract: the strip carries the registered/executing distinction the
+     hero no longer spells out. */
+  .strip{margin-top:12px}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:10px 16px}
+  .tile{min-width:0}
+  .tile-v{font:600 16px/1.25 var(--mono);color:var(--ink);font-variant-numeric:tabular-nums;
+    word-break:break-word;overflow-wrap:anywhere}
+  .tile-l{font:600 10px/1.5 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--faint);
+    margin-top:2px;word-break:break-word;overflow-wrap:anywhere}
+  .tile-u{font-size:11px;line-height:1.4;color:var(--muted);margin-top:1px;word-break:break-word;overflow-wrap:anywhere}
+  .tile-u:empty{display:none}
+  .obsline{margin-top:14px;padding-top:12px;border-top:1px solid var(--line2);font-size:12px;color:var(--muted);
+    display:flex;flex-wrap:wrap;gap:6px 20px}
+  .obsline code{font:11px/1.5 var(--mono);color:var(--body);word-break:break-all}
+
+  /* ---------- overview visual summary: bounded bars over validated readings -------
+     Visual rhythm from EXISTING readings only. Every bar is a bounded
+     composition over a SAFE denominator (compositionBar refuses unknown
+     components, zero denominators and sums that leave the exact range), the
+     segments are decorative paint (aria-hidden) and the legend text carries
+     the accessible reading. No sparkline, throughput or history graphic is
+     drawn anywhere — the sources declare no historical samples. */
+  .vsum{margin-top:12px}
+  /* DENSITY FIX: the old 212-pixel auto-fit floor gave three columns at the
+     1000px reference width, so the FOURTH cell wrapped alone under a long
+     untrusted project name and the strip grew two rows tall above the project
+     list. A 288px floor pairs the four cells 2x2 on every desktop
+     width (bounded tracks, min-width:0 cells), and the whole summary now sits
+     BELOW the project rows — the projects lead the view. */
+  .vsumgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(288px,1fr));gap:16px 24px}
+  .vsumcell{min-width:0}
+  .vsumcell .lbl{display:block;margin-bottom:7px}
+  .compbar{display:flex;width:100%;max-width:260px;height:8px;border-radius:4px;overflow:hidden;
+    background:var(--track)}
+  .compbar span{height:100%}
+  /* white/grey composition scale; the critical tint is reserved for the one
+     genuinely blocking component (blocked work, attention states) */
+  .cb-a{background:var(--fill2)}
+  .cb-q{background:#a3a3a3}
+  .cb-b{background:var(--fill)}
+  .cb-u{background:#6e6e6e}
+  .cb-x{background:var(--bad)}
+  .complegend{margin-top:6px;font:11px/1.7 var(--mono);color:var(--muted);display:flex;flex-wrap:wrap;
+    gap:2px 12px;max-width:40ch}
+  .complegend b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+  .vsumnote{font-size:11px;color:var(--faint);margin-top:5px;word-break:break-word;overflow-wrap:anywhere}
+  /* per-project count progress: one bounded bar per project that actually
+     declares established counts; unestablished readings draw nothing */
+  .plbars{display:flex;flex-direction:column;gap:8px;min-width:0}
+  .plbar{display:grid;grid-template-columns:minmax(0,120px) minmax(0,1fr) auto;gap:10px;align-items:center;min-width:0}
+  .plbar .plname{font:600 12px/1.4 var(--sans);color:var(--body);word-break:break-word;overflow-wrap:anywhere}
+  .plbar .pltrack{height:7px;border-radius:4px;background:var(--track);overflow:hidden;min-width:0}
+  .plbar .plfill{height:100%;background:var(--fill2)}
+  .plbar .plcount{font:600 11.5px var(--mono);color:var(--body);font-variant-numeric:tabular-nums;white-space:nowrap}
+  /* verification view: the same composition grammar, compact, per project */
+  .vstage{margin-top:10px}
+  .vstage .compbar{max-width:262px}
+  .tstat{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px;min-width:0}
+  /* ---------- overview secondary readings: ONE native disclosure ----------
+     DENSITY FIX: the observed-readings strip and the worker/capacity pair are
+     secondary readings — they repeated facts the hero and the project rows
+     already lead with, and stacked they pushed the first project row far down
+     the first screen. They stay FULLY present (no fact removed, nothing
+     clipped or CSS-hidden) inside ONE native <details> disclosure: keyboard
+     operable, collapsed by default, one gesture away. */
+  details.ovmore{margin-top:12px;border:1px solid var(--line2);border-radius:10px;background:var(--panel)}
+  details.ovmore>summary{cursor:pointer;padding:11px 16px;font:600 13px/1.3 var(--sans);color:var(--ink);
+    list-style:revert;user-select:none;-webkit-user-select:none;border-radius:10px}
+  details.ovmore>summary::-webkit-details-marker{margin-right:8px}
+  details.ovmore>summary:focus-visible{outline-offset:-2px}
+  details.ovmore[open]>summary{border-bottom-left-radius:0;border-bottom-right-radius:0}
+  .ovmore-body{padding:2px 16px 14px;border-top:1px solid var(--line2);min-width:0}
+  .ovmore-body .strip{margin-top:12px}
+  .ovmore-body .pair{margin-top:14px}
+  .ovmore-note{font-size:12px;color:var(--muted);margin:12px 0 0;max-width:96ch;
+    word-break:break-word;overflow-wrap:anywhere}
+
+  /* ---------- data health + critical notices ---------- */
+  .banners{margin-top:14px}
+  .banner{border:1px solid var(--line2);border-left:3px solid var(--warn);background:var(--panel);
+    padding:10px 14px;border-radius:8px;font-size:12.5px;color:var(--body);margin-top:10px;word-break:break-word}
+  .banner b{color:var(--ink)}
+  .banner.b-critical{border-left-color:var(--bad)}
+  details.dh{margin-top:10px;border:1px solid var(--line2);border-radius:8px;background:var(--panel)}
+  details.dh>summary{cursor:pointer;padding:10px 14px;font:600 12px var(--sans);color:var(--ink);
+    list-style:revert;user-select:none;-webkit-user-select:none;border-radius:8px}
+  details.dh>summary::-webkit-details-marker{margin-right:8px}
+  details.dh>summary:focus-visible{outline-offset:-2px}
+  details.dh[open]>summary{border-bottom-left-radius:0;border-bottom-right-radius:0}
+  .dh-body{padding:2px 14px 12px;border-top:1px solid var(--line2)}
+  .dh-row{font-size:12px;color:var(--muted);padding:7px 0;border-bottom:1px solid #161616;
+    word-break:break-word;overflow-wrap:anywhere}
+  .dh-agg{font-size:12px;color:var(--warn);padding:9px 0 2px;word-break:break-word}
+  .trunc{font:600 10px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-left:6px}
+
+  /* ---------- controls ---------- */
+  .controls{margin:20px 0 0;display:flex;flex-wrap:wrap;align-items:end;gap:10px 14px}
+  .field{display:flex;flex-direction:column}
+  .field label{font:600 10.5px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin-bottom:5px}
+  input[type=search],select{
+    font:13px var(--sans);color:var(--ink);background:var(--panel2);border:1px solid var(--edge);
+    border-radius:7px;padding:7px 10px;min-height:34px}
+  input[type=search]{width:260px;max-width:100%}
+  select{min-width:140px}
+  .results{font-size:12px;color:var(--muted);margin-left:auto;padding-bottom:8px}
+
+  /* ---------- project list: full-width rows with stable columns ----------
+     Desktop scans one project per row across four grouped columns — identity,
+     state + source freshness, measured progress, work/blockers/next — and the
+     verification view expands across the whole row beneath them. Narrow
+     screens stack the same facts in document order. No table semantics are
+     claimed: each project stays one native <details> disclosure, and the
+     columns are the same nodes the renderer already reused. */
+  .listhead{font:600 10.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint);
+    margin:24px 0 0}
+  .cols{margin-top:12px;padding:0 16px;display:none;
+    grid-template-columns:minmax(0,2.1fr) minmax(0,1fr) minmax(0,1.15fr) minmax(0,2.3fr);
+    gap:2px 22px}
+  .cols span{font:600 9.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint);
+    overflow-wrap:anywhere}
+  .cards{margin-top:10px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px;align-items:stretch}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 16px 13px;min-width:0;
+    display:grid;grid-template-columns:minmax(0,2.1fr) minmax(0,1fr) minmax(0,1.15fr) minmax(0,2.3fr);
+    gap:2px 22px}
+  .card>*{min-width:0}
+  /* author display rules (grid here, block on mobile) out-rank the UA's
+     [hidden]{display:none}; re-assert hiding for filter-hidden cards only,
+     !important so no later .card declaration can override it */
+  .card[hidden]{display:none!important}
+  .card>.cardrow{grid-column:2;grid-row:1/span 3;flex-direction:column;align-items:flex-start;gap:5px}
+  .card>h3{grid-column:1;grid-row:1;margin:0 0 2px}
+  .card>.pid{grid-column:1;grid-row:2}
+  .card>.cap{grid-column:1;grid-row:3;margin-top:6px}
+  .card>.progress{grid-column:3;grid-row:1/span 3;margin-top:0}
+  .card>.meta{grid-column:4;grid-row:1;margin-top:0;padding-top:0;border-top:0}
+  .card>.work{grid-column:4;grid-row:2;margin-top:8px}
+  .card>.blockers{grid-column:4;grid-row:3;margin-top:8px}
+  .card>details.more{grid-column:1/-1;grid-row:4}
+  .card.stale-src{border-color:var(--edge)}
+  /* badge noise reduction by styling: inside the state column the badges keep
+     their facts and semantic colour but lose the boxed chrome; the semantic
+     tinted borders stay everywhere else (worker rows, resource rows) */
+  .card>.cardrow .badge{border-color:transparent;background:transparent;padding:1px 0;border-radius:0}
+  .card>.cardrow .badge.tier{margin-left:0}
+  .cardrow{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+  .badge{font:600 10.5px/1.5 var(--mono);letter-spacing:.07em;text-transform:uppercase;
+    border:1px solid var(--line2);border-radius:5px;padding:2px 7px;color:var(--muted);background:transparent;
+    max-width:100%;overflow-wrap:anywhere}
+  /* monochrome state scale: live/fresh is white emphasis, waiting/stalled is
+     body grey with the emphasis border, idle/unknown are quiet grey. Only the
+     attention class (orphaned/superseded/zombie — genuinely critical tokens)
+     keeps the restrained critical tint */
+  .badge.s-live{color:var(--fill2);border-color:var(--line2)}
+  .badge.s-stalled,.badge.s-waiting{color:var(--body);border-color:var(--edge)}
+  .badge.s-idle,.badge.s-unknown,.badge.s-other{color:var(--idle);border-color:var(--line2)}
+  .badge.s-complete{color:var(--fill2);border-color:var(--line2)}
+  .badge.s-attention{color:var(--bad);border-color:#4a2b27}
+  .badge.tier{margin-left:auto;font-weight:400;text-transform:none;letter-spacing:.02em;color:var(--faint);
+    border-color:var(--line)}
+  .card h3{font:600 15px/1.35 var(--sans);color:var(--ink);letter-spacing:-.01em;margin:10px 0 1px;
+    word-break:break-word;overflow-wrap:anywhere}
+  .pid{font:11px/1.5 var(--mono);color:var(--faint);word-break:break-all;overflow-wrap:anywhere}
+  .cap{font-size:12.5px;color:var(--body);margin-top:8px;word-break:break-word;overflow-wrap:anywhere}
+  .lbl{font:600 11px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+
+  .progress{margin-top:13px}
+  .progress .row{display:flex;align-items:baseline;flex-wrap:wrap;gap:8px}
+  .progress .counts{font:600 13px var(--mono);color:var(--ink);font-variant-numeric:tabular-nums}
+  .progress .plabel{font-size:12px;color:var(--muted)}
+  .progress .pct{font:12px var(--mono);color:var(--muted);font-variant-numeric:tabular-nums;margin-left:auto}
+  /* ring + stacked counts in one compact head; the ring is decorative paint
+     over the SAME established counts, the native bar stays the accessible
+     reading (see ringEl in the script) */
+  .prg-head{display:flex;align-items:center;gap:13px}
+  .prg-head .row{flex-direction:column;align-items:flex-start;gap:2px;flex:1 1 auto;min-width:0}
+  .prg-head .pct{margin-left:0}
+  .proring{position:relative;isolation:isolate;width:52px;height:52px;border-radius:50%;flex:none;
+    background:conic-gradient(var(--fill2) 0%,var(--track) 0)}
+  /* ::after paints the centre hole as the last pseudo-child and would cover the
+     equally positioned label; lift the label above it within the isolated ring */
+  .proring::after{content:"";position:absolute;inset:7px;border-radius:50%;background:var(--panel)}
+  .proring .proring-pct{position:absolute;z-index:1;inset:0;display:flex;align-items:center;justify-content:center;
+    font:600 11px var(--mono);color:var(--ink);font-variant-numeric:tabular-nums}
+  progress.prog{display:block;width:100%;height:6px;margin-top:7px;-webkit-appearance:none;appearance:none;
+    border:0;border-radius:3px;overflow:hidden;background:var(--track)}
+  progress.prog::-webkit-progress-bar{background:var(--track);border-radius:3px}
+  progress.prog::-webkit-progress-value{background:var(--fill);border-radius:3px}
+  progress.prog::-moz-progress-bar{background:var(--fill);border-radius:3px}
+  progress.prog.resbar{height:5px;margin-top:6px}
+  .prognote{font-size:12px;color:var(--muted);margin-top:2px}
+  .unavail{font-size:12.5px;color:var(--muted)}
+  /* an unavailable reading is a quiet fact, not an alarm: the marker is a
+     neutral uppercase token on the grey scale */
+  .unavail .marker{font:600 10px var(--mono);letter-spacing:.08em;text-transform:uppercase;
+    color:var(--muted);border:1px solid var(--line2);border-radius:4px;padding:1px 6px;margin-right:6px}
+
+  .meta{margin-top:12px;padding-top:11px;border-top:1px solid var(--line2);display:flex;flex-wrap:wrap;
+    gap:4px 22px;font-size:12.5px}
+  .meta .k{color:var(--faint);margin-right:5px;font:600 10.5px var(--mono);letter-spacing:.06em;
+    text-transform:uppercase}
+
+  .work{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+  .wc{font:12px var(--mono);border:1px solid var(--line);border-radius:5px;padding:3px 9px;color:var(--body);
+    background:var(--panel2);font-variant-numeric:tabular-nums;word-break:break-word;overflow-wrap:anywhere}
+  .wc .k{color:var(--faint)}
+  .wc.partial{color:var(--muted);border-color:var(--line2)}
+  .wc.blocked-nonzero{border-color:#4a2b27;color:var(--bad)}
+
+  .blockers{margin-top:10px}
+  .blockers .item{font-size:12.5px;color:var(--body);border-left:2px solid #4a2b27;padding:1px 0 1px 9px;
+    margin-top:5px;word-break:break-word;overflow-wrap:anywhere}
+
+  /* ---------- project verification view (one details per card) ---------- */
+  details.more{margin-top:13px;border-top:1px solid var(--line2);padding-top:8px}
+  details.more>summary{cursor:pointer;font:600 12px var(--sans);color:var(--ink);list-style:revert;
+    padding:5px 0;user-select:none;-webkit-user-select:none}
+  details.more>summary::-webkit-details-marker{margin-right:7px}
+  details.more>summary:focus-visible{outline-offset:2px}
+  .sum-hint{font:400 11px var(--mono);color:var(--faint);margin-left:8px;letter-spacing:.02em}
+  /* ---------- focused Project Verification destination ----------
+     A dedicated full-width workspace. The project's OWN <details> disclosure
+     (identity, open state and focus preserved) is re-parented into
+     #verifyMount on explicit navigation only — never by an SSE repaint — and
+     returned to its card when the workspace is left. No other project card
+     renders alongside it. */
+  .vhead{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 14px;margin:0 0 10px;min-width:0}
+  .vhead h3{font:600 16px/1.3 var(--sans);color:var(--ink);margin:0;word-break:break-word;overflow-wrap:anywhere;min-width:0}
+  .vhead .pid{margin:0}
+  .vhead .vhead-btns{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+  #verifyMount>details.more{margin-top:0;border:1px solid var(--line2);border-radius:12px;
+    padding:10px 14px 14px;background:var(--panel)}
+  #verifyMount>details.more>summary{padding:6px 2px}
+  #verifyMount>.vgrid{margin-top:10px}
+  .vempty{border:1px solid var(--line2);border-radius:12px;padding:26px 22px;background:var(--panel)}
+  .vempty h3{font:600 15px var(--sans);color:var(--ink);margin:0 0 6px}
+  .vempty p{font-size:13px;color:var(--muted);margin:0}
+  /* structured verification fact lines: known fields as the primary reading */
+  .vfact{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;min-width:0}
+  .vfact .fk{font:600 10px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
+  .vfact .fv{font:12.5px var(--mono);color:var(--body);word-break:break-word;overflow-wrap:anywhere;min-width:0}
+  /* unstructured technical evidence stays available inside a nested disclosure,
+     never as the primary content */
+  details.tech{margin-top:6px;border:1px solid var(--line);border-radius:7px;background:var(--panel2)}
+  details.tech>summary{cursor:pointer;font:400 11px var(--mono);color:var(--muted);padding:5px 9px;
+    list-style:revert;user-select:none;-webkit-user-select:none}
+  details.tech>summary::-webkit-details-marker{margin-right:6px}
+  details.tech>summary:focus-visible{outline-offset:-2px}
+  details.tech .techbody{padding:2px 10px 8px}
+  details.tech .techrow{font:11px/1.6 var(--mono);color:var(--faint);word-break:break-all;overflow-wrap:anywhere;
+    padding:2px 0;border-top:1px solid #161616}
+  /* ---------- overview pair: Worker activity / native Capacity ---------- */
+  .pair{margin-top:12px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .pair .panel-head{margin-bottom:6px}
+  .plist{display:flex;flex-direction:column;min-width:0}
+  .prow{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:6px 0;
+    border-bottom:1px solid #161616;min-width:0}
+  .prow:last-child{border-bottom:0}
+  .prow .pname{font:600 12.5px var(--sans);color:var(--ink);word-break:break-word;overflow-wrap:anywhere;
+    flex:0 1 auto;min-width:0}
+  .prow .pval{font:11.5px/1.5 var(--mono);color:var(--body);word-break:break-word;overflow-wrap:anywhere;
+    flex:1 1 160px;min-width:0}
+  .prow .pval.quiet{color:var(--muted)}
+  .prow .pval .sub{color:var(--faint)}
+  .plink{font:600 11px var(--sans);color:var(--ink);background:transparent;cursor:pointer;
+    border:1px solid var(--edge);border-radius:6px;padding:5px 9px;min-height:26px}
+  .plink:hover{border-color:var(--fill2)}
+  .panel-note{font-size:11px;color:var(--faint);margin:6px 0 0;word-break:break-word;overflow-wrap:anywhere}
+  /* Verification view: ONE stable wrapper (built once per card, never cleared
+     or rebuilt by a render) groups the six existing sections into the
+     reference's paired panels — wide state beside the next action, work in
+     flight beside independent checks, capacity beside this project's health.
+     updateCard keeps repainting inside the very same section nodes, so node
+     identity, open state and focus survive every snapshot. */
+  .vgrid{margin-top:12px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .vgrid>.vsec{margin-top:0;background:var(--panel2);border:1px solid var(--line2);border-radius:10px;
+    padding:12px 14px;min-width:0}
+  .vgrid>.vstate-sec{grid-column:1;grid-row:1}
+  .vgrid>.vnext-sec{grid-column:2;grid-row:1}
+  .vgrid>.vflight-sec{grid-column:1;grid-row:2}
+  .vgrid>.vchecks-sec{grid-column:2;grid-row:2}
+  .vgrid>.ressec{grid-column:1;grid-row:3}
+  .vgrid>.vwarn-sec{grid-column:2;grid-row:3}
+  .vsec{margin-top:13px}
+  .vsec>.lbl{display:block;margin-bottom:6px}
+  .vstate-head{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+  .vstate{font:600 18px/1.3 var(--mono);color:var(--ink);letter-spacing:.01em;overflow-wrap:anywhere;
+    flex:1 1 240px;min-width:0}
+  .subsec{margin-top:12px}
+  .subsec .lbl{display:block;margin-bottom:6px}
+  .morelist{margin:0}
+  .rowitem{border:1px solid var(--line);border-radius:7px;padding:7px 10px;margin-top:6px;background:var(--panel2);min-width:0}
+  .rowitem .line1{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 10px}
+  .rowitem .rid{font:11px/1.5 var(--mono);color:var(--faint);word-break:break-all;overflow-wrap:anywhere}
+  .rowitem .rtext{font-size:12.5px;color:var(--body);margin-top:2px;word-break:break-word;overflow-wrap:anywhere;
+    white-space:pre-wrap}
+  .rowitem .rmeta{font:11.5px/1.6 var(--mono);color:var(--muted);margin-top:1px;word-break:break-word;overflow-wrap:anywhere}
+  .resna{font-size:11.5px;color:var(--muted);font-style:italic}
+  .warnitem{font-size:12.5px;color:var(--warn);margin-top:5px;word-break:break-word;overflow-wrap:anywhere}
+  .none-declared{font-size:12px;color:var(--faint);font-style:italic}
+
+  /* ---------- empty / loading / error panels ---------- */
+  .panel-msg{margin:26px 0 0;border:1px solid var(--line2);border-radius:12px;padding:34px 26px;text-align:center;
+    background:var(--panel)}
+  .panel-msg h2{font:600 15px var(--sans);color:var(--ink);margin:0 0 6px}
+  .panel-msg p{font-size:13px;color:var(--muted);margin:0 0 14px}
+  .panel-msg .btn{margin-top:2px}
+
+  footer{margin-top:34px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);
+    display:flex;flex-wrap:wrap;gap:6px 22px}
+  footer code{font:11px/1.5 var(--mono);color:var(--body);word-break:break-all}
+
+  /* ---------- responsive: 1440 desktop down to 390 mobile ----------
+     Geometry is bounded at the track level above (minmax(0,…) tracks,
+     min-width:0 cells, wrap-safe text), so these hooks only re-arrange. The
+     hero keeps its balanced two columns at the 1000px reference width — the
+     old <=1000px stack was the defect that pushed the project list to Y907 —
+     and stacks with the pair and the verification grid only under 760px. */
+  /* the one column-header guide row appears only while the rows are columns */
+  @media (min-width:940px){
+    .cols{display:grid}
+  }
+  @media (max-width:760px){
+    .hero{grid-template-columns:minmax(0,1fr)}
+    .pair{grid-template-columns:minmax(0,1fr)}
+  }
+  @media (max-width:900px){
+    .wrap{padding:0 18px 48px}
+    .topbar-in{padding:14px 18px}
+    .brand{border-right:none;padding-right:0}
+    .topmeta{margin-left:0;align-items:flex-start}
+    /* the project row stacks into document order on one column */
+    .card{display:block}
+    .card>.cardrow{flex-direction:row;flex-wrap:wrap;gap:6px}
+    .card>.cardrow .badge{border-color:var(--line2);padding:2px 7px;border-radius:5px}
+    .card>.cardrow .badge.tier{margin-left:auto}
+    .card h3{margin:10px 0 1px}
+    .card .cap{margin-top:8px}
+    .card .progress{margin-top:13px}
+    .card .meta{margin-top:12px;padding-top:11px;border-top:1px solid var(--line2)}
+    .card .work{margin-top:10px}
+    .card .blockers{margin-top:10px}
+    input[type=search]{width:100%}
+    .controls{align-items:stretch}
+    .field{flex:1 1 130px}
+    .field input,.field select{width:100%}
+  }
+  @media (max-width:760px){
+    /* the paired verification panels stack; placement resets, not overridden */
+    .vgrid{grid-template-columns:1fr}
+    .vgrid>.vsec{grid-column:auto;grid-row:auto}
+  }
+  @media (max-width:520px){
+    .tiles{grid-template-columns:repeat(auto-fit,minmax(118px,1fr))}
+    .results{margin-left:0;padding-bottom:0;width:100%}
+    .meta{gap:3px 16px}
+    h1{font-size:20px}
+    .ms-token{font-size:15px}
+    .sum-hint{display:none}
+    .vhead .vhead-btns{margin-left:0}
+  }
+  /* ---------- responsive rail: <=900 the rail becomes a top bar, <=600 it densifies ----------
+     Bounded at the flex-item level: the horizontal nav row owns its OWN
+     horizontal scroll (min-width:0 on the flex item lets max-width + overflow
+     actually engage), so the six nowrap destination buttons scroll inside the
+     nav instead of flooring the document at their combined min-content width
+     (~500px at 390px viewport). The buttons stay keyboard focusable and the
+     scroll container reveals the focused one; the canvas itself never widens
+     past the viewport and nothing is clipped or hidden. */
+  @media (max-width:900px){
+    /* PROVEN mobile grid root fix (independent prior WebKit proposal): a bare
+       1fr track is minmax(auto,1fr), so the track's automatic minimum size is
+       the rail's min-content contribution — the horizontal nav row's combined
+       nowrap buttons (~506px) floored the canvas at a 390px viewport even with
+       the nav itself scroll-bounded. minmax(0,1fr) removes the automatic
+       minimum, so BOTH the overview and the verification detail column hold
+       exactly the 390px viewport. The geometry is fixed at the track level;
+       document overflow is not clipped to disguise it. */
+    .shell{grid-template-columns:minmax(0,1fr)}
+    .rail{position:static;height:auto;flex-direction:row;align-items:center;flex-wrap:wrap;
+      gap:8px 16px;padding:12px 18px;border-right:0;border-bottom:1px solid var(--line)}
+    .railnav{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;
+      margin:0;gap:4px;max-width:100%;min-width:0}
+    .railbtn{width:auto;white-space:nowrap;padding:8px 11px}
+    .railfoot{margin:0 0 0 auto;flex-direction:row;align-items:center;gap:10px;border-top:0;padding-top:0;
+      min-width:0;flex-wrap:wrap}
+    .conn{min-width:0}
+    .conn .sub{display:none}
+    .content{padding:14px 18px 48px}
+    .ovrow{grid-template-columns:1fr;gap:6px}
+    .ovbtn{justify-self:start}
+  }
+  @media (max-width:600px){
+    .rail-sub{display:none}
+    .rail{padding:10px 14px;gap:6px 12px}
+    .railbtn{padding:7px 9px;font-size:12px}
+    h1{font-size:17px}
+    .viewbar{gap:8px}
+    .backoverview{margin-left:0}
+    .healthbadge{padding:4px 9px}
+    .content{padding:12px 14px 44px}
+    .ovprog .proring{width:30px;height:30px}
+    .segbar{max-width:170px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+  }
+  @media (prefers-contrast:more){
+    :root{--line2:#4a4a4a;--line:#3f3f3f;--edge:#6e6e6e;--muted:#c4c4c4;--faint:#a5a5a5}
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<div class="shell" id="shell">
+  <!-- Persistent left navigation. Every destination below is an implemented
+       view of the same snapshot — no placeholder screens, and deliberately no
+       Settings/Release/Approval entries: this page is a read-only projection
+       and owns no such authority. -->
+  <nav class="rail" id="rail" aria-label="Dashboard sections">
+    <div class="brand" aria-hidden="true">
+      <span class="brand-line">AI ENGINEERING</span>
+      <span class="brand-line">HARNESS</span>
+    </div>
+    <p class="rail-sub">Mission control</p>
+    <ul class="railnav" id="railNav">
+      <li><button type="button" class="railbtn on" id="nav-overview" aria-current="page">Overview</button></li>
+      <li><button type="button" class="railbtn" id="nav-projects" aria-current="false">Projects</button></li>
+      <li><button type="button" class="railbtn" id="nav-verify" aria-current="false">Verification</button></li>
+      <li><button type="button" class="railbtn" id="nav-activity" aria-current="false">Activity</button></li>
+      <li><button type="button" class="railbtn" id="nav-capacity" aria-current="false">Capacity</button></li>
+      <li><button type="button" class="railbtn" id="nav-datahealth" aria-current="false">Data Health</button></li>
+    </ul>
+    <div class="railfoot">
+      <div class="conn t-initial" id="conn" role="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span><span class="t" id="connText">Connecting</span>
+        <span class="sub" id="connSub"></span>
+      </div>
+      <span class="schema">rp-live-dashboard-1</span>
+      <span class="pill-static">READ-ONLY</span>
+    </div>
+  </nav>
+
+  <div class="content" id="main">
+    <header class="viewbar">
+      <h1>Mission Control</h1>
+      <span class="viewtitle" id="viewTitle">Overview</span>
+      <button type="button" class="healthbadge" id="healthBadge" hidden
+              title="Source health of the project records — separate from the live connection"></button>
+      <button type="button" class="btn backoverview" id="backOverview" hidden>← Overview</button>
+    </header>
+
+    <noscript><div class="banner b-critical"><b>JavaScript required.</b> This dashboard is a live view served by the local read-only dashboard server; it cannot render without script.</div></noscript>
+
+    <!-- OVERVIEW: compact mission state + next decision, the explicit
+         critical refusals, then the scannable PROJECT ROWS leading the body;
+         the visual summary follows them, the secondary readings (strip,
+         worker activity, native capacity) live in one native disclosure, and
+         the collapsible Data Health context closes the view. -->
+    <section class="view" id="view-overview" aria-labelledby="h-overview">
+      <h2 class="viewh" id="h-overview" tabindex="-1">Overview</h2>
+      <section class="hero" aria-label="Mission control summary">
+        <div class="panel emph" aria-labelledby="msh">
+          <div class="panel-head"><span class="kicker" id="msh">Mission state</span>
+            <span class="when">connection is transport; source telemetry is its own reading</span></div>
+          <div id="globalState"></div>
+        </div>
+        <div class="panel" aria-labelledby="nah">
+          <div class="panel-head"><span class="kicker" id="nah">Next decision</span>
+            <span class="when">from the project records</span></div>
+          <div id="nextAction"></div>
+        </div>
+      </section>
+
+      <!-- DENSITY/ORDER FIX: critical owner refusals stay explicit on the
+           landing view, then THE PROJECT ROWS LEAD — the visual summary and
+           the secondary readings follow them. The old order stacked the
+           four-cell visual summary and the six-tile readings strip above the
+           project list, pushing the first project row from y588 to y882 at
+           the 1000x920 reference viewport. -->
+      <div class="banners" id="ovCrit" role="region" aria-label="Critical refusals in this snapshot"></div>
+
+      <section class="panel" aria-labelledby="ovph">
+        <div class="panel-head">
+          <span class="kicker" id="ovph">Projects at a glance</span>
+          <button type="button" class="btn" id="ovAll">Open the project list</button>
+        </div>
+        <div class="ovrows" id="ovRows"></div>
+      </section>
+
+      <!-- Visual summary: bounded composition bars and per-project count
+           progress over the SAME validated readings. Each cell answers one
+           distinct question (source coverage, declared state distribution,
+           declared work composition, per-project count progress); none
+           duplicates another, none invents a denominator, and no history or
+           throughput graphic is drawn — the sources declare no samples. -->
+      <section class="panel vsum" aria-labelledby="ovvh">
+        <div class="panel-head"><span class="kicker" id="ovvh">Visual summary</span>
+          <span class="when">same validated readings · no invented history</span></div>
+        <div class="vsumgrid" id="ovVisual"></div>
+      </section>
+
+      <!-- Secondary readings: the observed-readings strip and the worker /
+           capacity pair stay FULLY present inside one native disclosure
+           (collapsed by default, keyboard operable). The hero and the project
+           rows already lead with the primary facts; nothing here is removed,
+           clipped or hidden — it is one gesture away instead of stacked. -->
+      <details class="ovmore" id="ovSecondary">
+        <summary>Observed readings &amp; methodology
+          <span class="sum-hint">readings strip · workers · native capacity</span></summary>
+        <div class="ovmore-body">
+          <section class="strip" aria-labelledby="orh">
+            <div class="panel-head"><span class="kicker" id="orh">Observed readings</span></div>
+            <div class="tiles" id="tiles"></div>
+            <div class="obsline" id="obsline"></div>
+          </section>
+
+          <!-- small pair: real observed workers and native capacity windows -->
+          <section class="pair" aria-label="Worker activity and native capacity">
+            <div class="panel" aria-labelledby="ovwh">
+              <div class="panel-head"><span class="kicker" id="ovwh">Worker activity</span></div>
+              <div class="plist" id="ovWorkers"></div>
+              <p class="panel-note">Declared by each project's own coordinator evidence rows; a registry tier is never read as agent activity.</p>
+            </div>
+            <div class="panel" aria-labelledby="ovch">
+              <div class="panel-head">
+                <span class="kicker" id="ovch">Capacity (native)</span>
+                <button type="button" class="plink" id="ovCapLink">Capacity view</button>
+              </div>
+              <div class="plist" id="ovCapList"></div>
+              <p class="panel-note">At most two native windows per project source, each as its own reading; never summed across authorities.</p>
+            </div>
+          </section>
+
+          <p class="ovmore-note">Counts are displayed readings of known project rows, not engineering completion. A partial sum is never a population: while any project's work counts are unknown, global compositions are withheld rather than painted from the known subset. Age labels tick locally and never create state, progress or ETA.</p>
+        </div>
+      </details>
+
+      <!-- collapsible context detail: the chip diagnostics moved here -->
+      <div id="ovDhHost"></div>
+    </section>
+
+    <!-- PROJECTS: the full rows, their controls, and each project's
+         verification disclosure (the focused Project Verification area). -->
+    <section class="view" id="view-projects" aria-labelledby="h-projects" hidden>
+      <h2 class="viewh" id="h-projects" tabindex="-1">Projects</h2>
+      <form class="controls" id="controls" role="search" onsubmit="return false">
+        <div class="field">
+          <label for="q">Search</label>
+          <input type="search" id="q" placeholder="Name, id, or capability" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="fState">State</label>
+          <select id="fState"><option value="">All states</option></select>
+        </div>
+        <div class="field">
+          <label for="fTier">Tier</label>
+          <select id="fTier">
+            <option value="">All tiers</option>
+            <option value="active">Active</option>
+            <option value="legacy">Legacy</option>
+            <option value="reconciliation">Reconciliation</option>
+            <option value="unknown">Unknown tier</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="fFresh">Telemetry</label>
+          <select id="fFresh">
+            <option value="">Any freshness</option>
+            <option value="FRESH">Fresh source</option>
+            <option value="STALE">Stale source</option>
+            <option value="UNKNOWN">Unknown freshness</option>
+          </select>
+        </div>
+        <button type="button" class="btn" id="clear">Clear</button>
+        <p class="results" id="results" aria-live="polite"></p>
+      </form>
+      <div class="cols" aria-hidden="true">
+        <span>Project</span><span>State · source</span><span>Measured progress</span><span>Work · blockers · next</span>
+      </div>
+      <div class="cards" id="cards"></div>
+      <div id="statePanel"></div>
+    </section>
+
+    <!-- VERIFICATION: the focused Project Verification workspace. The
+         selected project's own <details> disclosure is moved here on explicit
+         navigation (identity, open state and focus preserved) and no other
+         project renders alongside it. SSE updates repaint inside the same
+         nodes; they never move cards. -->
+    <section class="view" id="view-verify" aria-labelledby="h-verify" hidden>
+      <h2 class="viewh" id="h-verify" tabindex="-1">Project verification</h2>
+      <div id="verifyMount"></div>
+    </section>
+
+    <!-- ACTIVITY: only events the project records declare, each with its own
+         timestamp. No event is synthesized from page visits or viewer time. -->
+    <section class="view" id="view-activity" aria-labelledby="h-activity" hidden>
+      <h2 class="viewh" id="h-activity" tabindex="-1">Activity</h2>
+      <p class="viewnote">Only events declared by the project records themselves, shown with their own timestamps. Nothing here is inferred from this page being viewed.</p>
+      <div id="activityList"></div>
+    </section>
+
+    <!-- CAPACITY: each resource window is presented exactly as its own source
+         declares it. Windows are never summed across authorities and no
+         percentage is guessed. -->
+    <section class="view" id="view-capacity" aria-labelledby="h-capacity" hidden>
+      <h2 class="viewh" id="h-capacity" tabindex="-1">Capacity</h2>
+      <p class="viewnote">Resource windows are listed per project, each with its own source reading and freshness. Windows are never summed across authorities; an absent reading stays unknown, never zero.</p>
+      <div id="capacityList"></div>
+    </section>
+
+    <!-- DATA HEALTH: the full technical warnings, the critical refusals, and
+         the distinction between connection state and source health. -->
+    <section class="view" id="view-datahealth" aria-labelledby="h-datahealth" hidden>
+      <h2 class="viewh" id="h-datahealth" tabindex="-1">Data Health</h2>
+      <div class="dh-intro">
+        <p><b>Connection is transport; source health is a reading.</b> The live indicator in the rail says whether this page is receiving snapshots. Each project row's freshness verdict is its own source's claim about its artifacts. One can be live while the other is stale; neither is ever read as the other.</p>
+        <p><b>Registered is not executing.</b> A registry tier is a classification of the project record. Observed worker readings come only from the coordinator's own evidence rows.</p>
+      </div>
+      <div class="banners" id="banners" role="region" aria-label="Data quality and transport notices" aria-live="polite"></div>
+    </section>
+
+    <footer id="footer"></footer>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var SCHEMA = 'rp-live-dashboard-1';
+  var LIMITS = {
+    snapshotBytes: 8 * 1024 * 1024,   /* refuse snapshots above this before parsing */
+    projects: 500,                    /* refuse more project rows than the contract bounds */
+    perArray: 1000,                   /* an array larger than this marks the project entry malformed */
+    rows: 50,                         /* rows actually displayed per list */
+    text: 2000,                       /* display clamp for a single untrusted string */
+    name: 200, id: 200, token: 64
+  };
+  var WORK_KEYS = ['active', 'queued', 'blocked', 'completed'];
+  var TIERS = ['active', 'legacy', 'reconciliation', 'unknown'];
+  var WORKER_STATES = ['running', 'queued', 'blocked', 'completed', 'paused', 'waiting',
+                       'unknown'];
+  /* State tokens grouped for the Mission Control summary. Presentation only:
+     a group is a count of displayed rows, never an engineering verdict. */
+  var STATE_GROUPS = { 's-live': 'live', 's-waiting': 'waiting', 's-complete': 'complete',
+                       's-attention': 'attention', 's-unknown': 'unknown', 's-other': 'other' };
+  /* A snapshot warning is CRITICAL — kept as an explicit banner, never folded
+     into the Data Health group — when the sentence names a refusal (this pack's
+     owner-refusal language) or a whole-project observation failure. Everything
+     else is a noncritical source warning: grouped, visible, expandable. */
+  var CRITICAL_WARNING_RE = /\brefus(?:e|es|ed|al)\b/i;
+  var CRITICAL_WARNING_TEXTS = ['could not be observed'];
+
+  function isCriticalWarning(text) {
+    if (typeof text !== 'string') return false;
+    if (CRITICAL_WARNING_RE.test(text)) return true;
+    for (var i = 0; i < CRITICAL_WARNING_TEXTS.length; i++) {
+      if (text.indexOf(CRITICAL_WARNING_TEXTS[i]) >= 0) return true;
+    }
+    return false;
+  }
+
+  /* ---------------- pure presentation helpers (frozen, read-only) ---------------- */
+
+  /* The exact-count range. A JS number holds every integer only up to
+     2^53-1; above it the double silently rounds — a source JSON count of
+     9007199254740993 arrives from JSON.parse as 9007199254740992 — so no
+     integer beyond the bound can be displayed as an exact count: it is
+     refused as unknown, never clipped to zero, rounded into an exact-looking
+     figure, or turned into a percentage. The rule governs COUNTS only;
+     fractional quantities and native quota counters that are not counts
+     (see resourcePercent/fmtQty) never pass through it. */
+  var MAX_EXACT_COUNT = 9007199254740991;   /* Number.MAX_SAFE_INTEGER */
+
+  function isCount(x) {
+    return typeof x === 'number' && isFinite(x) && Math.floor(x) === x && x >= 0
+      && x <= MAX_EXACT_COUNT;
+  }
+  function isBeyondExactRange(x) {
+    return typeof x === 'number' && isFinite(x) && Math.floor(x) === x && x > MAX_EXACT_COUNT;
+  }
+  /* Exact-count addition for aggregations: a sum of individually safe
+     integers can still leave the exact range, and a double beyond it may
+     round to a DIFFERENT integer. Such a total is unknown (null), never a
+     rounded "exact" count, and unknown stays unknown. */
+  function addCounts(a, b) {
+    if (a == null || b == null) return null;
+    var t = a + b;
+    return t <= MAX_EXACT_COUNT ? t : null;
+  }
+  function clampText(s, n) {
+    var str = String(s == null ? '' : s);
+    if (str.length > n) return { text: str.slice(0, n), truncated: true };
+    return { text: str, truncated: false };
+  }
+  function fmtCount(n) {
+    if (!isCount(n)) return 'unknown';
+    return String(n);
+  }
+  function fmtAge(sec) {
+    if (!isCount(sec)) return null;
+    if (sec < 5) return 'just now';
+    if (sec < 60) return sec + 's ago';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h ' + Math.floor((sec % 3600) / 60) + 'm ago';
+    return Math.floor(sec / 86400) + 'd ago';
+  }
+  function fmtDuration(sec) {
+    if (!isCount(sec)) return null;
+    var s = sec, out = [];
+    var d = Math.floor(s / 86400); s -= d * 86400;
+    var h = Math.floor(s / 3600); s -= h * 3600;
+    var m = Math.floor(s / 60); s -= m * 60;
+    if (d) out.push(d + 'd');
+    if (d || h) out.push(h + 'h');
+    if (d || h || m) out.push(m + 'm');
+    out.push(s + 's');
+    return out.join(' ');
+  }
+  function fmtDateTime(iso) {
+    if (typeof iso !== 'string' || !iso) return null;
+    var t = Date.parse(iso);
+    if (isNaN(t)) return null;
+    try { return new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' }); }
+    catch (e) { return new Date(t).toUTCString(); }
+  }
+  function validProgress(p) {
+    if (!p || typeof p !== 'object') return false;
+    if (!isCount(p.completed) || !isCount(p.required)) return false;
+    if (p.required <= 0 || p.completed > p.required) return false;
+    if (p.label != null && typeof p.label !== 'string') return false;
+    return true;
+  }
+  function progressPercent(p) {
+    if (!validProgress(p)) return null;
+    return Math.round((p.completed / p.required) * 100);
+  }
+  /* The compact ring's paint. It derives ONLY from the same established
+     completed/required counts and the same rounded percentage as the bar —
+     never a second authority. Unknown, invalid or beyond-exact-range counts
+     return null, and a null ring is rendered as NO ring at all: a 0% ring over
+     an unestablished reading would fabricate a measurement that was never
+     taken. The gradient string is a literal paint value from the reference
+     palette (fill #e8e8e8, track #3a3a3a), composed from the safe integer
+     percentage alone — no untrusted text ever enters it. */
+  function progressRing(p) {
+    if (!validProgress(p)) return null;
+    var pct = progressPercent(p);
+    return { pct: pct, gradient: 'conic-gradient(#e8e8e8 ' + pct + '%, #3a3a3a 0)' };
+  }
+  /* The composition bar's gate: segments over a SAFE denominator only.
+     Every component must itself be an exact safe-integer count, the exact sum
+     must stay inside the safe range, and the denominator must be genuinely
+     established (total > 0 — a population of zero is not a denominator anyone
+     measured). One unknown component makes the WHOLE composition unknown: it
+     is refused as null and rendered as no bar at all, never as a false-zero
+     graphic. Percentages derive from the same rounded arithmetic as the
+     legend; the legend text is the accessible reading, the paint is
+     decorative. */
+  function compositionBar(parts) {
+    if (!Array.isArray(parts) || !parts.length) return null;
+    var total = 0, raw = [];
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      var n = (part && typeof part === 'object') ? part.n : null;
+      if (!isCount(n)) return null;             /* an unknown component refuses the whole bar */
+      total = addCounts(total, n);
+      if (total == null) return null;           /* exact sum left the safe range: unknown */
+      raw.push({ n: n, cls: (typeof part.cls === 'string' && part.cls) ? part.cls : 'cb-u' });
+    }
+    if (total <= 0) return null;                /* no established denominator: no bar */
+    var segments = [];
+    for (var s = 0; s < raw.length; s++) {
+      segments.push({ n: raw[s].n, cls: raw[s].cls,
+                      pct: Math.round(raw[s].n * 1000 / total) / 10 });
+    }
+    return { total: total, segments: segments };
+  }
+  /* Exact task/evidence status grouping, only where the counts are actually
+     derivable: every declared row must be shown (a capped list would make a
+     visible-subset count a false population), and a row with no readable
+     status is counted as unstated rather than guessed into a group. Tokens
+     are kept verbatim — a status token is never re-labelled as passed,
+     failed, reviewed or approved. */
+  function statusGroups(rows) {
+    if (!Array.isArray(rows) || !rows.length || rows.length > LIMITS.rows) return null;
+    var counts = Object.create(null), unstated = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var s = (r && typeof r === 'object' && !Array.isArray(r) && r.status != null)
+        ? clampText(String(r.status), 40).text : null;
+      if (!s || !s.trim()) { unstated += 1; continue; }
+      counts[s] = (typeof counts[s] === 'number' ? counts[s] : 0) + 1;
+    }
+    return { counts: counts, unstated: unstated, total: rows.length };
+  }
+  var TZ_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+  function validEta(e) {
+    if (!e || typeof e !== 'object') return false;
+    if (typeof e.at !== 'string' || !TZ_RE.test(e.at.trim()) || isNaN(Date.parse(e.at))) return false;
+    if (typeof e.basis !== 'string' || !e.basis.trim()) return false;
+    return true;
+  }
+  /* Declared workers: the coordinator's own evidence rows, sanitized as untrusted
+     input. Unknown is never zero here — an unavailable reading renders as
+     unavailable, counts stay null, and a requested model/provider is kept
+     strictly apart from an observed one. Prototype-safe: ids are never object
+     keys, and duplicate ids never overwrite an earlier row. */
+  function workerStateClass(s) {
+    switch (s) {
+      case 'running': return 's-live';
+      case 'blocked': return 's-attention';
+      case 'completed': return 's-complete';
+      case 'paused': case 'waiting': return 's-waiting';
+      case 'unknown': return 's-unknown';
+      default: return 's-other';  /* queued */
+    }
+  }
+  function sanitizeWorkers(v) {
+    var out = { availability: 'UNAVAILABLE', rows: [], counts: null, dropped: 0,
+                invalid: false };
+    if (v == null) return out;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) { out.invalid = true; return out; }
+    var availability = (v.availability === 'AVAILABLE' || v.availability === 'PARTIAL')
+      ? v.availability : 'UNAVAILABLE';
+    if (availability === 'UNAVAILABLE') { out.availability = 'UNAVAILABLE'; return out; }
+    if (!Array.isArray(v.rows)) { out.invalid = true; return out; }
+    function txt(x) {
+      return (typeof x === 'string' && x.trim()) ? clampText(x, LIMITS.text) : null;
+    }
+    var rows = [], seen = Object.create(null), dropped = 0, remapped = 0;
+    for (var i = 0; i < Math.min(v.rows.length, LIMITS.rows); i++) {
+      var w = v.rows[i];
+      if (!w || typeof w !== 'object' || Array.isArray(w)) { dropped += 1; continue; }
+      var id = (typeof w.id === 'string' && w.id.trim())
+        ? clampText(w.id, LIMITS.id).text : null;
+      if (!id) { dropped += 1; continue; }
+      if (seen[id]) { dropped += 1; continue; }  /* never last-wins */
+      seen[id] = true;
+      var stateDeclared = typeof w.state === 'string' && WORKER_STATES.indexOf(w.state) >= 0;
+      if (!stateDeclared) remapped += 1;
+      rows.push({
+        id: id, label: txt(w.label),
+        state: stateDeclared ? w.state : 'unknown',
+        startedAt: txt(w.started_at), updatedAt: txt(w.updated_at),
+        finishedAt: txt(w.finished_at),
+        freshness: (w.freshness === 'FRESH' || w.freshness === 'STALE')
+          ? w.freshness : 'UNKNOWN',
+        ageSeconds: isCount(w.age_seconds) ? w.age_seconds : null,
+        elapsedSeconds: isCount(w.elapsed_seconds) ? w.elapsed_seconds : null,
+        modelRequested: txt(w.model_requested), modelObserved: txt(w.model_observed),
+        providerRequested: txt(w.provider_requested),
+        providerObserved: txt(w.provider_observed)
+      });
+    }
+    if (v.rows.length > LIMITS.rows) dropped += v.rows.length - LIMITS.rows;
+    /* counts — the COMPLETE population totals — are kept only when the visible
+       row set is the whole population: nothing dropped here, no declared state
+       remapped, and the source itself did not arrive as PARTIAL (a partial
+       source cannot establish complete totals even when its readable subset is
+       valid). A counts field that is PRESENT but null, non-object or
+       contradictory is an explicit unknown or a malformed reading: it is kept
+       as unknown, never repaired by arithmetic over the rows. Only a counts
+       field that is ABSENT over a complete, faithful row list keeps the
+       declaration's own documented arithmetic. */
+    var counted = {};
+    for (var q = 0; q < WORKER_STATES.length; q++) counted[WORKER_STATES[q]] = 0;
+    for (var r = 0; r < rows.length; r++) counted[rows[r].state] += 1;
+    var counts = null;
+    if (availability === 'AVAILABLE' && dropped === 0 && remapped === 0) {
+      if (Object.prototype.hasOwnProperty.call(v, 'counts')) {
+        if (v.counts && typeof v.counts === 'object' && !Array.isArray(v.counts)) {
+          var taken = {}, fine = true;
+          for (var s = 0; s < WORKER_STATES.length; s++) {
+            var key = WORKER_STATES[s], c = v.counts[key];
+            if (c == null) { taken[key] = null; continue; }  /* an honest unknown stays unknown */
+            if (!isCount(c) || c !== counted[key]) { fine = false; break; }
+            taken[key] = c;
+          }
+          if (fine) counts = taken;
+        }
+        /* present but null or not an object: explicitly unknown or malformed —
+           retained as unknown, never replaced by the rows' arithmetic */
+      } else {
+        /* no declared totals to contradict: counting the complete, faithful
+           rows is the declaration's own arithmetic, never an invention */
+        counts = counted;
+      }
+    }
+    /* an honest partial verdict, never a confident one over damaged data */
+    if (dropped > 0 || remapped > 0) availability = 'PARTIAL';
+    out.availability = availability;
+    out.rows = rows;
+    out.dropped = dropped;
+    out.counts = counts;
+    return out;
+  }
+  /* The concise summary line. Complete totals are stated only when they are
+     actually known; a readable subset is labelled as exactly that, and never
+     dressed up as a full population. */
+  function workersSummary(workers) {
+    if (!workers || !workers.rows.length) return null;
+    var total = workers.rows.length;
+    var complete = total === 1 ? ' declared worker · ' : ' declared workers · ';
+    var readable = total === 1 ? ' readable declared worker — totals unknown, not a full population'
+      : ' readable declared workers — totals unknown, not a full population';
+    if (!workers.counts) return total + readable;
+    var bits = [], unknownTotals = false;
+    for (var i = 0; i < WORKER_STATES.length; i++) {
+      var key = WORKER_STATES[i], n = workers.counts[key];
+      if (n == null) { unknownTotals = true; continue; }
+      if (n > 0) bits.push(n + ' ' + key);
+    }
+    if (unknownTotals) {
+      return total + complete + (bits.length
+        ? bits.join(' · ') + ' · some state totals unknown'
+        : 'state totals unknown');
+    }
+    if (!bits.length) bits.push('no readable state');
+    return total + complete + bits.join(' · ');
+  }
+  function sanitizeProject(p, idx) {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return { err: 'entry ' + idx + ': not an object' };
+    if (typeof p.id !== 'string' || !p.id || p.id.length > LIMITS.id) return { err: 'entry ' + idx + ': missing/oversized id' };
+    if (typeof p.name !== 'string' || !p.name) return { err: p.id + ': missing name' };
+    if (clampText(p.name, 10).text.length === 0) return { err: p.id + ': empty name' };
+    var warnings = [];
+    var tier = (typeof p.tier === 'string' && TIERS.indexOf(p.tier) >= 0) ? p.tier : 'unknown';
+    if (p.tier != null && tier === 'unknown' && typeof p.tier !== 'string') warnings.push(p.id + ': unrecognized tier shown as unknown');
+    var state = (typeof p.state === 'string' && p.state && p.state.length <= LIMITS.token) ? p.state : 'UNKNOWN';
+    var stateReason = (typeof p.state_reason === 'string') ? clampText(p.state_reason, LIMITS.text) : null;
+    var capability = (typeof p.capability === 'string' && p.capability) ? clampText(p.capability, LIMITS.text) : null;
+    var freshness = (p.freshness === 'FRESH' || p.freshness === 'STALE' || p.freshness === 'UNKNOWN') ? p.freshness : 'UNKNOWN';
+    var srcAt = (typeof p.source_updated_at === 'string') ? p.source_updated_at : null;
+    var nextAction = (typeof p.next_action === 'string' && p.next_action) ? clampText(p.next_action, LIMITS.text) : null;
+    var age = isCount(p.age_seconds) ? p.age_seconds : null;
+    var elapsed = (isCount(p.elapsed_seconds)) ? p.elapsed_seconds : null;
+    var progress = validProgress(p.progress) ? {
+      completed: p.progress.completed, required: p.progress.required,
+      label: clampText(p.progress.label || '', 80).text
+    } : null;
+    if (p.progress != null && !progress) {
+      warnings.push(p.id + ': progress present but invalid; shown as unavailable'
+        + ((p.progress && typeof p.progress === 'object' && !Array.isArray(p.progress)
+            && (isBeyondExactRange(p.progress.completed) || isBeyondExactRange(p.progress.required)))
+           ? ' — a count beyond the exact safe-integer range cannot be shown as an exact count'
+           : ''));
+    }
+    var eta = validEta(p.eta) ? { at: p.eta.at, basis: clampText(p.eta.basis, LIMITS.text) } : null;
+    if (p.eta != null && !eta) warnings.push(p.id + ': eta present but not established; shown as unavailable');
+    var work = {}, refusedWork = 0;
+    var pwork = (p.work && typeof p.work === 'object' && !Array.isArray(p.work)) ? p.work : null;
+    for (var w = 0; w < WORK_KEYS.length; w++) {
+      var k = WORK_KEYS[w];
+      work[k] = isCount(pwork && pwork[k]) ? pwork[k] : null;
+      if (pwork && pwork[k] != null && !isCount(pwork[k])) refusedWork += 1;
+    }
+    if (refusedWork) warnings.push(p.id + ': ' + refusedWork
+      + ' declared work count(s) are not exact nonnegative integers; shown as unknown, not zero');
+    var workers = sanitizeWorkers(p.workers);
+    if (workers.invalid) warnings.push(p.id + ': workers present but invalid; shown as unavailable');
+    function arr(v, what) {
+      if (v == null) return [];
+      if (!Array.isArray(v) || v.length > LIMITS.perArray) { warnings.push(p.id + ': invalid ' + what + ' list ignored'); return []; }
+      return v;
+    }
+    return {
+      ok: true, id: p.id, name: clampText(p.name, LIMITS.name).text, tier: tier, state: state,
+      stateReason: stateReason, capability: capability, nextAction: nextAction, freshness: freshness,
+      sourceUpdatedAt: srcAt, ageSeconds: age, progress: progress, eta: eta, elapsedSeconds: elapsed,
+      work: work, blockers: arr(p.blockers, 'blockers'), tasks: arr(p.tasks, 'tasks'),
+      workers: workers,
+      events: arr(p.events, 'events'), verification: arr(p.verification, 'verification'),
+      resources: arr(p.resources, 'resources'), warnings: warnings.concat(arr(p.warnings, 'project warnings'))
+    };
+  }
+  /* Validate an untrusted parsed body. Never mutates the input. */
+  function validateSnapshot(x) {
+    if (!x || typeof x !== 'object' || Array.isArray(x)) return { ok: false, reason: 'body is not an object' };
+    if (x.schema !== SCHEMA) return { ok: false, reason: 'unexpected schema ' + JSON.stringify(String(x.schema).slice(0, 40)) };
+    if (typeof x.observed_at !== 'string' || !x.observed_at) return { ok: false, reason: 'missing observed_at' };
+    if (typeof x.revision !== 'string' || x.revision.length > 512) return { ok: false, reason: 'missing/oversized revision' };
+    if (!Array.isArray(x.projects)) return { ok: false, reason: 'projects is not an array' };
+    if (x.projects.length > LIMITS.projects) return { ok: false, reason: 'too many project entries (' + x.projects.length + ')' };
+    var projects = [], warnings = [];
+    if (Array.isArray(x.warnings)) {
+      for (var i = 0; i < Math.min(x.warnings.length, LIMITS.rows); i++) {
+        if (typeof x.warnings[i] === 'string') warnings.push(clampText(x.warnings[i], LIMITS.text));
+      }
+    }
+    var ids = new Set();       /* prototype-safe duplicate detection over untrusted ids */
+    for (var j = 0; j < x.projects.length; j++) {
+      var r = sanitizeProject(x.projects[j], j);
+      if (r.err) { warnings.push({ text: 'ignored malformed project entry: ' + r.err, truncated: false }); continue; }
+      if (ids.has(r.id)) {
+        /* Two rows claiming one id cannot be reconciled: which card is which is
+           ambiguous. Refuse the whole snapshot (the caller keeps the last valid
+           one and raises a data-quality notice) rather than silently collapsing
+           or overwriting one row with the other. */
+        return { ok: false, reason: 'duplicate project id ' + JSON.stringify(r.id) + ' (entry ' + j + '); ids must identify exactly one row each' };
+      }
+      ids.add(r.id);
+      for (var q = 0; q < r.warnings.length; q++) warnings.push({ text: r.warnings[q], truncated: false });
+      projects.push(r);
+    }
+    return { ok: true, observedAt: x.observed_at, revision: x.revision, projects: projects, warnings: warnings };
+  }
+  function matchesFilter(p, q, state, tier, fresh) {
+    if (q) {
+      var hay = (p.name + ' ' + p.id + ' ' + (p.capability ? p.capability.text : '')).toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    if (state === '__unknown__') { if (p.state !== 'UNKNOWN') return false; }
+    else if (state && p.state !== state) return false;
+    if (tier && p.tier !== tier) return false;
+    if (fresh && p.freshness !== fresh) return false;
+    return true;
+  }
+  function summarize(projects) {
+    var s = { total: projects.length, tiers: {}, blockers: 0, blockerProjects: 0, work: {} };
+    for (var t = 0; t < TIERS.length; t++) s.tiers[TIERS[t]] = 0;
+    for (var w = 0; w < WORK_KEYS.length; w++) s.work[WORK_KEYS[w]] = { sum: 0, unknown: 0 };
+    for (var i = 0; i < projects.length; i++) {
+      var p = projects[i];
+      s.tiers[p.tier] += 1;
+      for (var k = 0; k < WORK_KEYS.length; k++) {
+        var key = WORK_KEYS[k];
+        if (p.work[key] == null) s.work[key].unknown += 1;
+        else s.work[key].sum = addCounts(s.work[key].sum, p.work[key]);
+      }
+      if (p.blockers.length) { s.blockers += p.blockers.length; s.blockerProjects += 1; }
+    }
+    return s;
+  }
+  function stateClass(token) {
+    switch (token) {
+      case 'LIVE_AND_PROGRESSING': case 'ACTIONABLE_WORK_READY': return 's-live';
+      case 'LIVE_BUT_STALLED': case 'WAITING_ON_IDENTIFIED_JOB': case 'SILENT_IDLE': return 's-waiting';
+      case 'COMPLETED_CONSUMED': case 'COMPLETED_UNCONSUMED': case 'COMPLETED_NOT_CONSUMED': return 's-complete';
+      case 'ORPHANED_WAITER': case 'SUPERSEDED': case 'ZOMBIE': return 's-attention';
+      case 'UNKNOWN': return 's-unknown';
+      default: return 's-other';
+    }
+  }
+  function prettifyToken(token) {
+    return String(token).toLowerCase().replace(/[_]+/g, ' ').replace(/^([a-z])/, function (c) { return c.toUpperCase(); });
+  }
+
+  /* ------- new pure readings for the Mission Control capability ------- */
+
+  /* Everything the first viewport states, derived only from the sanitized rows
+     actually displayed. Registered (registry tier) and observed (declared
+     work/worker readings) are computed and labelled separately, because a
+     registry tier is a classification and never an observation of running
+     work. No percentage, history, approval or trend is invented anywhere. */
+  function missionReading(projects) {
+    var r = {
+      total: projects.length, groups: { live: 0, waiting: 0, complete: 0, attention: 0, unknown: 0, other: 0 },
+      tiers: {}, fresh: 0, stale: 0, unknownFresh: 0,
+      work: {}, workUnknownProjects: 0, blockers: 0, blockerProjects: 0, humanBlockers: 0,
+      progressKnown: 0, capabilityKnown: 0, workersRunning: 0, workersRunningKnown: false,
+      workersBlocked: 0, workersNoReading: 0, workersRows: 0
+    };
+    for (var t = 0; t < TIERS.length; t++) r.tiers[TIERS[t]] = 0;
+    for (var w = 0; w < WORK_KEYS.length; w++) r.work[WORK_KEYS[w]] = { sum: 0, unknown: 0 };
+    for (var i = 0; i < projects.length; i++) {
+      var p = projects[i];
+      r.groups[STATE_GROUPS[stateClass(p.state)] || 'other'] += 1;
+      r.tiers[p.tier] += 1;
+      if (p.freshness === 'FRESH') r.fresh += 1;
+      else if (p.freshness === 'STALE') r.stale += 1;
+      else r.unknownFresh += 1;
+      var anyWorkUnknown = false;
+      for (var k = 0; k < WORK_KEYS.length; k++) {
+        var key = WORK_KEYS[k];
+        if (p.work[key] == null) { r.work[key].unknown += 1; anyWorkUnknown = true; }
+        else r.work[key].sum = addCounts(r.work[key].sum, p.work[key]);
+      }
+      if (anyWorkUnknown) r.workUnknownProjects += 1;
+      if (p.progress) r.progressKnown += 1;
+      if (p.capability) r.capabilityKnown += 1;
+      if (p.blockers.length) {
+        r.blockers += p.blockers.length; r.blockerProjects += 1;
+        for (var b = 0; b < p.blockers.length; b++) {
+          var blk = p.blockers[b];
+          if (blk && typeof blk === 'object' && !Array.isArray(blk)
+              && typeof blk.kind === 'string' && blk.kind.toLowerCase() === 'human') {
+            r.humanBlockers += 1;
+          }
+        }
+      }
+      var wk = p.workers;
+      if (wk && wk.availability !== 'UNAVAILABLE') {
+        r.workersRows += wk.rows.length;
+        if (wk.counts && isCount(wk.counts.running)) {
+          var runSum = addCounts(r.workersRunning, wk.counts.running);
+          if (runSum == null) {
+            r.workersRunningKnown = false;  /* an unsafe exact total is unknown */
+          } else {
+            r.workersRunning = runSum;
+            r.workersRunningKnown = true;
+            if (isCount(wk.counts.blocked)) {
+              var blkSum = addCounts(r.workersBlocked, wk.counts.blocked);
+              if (blkSum != null) r.workersBlocked = blkSum;
+              else r.workersBlocked = null;  /* sticky unknown, never a false zero */
+            }
+          }
+        }
+      } else {
+        r.workersNoReading += 1;
+      }
+    }
+    return r;
+  }
+
+  /* The one actionable next decision: the first project, in snapshot order,
+     whose own record declares an unblocked next action. Absent is absent —
+     no action is ever invented, ranked or borrowed from another project. */
+  function nextDecision(projects) {
+    for (var i = 0; i < projects.length; i++) {
+      var p = projects[i];
+      if (p.nextAction && p.nextAction.text) return { id: p.id, project: p };
+    }
+    return null;
+  }
+
+  /* Data Health: noncritical source warnings grouped with their count, plus
+     one succinct aggregate of the readings this snapshot does not establish.
+     Critical owner refusals never enter the group — see isCriticalWarning. */
+  function dataHealthReading(projects, warnings) {
+    var out = { critical: [], noncritical: [], rows: 0 };
+    for (var i = 0; i < warnings.length; i++) {
+      var wtext = warnings[i] && warnings[i].text ? warnings[i].text : String(warnings[i]);
+      (isCriticalWarning(wtext) ? out.critical : out.noncritical).push(wtext);
+    }
+    var r = missionReading(projects);
+    var agg = [];
+    if (r.progressKnown < r.total && r.total > 0) agg.push('count-based progress not established for ' + (r.total - r.progressKnown) + ' of ' + r.total);
+    if (r.capabilityKnown < r.total && r.total > 0) agg.push('capability not declared for ' + (r.total - r.capabilityKnown) + ' of ' + r.total);
+    if (r.workUnknownProjects > 0) agg.push('some work counts unknown in ' + r.workUnknownProjects + ' of ' + r.total);
+    if (r.workersNoReading > 0) agg.push('no declared worker reading for ' + r.workersNoReading + ' of ' + r.total);
+    /* individually safe counts whose exact sum left the safe range: the
+       total is unknown, and the aggregate says so instead of a rounded figure */
+    var unsafeTotals = 0;
+    for (var u = 0; u < WORK_KEYS.length; u++) {
+      var wkSum = r.work[WORK_KEYS[u]];
+      if (wkSum.sum == null && wkSum.unknown < r.total) unsafeTotals += 1;
+    }
+    if (unsafeTotals > 0) agg.push(unsafeTotals + ' declared work total(s) exceed the exact safe-integer count range and are stated as unknown');
+    out.rows = out.noncritical.length;
+    out.aggregate = agg.join(' · ');
+    out.reading = r;
+    return out;
+  }
+
+  /* Freeze the helper surface so tests can read pure functions without a new source of truth. */
+  var HELPERS = Object.freeze({
+    SCHEMA: SCHEMA, LIMITS: Object.freeze({ snapshotBytes: LIMITS.snapshotBytes, projects: LIMITS.projects, rows: LIMITS.rows, text: LIMITS.text }),
+    MAX_EXACT_COUNT: MAX_EXACT_COUNT, addCounts: addCounts,
+    validateSnapshot: validateSnapshot, sanitizeProject: sanitizeProject, validProgress: validProgress,
+    validEta: validEta, progressPercent: progressPercent, progressRing: progressRing,
+    compositionBar: compositionBar, statusGroups: statusGroups,
+    fmtCount: fmtCount, fmtAge: fmtAge,
+    fmtDuration: fmtDuration, fmtDateTime: fmtDateTime, clampText: clampText,
+    matchesFilter: matchesFilter, summarize: summarize, stateClass: stateClass, prettifyToken: prettifyToken,
+    resourcePercent: resourcePercent, fmtQty: fmtQty,
+    sanitizeWorkers: sanitizeWorkers, workersSummary: workersSummary, workerStateClass: workerStateClass,
+    missionReading: missionReading, nextDecision: nextDecision,
+    dataHealthReading: dataHealthReading, isCriticalWarning: isCriticalWarning,
+    verificationAnchor: verificationAnchor
+  });
+  try { Object.defineProperty(window, 'RPDash', { value: HELPERS, configurable: false, writable: false }); } catch (e) { /* non-fatal */ }
+
+  /* ---------------- module state ---------------- */
+
+  var current = null;          /* last valid snapshot {observedAt,revision,projects,warnings} */
+  var receivedAt = 0;          /* ms, when the browser received the current snapshot */
+  var transport = 'initial';   /* initial|connecting|live|reconnecting|offline|error */
+  var es = null, esStarted = false, backoffTimer = null, backoffMs = 1000;
+  var cards = new Map();       /* id -> {root, refs, p}; a Map because ids are untrusted
+                                  data and must never resolve to inherited Object keys
+                                  ('constructor', '__proto__', 'toString', ...) */
+  var order = [];              /* snapshot order of ids */
+  var tickTargets = [];        /* [{el, kind, base, at}] rebuilt each render; one interval updates them */
+  var dataQualityNote = null;  /* string shown while keeping last good snapshot */
+
+  var ui = {
+    conn: document.getElementById('conn'), connText: document.getElementById('connText'), connSub: document.getElementById('connSub'),
+    globalState: document.getElementById('globalState'), nextAction: document.getElementById('nextAction'),
+    banners: document.getElementById('banners'), tiles: document.getElementById('tiles'), obsline: document.getElementById('obsline'),
+    cards: document.getElementById('cards'), panel: document.getElementById('statePanel'), footer: document.getElementById('footer'),
+    q: document.getElementById('q'), fState: document.getElementById('fState'), fTier: document.getElementById('fTier'),
+    fFresh: document.getElementById('fFresh'), clear: document.getElementById('clear'), results: document.getElementById('results'),
+    controls: document.getElementById('controls'),
+    /* navigation shell mounts (progressive: every one is optional) */
+    viewTitle: document.getElementById('viewTitle'), backOverview: document.getElementById('backOverview'),
+    healthBadge: document.getElementById('healthBadge'), ovRows: document.getElementById('ovRows'),
+    activityList: document.getElementById('activityList'), capacityList: document.getElementById('capacityList'),
+    ovAll: document.getElementById('ovAll'),
+    /* focused verification destination + dense overview mounts (progressive) */
+    verifyMount: document.getElementById('verifyMount'),
+    ovCrit: document.getElementById('ovCrit'), ovWorkers: document.getElementById('ovWorkers'),
+    ovCapList: document.getElementById('ovCapList'), ovCapLink: document.getElementById('ovCapLink'),
+    ovVisual: document.getElementById('ovVisual'),
+    ovDhHost: document.getElementById('ovDhHost')
+  };
+
+  /* ---------------- tiny DOM helpers (textContent only; untrusted values never become markup) ---------------- */
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+  function appendClamped(parent, text) {
+    var c = clampText(text, LIMITS.text);
+    parent.appendChild(document.createTextNode(c.text));
+    if (c.truncated) parent.appendChild(el('span', 'trunc', 'truncated'));
+  }
+  function setConn(kind, label, sub) {
+    transport = kind;
+    ui.conn.className = 'conn t-' + kind;
+    ui.connText.textContent = label;
+    ui.connSub.textContent = sub || '';
+  }
+
+  /* ---------------- resource window rows (one row per exposed window) ---------------- */
+
+  function finiteNumber(x) {
+    return (typeof x === 'number' && isFinite(x)) ? x : null;
+  }
+  function fmtQty(x) {
+    var n = finiteNumber(x);
+    if (n == null) return null;
+    return String(Math.round(n * 10) / 10);
+  }
+  /* The only routes to a displayed percentage: the row's own established
+     remaining_percentage, or a remaining whose own unit declares it is a
+     percentage of the window. A bare quantity (340 requests) never becomes a
+     bar, and a missing denominator never becomes 0 or 100. */
+  function resourcePercent(r) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+    var pct = finiteNumber(r.remaining_percentage);
+    if (pct != null) return pct;
+    var rem = finiteNumber(r.remaining);
+    if (rem != null && /percent/i.test(String(r.unit || ''))) return rem;
+    return null;
+  }
+  function freshClass(f) {
+    if (f === 'FRESH') return 'badge s-live';
+    if (f === 'STALE') return 'badge s-waiting';
+    return 'badge s-unknown';
+  }
+  function resourceRow(v) {
+    var row = rowShell();
+    row.className = 'rowitem resrow';
+    if (!(v && typeof v === 'object' && !Array.isArray(v))) {
+      row._line1.appendChild(el('span', 'rtext', '(unreadable resource entry)'));
+      return row;
+    }
+    var name = (typeof v.window_name === 'string' && v.window_name.trim())
+      ? clampText(v.window_name, 64).text
+      : ((typeof v.pool_id === 'string' && v.pool_id.trim()) ? clampText(v.pool_id, 64).text : 'unnamed window');
+    row._line1.appendChild(el('span', 'rtext', name));
+    var fresh = (typeof v.freshness === 'string' && v.freshness.trim()) ? v.freshness : null;
+    if (fresh) {
+      var fb = el('span', freshClass(fresh), fresh.toLowerCase());
+      fb.title = 'freshness verdict carried by the reading\'s own source';
+      row._line1.appendChild(fb);
+    }
+    if (v.availability === 'UNAVAILABLE') {
+      var un = el('span', 'badge s-waiting', 'window unavailable');
+      un.title = 'this window is not exposed by the source; it borrows nothing from sibling windows';
+      row._line1.appendChild(un);
+    }
+    var poolBits = [];
+    if (typeof v.pool_id === 'string' && v.pool_id) poolBits.push('pool ' + v.pool_id);
+    if (typeof v.window === 'string' && v.window) poolBits.push('declared ' + v.window);
+    if (typeof v.kind === 'string' && v.kind) poolBits.push(v.kind);
+    if (poolBits.length) row._line1.appendChild(el('span', 'rid', poolBits.join(' · ')));
+
+    var pct = resourcePercent(v);
+    if (pct != null) {
+      var bar = el('progress', 'prog resbar');
+      bar.max = '100';
+      bar.value = String(Math.max(0, Math.min(100, pct)));
+      bar.setAttribute('aria-label', name + ': ' + fmtQty(pct) + ' percent of the window remaining');
+      row.appendChild(bar);
+    }
+
+    var meta = el('div', 'rmeta');
+    var rem = finiteNumber(v.remaining);
+    if (pct != null) {
+      meta.appendChild(el('div', null, fmtQty(pct) + '% of the window remaining'
+        + (pct <= 0 ? ' (exhausted)' : '')));
+    } else if (rem != null) {
+      var qty = fmtQty(rem) + (typeof v.unit === 'string' && v.unit ? ' ' + v.unit : '');
+      meta.appendChild(el('div', null, qty + ' remaining'));
+    } else {
+      var na = el('div');
+      na.appendChild(el('span', 'resna', 'remaining unknown — no established percentage or reading; not zero'));
+      meta.appendChild(na);
+    }
+    var nRem = finiteNumber(v.native_remaining), nLim = finiteNumber(v.native_limit);
+    var nUnit = (typeof v.native_unit === 'string' && v.native_unit.trim()) ? clampText(v.native_unit, 40).text : null;
+    if (nRem != null && nLim != null) {
+      meta.appendChild(el('div', null, 'native ' + fmtQty(nRem) + ' / ' + fmtQty(nLim)
+        + (nUnit ? ' ' + nUnit : '') + ' as counted by the source'));
+    } else if (nRem != null || nLim != null) {
+      meta.appendChild(el('div', null, (nRem != null ? 'native remaining ' + fmtQty(nRem)
+        : 'native limit ' + fmtQty(nLim)) + (nUnit ? ' ' + nUnit : '') + ' — no denominator stated, so no percentage is derived'));
+    }
+    if (typeof v.observed_at === 'string' && v.observed_at) {
+      meta.appendChild(el('div', null, 'observed ' + (fmtDateTime(v.observed_at) || v.observed_at)));
+    }
+    if (typeof v.resets_at === 'string' && v.resets_at) {
+      meta.appendChild(el('div', null, 'resets ' + (fmtDateTime(v.resets_at) || v.resets_at)));
+    }
+    row.appendChild(meta);
+    return row;
+  }
+
+  function rowShell(cls) {
+    var r = el('div', 'rowitem');
+    var l1 = el('div', 'line1');
+    r.appendChild(l1);
+    r._line1 = l1;
+    return r;
+  }
+
+  /* ---------------- declared workers (compact, on demand, inside verification) ------- */
+
+  function workerObservedLine(what, observed, requested) {
+    /* Observed or Unavailable; a requested value is named as requested only and
+       is never displayed where an observed one would go. */
+    var line = el('div');
+    line.appendChild(el('span', 'rid', what + ': '));
+    if (observed) appendClamped(line, observed.text);
+    else line.appendChild(el('span', 'unavail', 'Unavailable'));
+    if (requested) {
+      line.appendChild(document.createTextNode(' (requested '));
+      appendClamped(line, requested.text);
+      line.appendChild(document.createTextNode(')'));
+    }
+    return line;
+  }
+  function workerRow(w, ageTicks, elapsedTicks) {
+    var row = rowShell();
+    row.className = 'rowitem workrow';
+    var name = w.label ? w.label.text : w.id;
+    row._line1.appendChild(el('span', 'rtext', clampText(name, 120).text));
+    if (w.label && w.id) row._line1.appendChild(el('span', 'rid', w.id));
+    var stateBadge = el('span', 'badge ' + workerStateClass(w.state), w.state);
+    stateBadge.title = 'state as declared by the coordinator’s own evidence';
+    row._line1.appendChild(stateBadge);
+    var freshBadge = el('span', freshClass(w.freshness),
+                        'source ' + (w.freshness === 'UNKNOWN' ? 'age unknown' : w.freshness.toLowerCase()));
+    freshBadge.title = 'freshness of this row’s own updated_at, never the project record’s';
+    row._line1.appendChild(freshBadge);
+
+    var meta = el('div', 'rmeta');
+    var ageLine = el('div');
+    ageLine.appendChild(document.createTextNode('age '));
+    if (w.ageSeconds != null) {
+      var ageSpan = el('span', 'wage', fmtAge(w.ageSeconds) || '—');
+      ageLine.appendChild(ageSpan);
+      ageTicks.push({ el: ageSpan, base: w.ageSeconds });
+    } else {
+      ageLine.appendChild(el('span', null, 'unknown — no valid updated_at reading'));
+    }
+    meta.appendChild(ageLine);
+    var elapsedLine = el('div');
+    elapsedLine.appendChild(document.createTextNode('elapsed '));
+    if (w.elapsedSeconds != null) {
+      var elapsedSpan = el('span', 'welapsed', fmtDuration(w.elapsedSeconds));
+      elapsedLine.appendChild(elapsedSpan);
+      elapsedTicks.push({ el: elapsedSpan, base: w.elapsedSeconds });
+    } else {
+      elapsedLine.appendChild(el('span', null, 'not established by the source moments'));
+    }
+    meta.appendChild(elapsedLine);
+    meta.appendChild(workerObservedLine('model', w.modelObserved, w.modelRequested));
+    meta.appendChild(workerObservedLine('provider', w.providerObserved, w.providerRequested));
+    if (w.updatedAt) meta.appendChild(el('div', null, 'updated ' + (fmtDateTime(w.updatedAt.text) || w.updatedAt.text)));
+    if (w.startedAt) meta.appendChild(el('div', null, 'started ' + (fmtDateTime(w.startedAt.text) || w.startedAt.text)));
+    if (w.finishedAt) meta.appendChild(el('div', null, 'finished ' + (fmtDateTime(w.finishedAt.text) || w.finishedAt.text)));
+    row.appendChild(meta);
+    return row;
+  }
+  function workersSection(workers, ageTicks, elapsedTicks) {
+    var section = el('div', 'subsec worksec');
+    section.appendChild(el('span', 'lbl', 'Workers (declared by the coordinator)'));
+    var list = el('div', 'morelist');
+    if (!workers || workers.availability === 'UNAVAILABLE') {
+      var un = el('div', 'unavail');
+      un.appendChild(el('span', 'marker', 'unavailable'));
+      un.appendChild(document.createTextNode(
+        ' No declared worker reading — this project’s evidence states no worker rows, which is not zero workers.'));
+      list.appendChild(un);
+      section.appendChild(list);
+      return section;
+    }
+    var summary = workersSummary(workers);
+    if (summary) list.appendChild(el('div', 'rmeta', summary));
+    var unknownStates = false;
+    if (workers.counts) {
+      for (var u = 0; u < WORKER_STATES.length; u++) {
+        if (workers.counts[WORKER_STATES[u]] == null) unknownStates = true;
+      }
+    }
+    if (!workers.counts) {
+      var why;
+      if (workers.availability === 'PARTIAL') {
+        why = 'the source reading is partial (rows unreadable, bounded or unshown); its readable subset is not the population';
+      } else {
+        why = 'the declared totals were explicitly unknown, malformed or inconsistent with the readable rows';
+      }
+      list.appendChild(el('div', 'rmeta',
+        'Declared worker activity totals unknown — ' + why +
+        ', so no complete activity summary is stated.'));
+    } else if (unknownStates) {
+      list.appendChild(el('div', 'rmeta',
+        'Some declared worker state totals are explicitly unknown — the readable rows are shown, but no complete population summary is stated.'));
+    }
+    if (workers.dropped) {
+      list.appendChild(el('div', 'rmeta', workers.dropped + ' declared row(s) were unreadable and are not shown; the summary is partial, not complete.'));
+    }
+    if (!workers.rows.length) {
+      if (workers.dropped || workers.availability === 'PARTIAL' || !workers.counts) {
+        list.appendChild(el('div', 'none-declared',
+          'No readable declared worker rows — that is not a known zero.'));
+      } else {
+        list.appendChild(el('div', 'none-declared',
+          'Zero declared workers — an explicit empty declaration, a known zero.'));
+      }
+    } else {
+      for (var i = 0; i < workers.rows.length; i++) {
+        list.appendChild(workerRow(workers.rows[i], ageTicks, elapsedTicks));
+      }
+    }
+    section.appendChild(list);
+    return section;
+  }
+
+  /* ---------------- generic declared rows ---------------- */
+
+  function subSection(title, rows, renderRow) {
+    var d = el('div', 'subsec');
+    d.appendChild(el('span', 'lbl', title));
+    var list = el('div', 'morelist');
+    if (!rows.length) list.appendChild(el('div', 'none-declared', 'None declared.'));
+    else for (var i = 0; i < Math.min(rows.length, LIMITS.rows); i++) list.appendChild(renderRow(rows[i]));
+    if (rows.length > LIMITS.rows) list.appendChild(el('div', 'none-declared', rows.length - LIMITS.rows + ' more rows present; not shown.'));
+    d.appendChild(list);
+    return d;
+  }
+  /* Verification rows carry no frozen per-field schema, so the KNOWN facts
+     (kind, status, name/label/title, summary/text/value, counts, moments,
+     source) are structured into short fact lines, and EVERY declared field —
+     including anything unrecognized — stays available verbatim inside a
+     nested accessible Technical evidence disclosure. Nothing is dropped and
+     no raw key dump is the primary reading. */
+  var VFACT_KEYS = ['kind', 'status', 'name', 'label', 'title', 'summary', 'text', 'value',
+                    'passed', 'failed', 'total', 'count', 'at', 'when', 'source', 'result'];
+  function genericScalarRow(item, fallbackKind) {
+    var row = rowShell();
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      var keys = Object.keys(item).filter(function (k) {
+        return typeof item[k] === 'string' || typeof item[k] === 'number' || typeof item[k] === 'boolean';
+      });
+      /* the primary line keeps the row's own leading values, as before */
+      var head = '';
+      for (var i = 0; i < keys.length && i < 3; i++) {
+        var v = String(item[keys[i]]);
+        head = head ? head + ' · ' + v : v;
+      }
+      row._line1.appendChild(el('span', 'rtext', ''));
+      row._line1.lastChild.textContent = clampText(head, 160).text;
+      /* known facts become short labelled lines rather than a prose dump */
+      var facts = el('div', 'rmeta');
+      var used = {};
+      for (var h = 0; h < keys.length && h < 3; h++) used[keys[h]] = true;
+      for (var f = 0, shownFacts = 0; f < VFACT_KEYS.length && shownFacts < 6; f++) {
+        var fk = VFACT_KEYS[f];
+        if (used[fk] || !(fk in item)) continue;
+        var fv = item[fk];
+        if (typeof fv !== 'string' && typeof fv !== 'number' && typeof fv !== 'boolean') continue;
+        var line = el('div', 'vfact');
+        line.appendChild(el('span', 'fk', fk));
+        var fval = el('span', 'fv');
+        appendClamped(fval, String(fv));
+        line.appendChild(fval);
+        facts.appendChild(line);
+        shownFacts++;
+        used[fk] = true;
+      }
+      if (facts.firstChild) row.appendChild(facts);
+      /* the complete declared record stays one gesture away, unclipped */
+      if (keys.length) {
+        var tech = el('details', 'tech');
+        var tsum = el('summary', null, 'Technical evidence (as declared)');
+        tech.appendChild(tsum);
+        var tbody = el('div', 'techbody');
+        for (var k2 = 0; k2 < keys.length; k2++) {
+          var tr = el('div', 'techrow');
+          tr.appendChild(document.createTextNode(keys[k2] + ': '));
+          appendClamped(tr, String(item[keys[k2]]));
+          tbody.appendChild(tr);
+        }
+        tech.appendChild(tbody);
+        row.appendChild(tech);
+      }
+    } else if (typeof item === 'string') {
+      row._line1.appendChild(el('span', 'rtext', ''));
+      appendClamped(row._line1.lastChild, item);
+    } else {
+      row._line1.appendChild(el('span', 'rtext', ''));
+      row._line1.lastChild.textContent = '(' + fallbackKind + ' entry, no readable fields)';
+    }
+    return row;
+  }
+  function scalarText(v, kind) {
+    if (typeof v === 'string') return v;
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      var keys = Object.keys(v).filter(function (k) { return typeof v[k] === 'string' || typeof v[k] === 'number'; });
+      for (var i = 0; i < keys.length; i++) if (/text|label|title|reason|summary/.test(keys[i])) return String(v[keys[i]]);
+      if (keys.length) return keys.map(function (k) { return k + ': ' + v[k]; }).join(' · ');
+    }
+    return '(' + kind + ' entry, no readable fields)';
+  }
+
+  /* ---------------- first viewport: mission state, next decision, readings ------- */
+
+  function chipEl(text, cls, title) {
+    var c = el('span', 'chip' + (cls ? ' ' + cls : ''), text);
+    if (title) c.title = title;
+    return c;
+  }
+  function plural(n, noun) { return n + ' ' + noun + (n === 1 ? '' : 's'); }
+
+  function renderMissionState() {
+    if (!ui.globalState) return;
+    clear(ui.globalState);
+    if (!current) {
+      ui.globalState.appendChild(el('div', 'ms-token', 'No data yet'));
+      ui.globalState.appendChild(el('div', 'ms-lead',
+        'requesting the first snapshot from the local read-only dashboard server'));
+      return;
+    }
+    var r = missionReading(current.projects);
+    var tokenEl = el('div', 'ms-token');
+    tokenEl.appendChild(document.createTextNode(
+      r.total > 0 ? String(r.total) : 'No'));
+    tokenEl.appendChild(document.createTextNode(' ' + (r.total === 1 ? 'project' : 'projects')));
+    if (r.total === 0) tokenEl.textContent = 'No projects';
+    ui.globalState.appendChild(tokenEl);
+
+    /* COMPACT hero: one headline plus ONE line of actual state. The sentence
+       counts what the displayed rows actually say — a count, never a derived
+       health verdict, and never a completion claim. The tier enumeration,
+       work-count methodology, telemetry split and worker diagnostics moved to
+       the short readings strip and the collapsible Data Health detail. */
+    var g = r.groups;
+    var lead;
+    if (r.total === 0) lead = 'the connected dashboard server reported zero project entries';
+    else if (g.live) lead = g.live + ' of ' + r.total + ' projects in a live or progressing state';
+    else if (g.attention) lead = g.attention + ' of ' + r.total + ' projects need attention';
+    else if (g.waiting) lead = g.waiting + ' of ' + r.total + ' projects waiting';
+    else if (g.complete) lead = g.complete + ' of ' + r.total + ' projects completed';
+    else if (g.unknown) lead = g.unknown + ' of ' + r.total + ' project states unknown';
+    else lead = g.other + ' of ' + r.total + ' projects in other declared states';
+    var rest = [];
+    if (g.live) rest.push(plural(g.live, 'live'));
+    if (g.waiting) rest.push(plural(g.waiting, 'waiting'));
+    if (g.complete) rest.push(plural(g.complete, 'completed'));
+    if (g.attention) rest.push(plural(g.attention, 'need attention'));
+    if (g.other) rest.push(plural(g.other, 'other states'));
+    if (g.unknown) rest.push(plural(g.unknown, 'state unknown'));
+    if (rest.length > 1) lead += ' · ' + rest.join(' · ');
+    ui.globalState.appendChild(el('div', 'ms-lead', lead + '.'));
+
+    /* at most the blocker reading stays on the hero face: it is the one fact
+       that must not scroll away; everything else lives one gesture below */
+    var chips = el('div', 'ms-chips');
+    if (r.blockers) {
+      chips.appendChild(chipEl(
+        'blockers ' + r.blockers + ' in ' + plural(r.blockerProjects, 'project')
+        + (r.humanBlockers ? ' · ' + plural(r.humanBlockers, 'waiting for a person') : ''),
+        'c-bad', 'blockers as declared by the project records'));
+      ui.globalState.appendChild(chips);
+    }
+  }
+
+  /* The next-decision panel's one real control: it opens (and focuses) the
+     selected project's own verification view. Nothing else in the panel acts. */
+  function verificationAnchor(id) {
+    /* An injective, DOM-safe mapping of the FULL accepted id. Every UTF-16
+       code unit becomes exactly four lowercase hex digits: nothing is
+       stripped (so 'a.b' and 'ab' can never collapse), nothing is truncated
+       (so long shared prefixes stay distinct), lone surrogates and any
+       untrusted text encode without throwing, and the result is plain
+       [a-z0-9] after the letter prefix — never markup, never selector
+       material. Fixed width means no separators to escape or parse. */
+    var s = String(id);
+    var out = 'verify-';
+    for (var i = 0; i < s.length; i++) {
+      var h = s.charCodeAt(i).toString(16);
+      while (h.length < 4) h = '0' + h;
+      out += h;
+    }
+    return out;
+  }
+  /* ---------------- focused Project Verification destination ----------------
+     The selected project's OWN <details> disclosure is re-parented into the
+     dedicated #verifyMount workspace on EXPLICIT navigation only. A real
+     browser keeps the node's identity, open state and listeners across a
+     re-parent, and focus is placed after the move, so the workspace shows
+     exactly one project with its native summary control intact. SSE updates
+     only repaint inside the section nodes — they never move cards — and
+     leaving the destination (by the workspace's own back control, the rail,
+     or the viewbar back) returns the SAME node into its own card, so the
+     Projects list is never left with a hole or a duplicate. */
+  var verifyId = null;
+  var verifyRefs = { head: null, name: null, pid: null, state: null, back: null, host: null };
+
+  function verificationEntry() {
+    return verifyId ? cards.get(verifyId) : null;
+  }
+  function renderVerifyHead() {
+    if (!ui.verifyMount) return;
+    if (!verifyRefs.head) {
+      verifyRefs.head = el('div', 'vhead');
+      verifyRefs.name = el('h3');
+      verifyRefs.pid = el('div', 'pid');
+      verifyRefs.state = el('span', 'badge');
+      verifyRefs.back = el('button', 'plink', '← Back to projects');
+      verifyRefs.back.type = 'button';
+      verifyRefs.back.addEventListener('click', function () {
+        restoreVerification();
+        navTo('projects');
+      });
+      var btns = el('div', 'vhead-btns');
+      btns.appendChild(verifyRefs.back);
+      verifyRefs.head.appendChild(verifyRefs.name);
+      verifyRefs.head.appendChild(verifyRefs.pid);
+      verifyRefs.head.appendChild(verifyRefs.state);
+      verifyRefs.head.appendChild(btns);
+    }
+    var entry = verificationEntry();
+    var p = entry ? entry.p : null;
+    if (p) {
+      verifyRefs.name.textContent = p.name;
+      verifyRefs.pid.textContent = p.id;
+      verifyRefs.state.textContent = prettifyToken(p.state);
+      verifyRefs.state.className = 'badge ' + stateClass(p.state);
+      verifyRefs.state.title = 'Derived state token: ' + p.state;
+      verifyRefs.back.textContent = '← Back to projects';
+    }
+  }
+  function renderVerifyEmpty(reason) {
+    if (!ui.verifyMount) return;
+    clear(ui.verifyMount);
+    verifyRefs.head = null;
+    var d = el('div', 'vempty');
+    d.appendChild(el('h3', null, 'No project is selected'));
+    d.appendChild(el('p', null, reason || 'Open a project’s verification from Overview or Projects; the workspace then shows that one project alone, with its state, work in flight, checks, capacity and evidence.'));
+    ui.verifyMount.appendChild(d);
+  }
+  function renderVerify() {
+    if (!ui.verifyMount) return;
+    var entry = verificationEntry();
+    if (!entry) { renderVerifyEmpty(); return; }
+    /* A real selection retires the no-selection panel: remove exactly the
+       stale empty block — and only that block — so it can never sit ABOVE
+       the selected project's head and disclosure. Nothing else is cleared:
+       the moved disclosure keeps its node, listeners and open state, and an
+       SSE repaint never touches this container at all (it repaints the head
+       in place), so a focused workspace is not detached out from under a
+       keyboard user by a background update. */
+    for (var vi = ui.verifyMount.childNodes.length - 1; vi >= 0; vi--) {
+      var vkid = ui.verifyMount.childNodes[vi];
+      if (vkid && (' ' + (vkid.className || '') + ' ').indexOf(' vempty ') >= 0) {
+        ui.verifyMount.removeChild(vkid);
+      }
+    }
+    /* the head leads the workspace and the moved disclosure follows it */
+    renderVerifyHead();
+    var det = entry.refs.details;
+    if (det.parentNode !== ui.verifyMount) {
+      /* keep the head first: insert the disclosure after it */
+      if (det.parentNode) det.parentNode.removeChild(det);
+      ui.verifyMount.appendChild(det);
+    }
+    if (verifyRefs.head && verifyRefs.head.parentNode !== ui.verifyMount) {
+      ui.verifyMount.insertBefore(verifyRefs.head, det);
+    }
+    det.open = true;
+  }
+  function restoreVerification() {
+    var entry = verificationEntry();
+    verifyId = null;
+    if (!entry) return;
+    var det = entry.refs.details;
+    /* the card is the disclosure's home: return the SAME node there */
+    if (det.parentNode && det.parentNode !== entry.root) det.parentNode.removeChild(det);
+    entry.root.appendChild(det);
+    /* Deliberate explicit-navigation decision: a real back — the workspace's
+       own back control, a rail destination, or the viewbar back — CLOSES the
+       restored disclosure, so the Projects list lands back in its compact
+       scan posture and a stale expanded row can never sit open next to the
+       next decision's new target. Only explicit navigation takes this path:
+       an SSE update repaints in place and preserves the open state and focus
+       of whatever is on screen, so live focus behaviour is unchanged. */
+    det.open = false;
+    if (verifyRefs.head && verifyRefs.head.parentNode) {
+      verifyRefs.head.parentNode.removeChild(verifyRefs.head);
+    }
+    verifyRefs.head = null;
+  }
+  function openVerification(id) {
+    var entry = cards.get(id);
+    if (!entry) return;
+    if (verifyId && verifyId !== id) restoreVerification();   /* one workspace, one project */
+    verifyId = id;
+    renderVerify();           /* moves the disclosure on this explicit action */
+    navTo('verify', { focus: false });
+    var sum = entry.refs.summary;
+    try {
+      if (sum && typeof sum.focus === 'function') sum.focus();
+      if (sum && typeof sum.scrollIntoView === 'function') sum.scrollIntoView({ block: 'nearest' });
+    } catch (e) { /* focus must never break a render */ }
+  }
+
+  /* The next-decision panel keeps ONE skeleton for the page's lifetime:
+     title, sub, one optional extra sentence and the actions row are created
+     once and stay attached to #nextAction through every snapshot. A real
+     browser strips focus from a focused element the moment it — or any
+     ancestor of it — leaves the document, and re-appending the very same
+     node afterwards does not hand focus back, so a repaint that cleared and
+     rebuilt this panel would silently drop a keyboard user off the control
+     even with the node's identity preserved. Renders therefore only repaint
+     text in place, and only when it changed. The control itself is ONE node
+     for the page's lifetime with exactly ONE listener that reads the CURRENT
+     target from module state at click time — a live retarget can never leave
+     a stale closure, and no render can multiply listeners. The control (and
+     only the control, never its ancestors) is detached while no action is
+     declared — a phantom control outliving its action is worse than a missing
+     one — and reattached unchanged, still one listener, when an action
+     returns. */
+  var naRefs = { btn: null, targetId: null,
+                 title: null, sub: null, sub2: null, actions: null };
+
+  function naExtraLine(text) {
+    /* the optional second sentence (human blockers while an action is
+       declared, blockers while none is) is shown or hidden in place; a
+       hidden line is emptied so no stale sentence survives invisibly */
+    if (text) {
+      setNoticeText(naRefs.sub2, text);
+      naRefs.sub2.style.display = '';
+    } else if (naRefs.sub2.style.display !== 'none') {
+      naRefs.sub2.style.display = 'none';
+      clear(naRefs.sub2);
+    }
+  }
+  function naControl(targetId, anchor) {
+    if (!targetId) {
+      if (naRefs.btn && naRefs.btn.parentNode) {
+        naRefs.btn.parentNode.removeChild(naRefs.btn);
+      }
+      naRefs.actions.style.display = 'none';
+      naRefs.targetId = null;
+      return;
+    }
+    if (!naRefs.btn) {
+      var btn = el('button', 'btn btn-primary', 'View project verification');
+      btn.type = 'button';
+      btn.addEventListener('click', function () { openVerification(naRefs.targetId); });
+      naRefs.btn = btn;
+    }
+    naRefs.targetId = targetId;
+    naRefs.btn.setAttribute('aria-controls', anchor);
+    if (!naRefs.btn.parentNode) naRefs.actions.appendChild(naRefs.btn);
+    naRefs.actions.style.display = '';
+  }
+
+  function renderNextDecision() {
+    if (!ui.nextAction) return;
+    if (!naRefs.title) {
+      naRefs.title = el('div', 'na-title');
+      naRefs.sub = el('div', 'na-sub');
+      naRefs.sub2 = el('div', 'na-sub');
+      naRefs.actions = el('div', 'na-actions');
+      ui.nextAction.appendChild(naRefs.title);
+      ui.nextAction.appendChild(naRefs.sub);
+      ui.nextAction.appendChild(naRefs.sub2);
+      ui.nextAction.appendChild(naRefs.actions);
+      naRefs.sub2.style.display = 'none';
+      naRefs.actions.style.display = 'none';
+    }
+    if (!current) {
+      setClampedText(naRefs.title, 'Waiting for the first snapshot');
+      setNoticeText(naRefs.sub,
+        'the next decision is read from the project records, never proposed here');
+      naExtraLine(null);
+      naControl(null);
+      return;
+    }
+    var d = nextDecision(current.projects);
+    var r = missionReading(current.projects);
+    if (d) {
+      setClampedText(naRefs.title, d.project.nextAction.text);
+      setNoticeText(naRefs.sub, d.project.name + ' · ' + d.project.state
+        + ' · source ' + d.project.freshness.toLowerCase()
+        + (d.project.nextAction.truncated ? ' (action text truncated)' : ''));
+      naExtraLine(r.humanBlockers
+        ? plural(r.humanBlockers, 'blocker') + ' declared as waiting for a person.'
+        : null);
+      naControl(d.id, verificationAnchor(d.id));
+    } else {
+      setClampedText(naRefs.title,
+        r.total ? 'No unblocked action is declared' : 'No projects to decide on');
+      setNoticeText(naRefs.sub, r.total
+        ? 'no project record names an authorised next action — a missing decision-maker never counts as permission'
+        : 'the connected server reported zero project entries');
+      naExtraLine(r.blockers
+        ? plural(r.blockers, 'blocker') + ' declared across ' + plural(r.blockerProjects, 'project')
+          + (r.humanBlockers ? ', ' + plural(r.humanBlockers, 'waiting for a person') : '') + '.'
+        : null);
+      naControl(null);
+    }
+  }
+
+  function tile(value, label, note) {
+    var t = el('div', 'tile');
+    t.appendChild(el('div', 'tile-v', value));
+    t.appendChild(el('div', 'tile-l', label));
+    if (note) t.appendChild(el('div', 'tile-u', note));
+    return t;
+  }
+  /* The compact readings strip: at most SIX short readings, each a short
+     value, a SHORT label and one concise unavailable note. The labels never
+     grow into sentences; the registered-versus-executing distinction the hero
+     no longer spells out is carried here in a few words. */
+  function renderTiles() {
+    clear(ui.tiles);
+    if (!current) return;
+    var r = missionReading(current.projects);
+    var tierBits = [];
+    for (var t = 0; t < TIERS.length; t++) if (r.tiers[TIERS[t]]) tierBits.push(r.tiers[TIERS[t]] + ' ' + TIERS[t]);
+    ui.tiles.appendChild(tile(String(r.total), 'registered projects', tierBits.join(' · ') || 'registry tiers'));
+    var activeSumUnknown = r.work.active.sum == null;
+    var activeAllUnknown = r.total > 0 && (r.work.active.unknown === r.total || activeSumUnknown);
+    var activeNote = r.work.active.unknown ? plural(r.work.active.unknown, 'project') + ' unknown — not zero' : '';
+    if (r.work.active.sum == null && r.work.active.unknown < r.total) {
+      activeNote = 'total beyond the exact safe-integer count range';
+    }
+    ui.tiles.appendChild(tile(
+      activeAllUnknown ? 'unknown' : String(r.work.active.sum),
+      'declared active work', activeNote));
+    ui.tiles.appendChild(tile(
+      String(r.progressKnown) + ' / ' + String(r.total), 'count-based progress',
+      r.progressKnown < r.total ? 'count readings only' : ''));
+    ui.tiles.appendChild(tile(String(r.blockers), 'blockers',
+      r.humanBlockers ? plural(r.humanBlockers, 'waiting for a person') : ''));
+    var workersValue, workersNote;
+    if (r.workersRunningKnown) {
+      workersValue = String(r.workersRunning);
+      workersNote = r.workersNoReading ? 'no reading for ' + plural(r.workersNoReading, 'project') : '';
+    } else {
+      workersValue = r.workersRows ? String(r.workersRows) + ' rows' : 'none declared';
+      workersNote = 'running totals unknown';
+    }
+    ui.tiles.appendChild(tile(workersValue, 'declared running workers', workersNote));
+    ui.tiles.appendChild(tile(String(r.fresh) + ' fresh', 'source telemetry',
+      'validity, not connection · ' + r.stale + ' stale · ' + r.unknownFresh + ' unknown'));
+  }
+
+  function renderObsline() {
+    clear(ui.obsline);
+    if (!current) return;
+    /* first viewport keeps only the two compact readings; the verbose
+       methodology and revision explanations live in the footer below */
+    var obs = el('span'); obs.appendChild(document.createTextNode('Observed '));
+    var at = fmtDateTime(current.observedAt);
+    obs.appendChild(el('code', null, at || current.observedAt));
+    ui.obsline.appendChild(obs);
+    var recv = el('span'); recv.appendChild(document.createTextNode('Received '));
+    var rAge = el('span', null, '…'); rAge.id = 'tickReceived';
+    recv.appendChild(rAge); recv.appendChild(document.createTextNode(' ago'));
+    ui.obsline.appendChild(recv);
+  }
+
+  /* ---------------- overview visual summary ----------------
+     Four cells, four DISTINCT questions, all over the same validated
+     readings: source coverage over the registered-source population,
+     distribution of declared state tokens, composition of the DECLARED work
+     counts, and one bounded bar per project that declares established
+     count-based progress. Nothing here is a worker-slot, review or history
+     denominator: those are absent from the contract, so no graphic is drawn
+     for them. Each cell carries its own caveat naming what the reading is
+     NOT (never engineering completion, never whole-release progress). */
+  function compBarEl(def) {
+    var bar = el('div', 'compbar');
+    bar.setAttribute('aria-hidden', 'true');   /* the legend text is the reading */
+    for (var i = 0; i < def.segments.length; i++) {
+      var seg = el('span', def.segments[i].cls);
+      seg.style.width = def.segments[i].pct + '%';
+      bar.appendChild(seg);
+    }
+    return bar;
+  }
+  function legendEl(pairs) {
+    var lg = el('div', 'complegend');
+    for (var i = 0; i < pairs.length; i++) {
+      if (!pairs[i][1]) continue;              /* a zero component is not legend noise */
+      var bit = el('span');
+      bit.appendChild(el('b', null, String(pairs[i][1])));
+      bit.appendChild(document.createTextNode(' ' + pairs[i][0]));
+      lg.appendChild(bit);
+    }
+    return lg;
+  }
+  function vsumCell(label) {
+    var cell = el('div', 'vsumcell');
+    cell.appendChild(el('span', 'lbl', label));
+    return cell;
+  }
+  function renderVisualSummary() {
+    if (!ui.ovVisual) return;
+    clear(ui.ovVisual);
+    if (!current) return;
+    var r = missionReading(current.projects);
+
+    /* 1 — source coverage: how many registered sources carry which validity
+       verdict. This is COVERAGE of sources, never engineering completion. */
+    var covCell = vsumCell('Source coverage');
+    var covDef = compositionBar([
+      { n: r.fresh, cls: 'cb-a' }, { n: r.stale, cls: 'cb-q' },
+      { n: r.unknownFresh, cls: 'cb-u' }
+    ]);
+    if (covDef) {
+      covCell.appendChild(compBarEl(covDef));
+      covCell.appendChild(legendEl([['fresh', r.fresh], ['stale', r.stale],
+                                    ['unknown', r.unknownFresh]]));
+    } else {
+      covCell.appendChild(el('div', 'vsumnote', 'no registered sources — coverage not established'));
+    }
+    covCell.appendChild(el('div', 'vsumnote',
+      'validity of registered sources — not engineering completion'));
+    ui.ovVisual.appendChild(covCell);
+
+    /* 2 — declared state distribution: how the displayed rows distribute
+       across the derived state groups. A count of rows, never a verdict. */
+    var stCell = vsumCell('Declared state distribution');
+    var g = r.groups;
+    var stDef = compositionBar([
+      { n: g.live, cls: 'cb-a' }, { n: g.waiting, cls: 'cb-q' },
+      { n: g.complete, cls: 'cb-b' }, { n: g.attention, cls: 'cb-x' },
+      { n: g.other, cls: 'cb-u' }, { n: g.unknown, cls: 'cb-u' }
+    ]);
+    if (stDef) {
+      stCell.appendChild(compBarEl(stDef));
+      stCell.appendChild(legendEl([['live', g.live], ['waiting', g.waiting],
+                                   ['complete', g.complete], ['need attention', g.attention],
+                                   ['other states', g.other], ['state unknown', g.unknown]]));
+      stCell.appendChild(el('div', 'vsumnote', 'displayed rows by declared state token'));
+    } else {
+      stCell.appendChild(el('div', 'vsumnote', 'no project rows — distribution not established'));
+    }
+    ui.ovVisual.appendChild(stCell);
+
+    /* 3 — declared work composition: describes the DECLARED counts only. The
+       GLOBAL composition is painted ONLY when every registered project
+       declares every component: missionReading keeps the known partial sums
+       for qualified textual displays, but a bar of shares would read the KNOWN
+       SUBSET as the whole population, so any unknown coverage withholds the
+       whole graphic. The states stay distinct and concise: an empty registry,
+       incomplete coverage, an exact sum that left the safe-integer range, a
+       genuine established zero, and a paintable composition. */
+    var wkCell = vsumCell('Declared work composition');
+    var wkParts = [
+      { n: r.work.active.sum, cls: 'cb-a' }, { n: r.work.queued.sum, cls: 'cb-q' },
+      { n: r.work.blocked.sum, cls: 'cb-x' }, { n: r.work.completed.sum, cls: 'cb-b' }
+    ];
+    var wkUnsafe = false;
+    var wkCombined = 0;
+    var wkCombinedKnown = true;
+    for (var u2 = 0; u2 < WORK_KEYS.length; u2++) {
+      var wcomp = r.work[WORK_KEYS[u2]];
+      if (wcomp.sum == null && wcomp.unknown === 0 && r.total > 0) wkUnsafe = true;
+      if (!isCount(wcomp.sum)) wkCombinedKnown = false;
+      wkCombined = addCounts(wkCombined, wcomp.sum);
+    }
+    /* the exact COMBINED total is established independently of any bar:
+       every component sum may be an exact safe count while the sum of all
+       of them leaves the safe range. That total is UNSAFE — a state distinct
+       from unknown coverage, from a per-component overflow and from a
+       genuine zero — and once addCounts has returned null it stays null, so
+       an unsafe total can never re-enter known arithmetic or fall through
+       to the established-zero branch */
+    var wkCombinedUnsafe = wkCombinedKnown && wkCombined == null;
+    var wkDef = (r.total > 0 && r.workUnknownProjects === 0 && !wkUnsafe && !wkCombinedUnsafe)
+      ? compositionBar(wkParts) : null;
+    if (wkDef) {
+      wkCell.appendChild(compBarEl(wkDef));
+      wkCell.appendChild(legendEl([['active', r.work.active.sum], ['queued', r.work.queued.sum],
+                                   ['blocked', r.work.blocked.sum],
+                                   ['completed', r.work.completed.sum]]));
+      wkCell.appendChild(el('div', 'vsumnote', 'describes the declared counts only — not whole-release progress'));
+    } else if (r.total === 0) {
+      wkCell.appendChild(el('div', 'vsumnote',
+        'no registered projects — work composition not established'));
+    } else if (r.workUnknownProjects > 0) {
+      wkCell.appendChild(el('div', 'vsumnote',
+        'declared work totals incomplete — composition withheld, unknown is not zero'));
+    } else if (wkUnsafe) {
+      wkCell.appendChild(el('div', 'vsumnote',
+        'declared work totals exceed the exact safe-integer count range — composition withheld, the total is not exact'));
+    } else if (wkCombinedUnsafe) {
+      wkCell.appendChild(el('div', 'vsumnote',
+        'declared work total exceeds the exact safe-integer count range — composition withheld, the combined total is not exact'));
+    } else if (wkCombined === 0) {
+      /* every project declares every count and the exact combined total is
+         zero: a genuine ESTABLISHED ZERO, stated as the zero counts it is —
+         never as unknown, incomplete or unavailable — and no percentage is
+         drawn over a zero denominator */
+      var wkZeroBits = [];
+      for (var z = 0; z < WORK_KEYS.length; z++) wkZeroBits.push(WORK_KEYS[z] + ' 0');
+      wkCell.appendChild(el('div', 'vsumnote',
+        'every project declares zero work — an established zero ('
+        + wkZeroBits.join(' · ') + '); no percentage over a zero denominator'));
+    }
+    ui.ovVisual.appendChild(wkCell);
+
+    /* 4 — per-project count progress: one bounded bar per project that
+       actually declares established counts; anything else draws nothing. */
+    var prCell = vsumCell('Per-project count progress');
+    var bars = el('div', 'plbars');
+    var established = 0;
+    for (var i = 0; i < current.projects.length; i++) {
+      var p = current.projects[i];
+      if (!p.progress) continue;
+      established += 1;
+      var row = el('div', 'plbar');
+      row.appendChild(el('span', 'plname', p.name));
+      var track = el('div', 'pltrack');
+      track.setAttribute('aria-hidden', 'true');
+      var fill = el('div', 'plfill');
+      fill.style.width = progressPercent(p.progress) + '%';
+      track.appendChild(fill);
+      row.appendChild(track);
+      row.appendChild(el('span', 'plcount',
+        p.progress.completed + ' / ' + p.progress.required));
+      bars.appendChild(row);
+    }
+    if (established) {
+      prCell.appendChild(bars);
+      prCell.appendChild(el('div', 'vsumnote',
+        'count-based progress established for ' + established + ' of ' + r.total
+        + ' ' + (r.total === 1 ? 'project' : 'projects') + ' — each against its own declared denominator'));
+    } else {
+      prCell.appendChild(el('div', 'vsumnote',
+        'count-based progress not established for any project'));
+    }
+    ui.ovVisual.appendChild(prCell);
+  }
+
+  /* ---------------- notices: critical explicit, noncritical grouped ------- */
+
+  /* Notice identity across live updates. #banners is an aria-live region, so
+     recreating its nodes on every snapshot would re-announce unchanged
+     errors, and swapping the Data Health <details> would close an open
+     disclosure and detach the summary a keyboard user is focused on. Each
+     notice therefore keeps ONE node for as long as its reading exists; only
+     noninteractive text inside is repainted, and only when it actually
+     changed. The disclosure is never detached/reappended merely to keep
+     order — earlier notices are inserted before it — and it is removed only
+     when its reading disappears, returning then as a fresh, closed node. */
+  var noticeRefs = {
+    dq: null, dqText: null,          /* data-quality refusal banner */
+    crits: [],                       /* explicit critical refusal banners */
+    critOverflow: null,              /* 'further critical refusals not shown' */
+    dh: null, dhSummary: null, dhBody: null, dhKey: null   /* Data Health group */
+  };
+
+  /* repaint a clamped untrusted string only when its content changed */
+  function setClampedText(span, text) {
+    var c = clampText(text, LIMITS.text);
+    var next = c.text;
+    if (span.__noticeText === next && !!span.__noticeTrunc === !!c.truncated) return;
+    span.__noticeText = next;
+    span.__noticeTrunc = !!c.truncated;
+    clear(span);
+    span.appendChild(document.createTextNode(c.text));
+    if (c.truncated) span.appendChild(el('span', 'trunc', 'truncated'));
+  }
+  /* repaint a plain notice string only when it changed */
+  function setNoticeText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+  function dropNotice(node) {
+    if (node && node.parentNode) node.parentNode.removeChild(node);
+  }
+
+  function renderBanners() {
+    /* Transport/data-quality refusals stay explicit: they name a reason the
+       whole projection rests on. The banner keeps its node; only the text
+       moves, so an unchanged refusal is not re-announced. */
+    if (dataQualityNote) {
+      if (!noticeRefs.dq) {
+        noticeRefs.dq = el('div', 'banner b-critical');
+        noticeRefs.dq.appendChild(el('b', null, 'Data quality: '));
+        noticeRefs.dqText = el('span');
+        noticeRefs.dq.appendChild(noticeRefs.dqText);
+        ui.banners.insertBefore(noticeRefs.dq, ui.banners.firstChild);
+      }
+      setClampedText(noticeRefs.dqText, dataQualityNote);
+    } else {
+      dropNotice(noticeRefs.dq);
+      noticeRefs.dq = null; noticeRefs.dqText = null;
+    }
+
+    var dh = current ? dataHealthReading(current.projects, current.warnings) : null;
+    /* Critical owner refusals and whole-project observation failures are
+       never folded into the expandable group: each stays an explicit,
+       accessible banner of its own, stable per position in the list. */
+    var crits = dh ? dh.critical.slice(0, LIMITS.rows) : [];
+    while (noticeRefs.crits.length > crits.length) {
+      dropNotice(noticeRefs.crits.pop().root);
+    }
+    for (var c = 0; c < crits.length; c++) {
+      if (!noticeRefs.crits[c]) {
+        var cb = el('div', 'banner b-critical');
+        cb.appendChild(el('b', null, 'Refusal: '));
+        var cs = el('span');
+        cb.appendChild(cs);
+        noticeRefs.crits[c] = { root: cb, text: cs };
+        ui.banners.insertBefore(cb, noticeRefs.critOverflow || noticeRefs.dh || null);
+      }
+      setClampedText(noticeRefs.crits[c].text, crits[c]);
+    }
+    var hiddenCrits = dh ? dh.critical.length - crits.length : 0;
+    if (hiddenCrits > 0) {
+      if (!noticeRefs.critOverflow) {
+        noticeRefs.critOverflow = el('div', 'banner b-critical');
+        ui.banners.insertBefore(noticeRefs.critOverflow, noticeRefs.dh || null);
+      }
+      setNoticeText(noticeRefs.critOverflow, hiddenCrits + ' further critical refusals not shown.');
+    } else {
+      dropNotice(noticeRefs.critOverflow);
+      noticeRefs.critOverflow = null;
+    }
+
+    var hasAggregate = !!(dh && dh.aggregate && dh.aggregate.length);
+    var hasGroup = !!(dh && (dh.noncritical.length || hasAggregate));
+    if (hasGroup) {
+      if (!noticeRefs.dh) {
+        var det = el('details', 'dh');
+        noticeRefs.dhSummary = el('summary');
+        det.appendChild(noticeRefs.dhSummary);
+        noticeRefs.dhBody = el('div', 'dh-body');
+        det.appendChild(noticeRefs.dhBody);
+        noticeRefs.dh = det;
+        noticeRefs.dhKey = null;
+        ui.banners.appendChild(det);
+      }
+      setNoticeText(noticeRefs.dhSummary,
+        'Data health · ' + dh.noncritical.length + ' source warning' + (dh.noncritical.length === 1 ? '' : 's'));
+      /* the rows are noninteractive: repaint them only when the reading
+         itself changed, never touching the summary's identity or focus */
+      var rows = dh.noncritical.slice(0, LIMITS.rows);
+      var key = JSON.stringify([dh.aggregate || '', rows, dh.noncritical.length - rows.length]);
+      if (key !== noticeRefs.dhKey) {
+        noticeRefs.dhKey = key;
+        clear(noticeRefs.dhBody);
+        if (hasAggregate) {
+          var agg = el('div', 'dh-agg');
+          agg.appendChild(document.createTextNode('Readings not established: ' + dh.aggregate
+            + '. Unknown is never zero; grouped here once instead of repeated per card.'));
+          noticeRefs.dhBody.appendChild(agg);
+        }
+        for (var i = 0; i < rows.length; i++) {
+          var row = el('div', 'dh-row');
+          appendClamped(row, rows[i]);
+          noticeRefs.dhBody.appendChild(row);
+        }
+        if (dh.noncritical.length > LIMITS.rows) {
+          noticeRefs.dhBody.appendChild(el('div', 'dh-row',
+            dh.noncritical.length - LIMITS.rows + ' further source warnings not shown.'));
+        }
+      }
+    } else {
+      dropNotice(noticeRefs.dh);
+      noticeRefs.dh = null; noticeRefs.dhSummary = null;
+      noticeRefs.dhBody = null; noticeRefs.dhKey = null;
+    }
+  }
+
+  /* ---------------- overview: explicit refusals + collapsible context -------
+     Critical owner refusals stay explicit on the landing view itself (an
+     expandable group would be cosmetic suppression); the tier/work/telemetry
+     diagnostics the hero no longer spells out live one gesture below in a
+     native <details>. Both keep node identity across snapshots. */
+  var ovCritRefs = { rows: [] };
+  var ovDhRefs = { det: null, summary: null, body: null, key: null };
+
+  function renderOverviewNotices() {
+    /* explicit critical refusals: one stable banner node per position */
+    if (ui.ovCrit) {
+      var dh = current ? dataHealthReading(current.projects, current.warnings) : null;
+      var crits = dh ? dh.critical.slice(0, 3) : [];
+      while (ovCritRefs.rows.length > crits.length) {
+        var gone = ovCritRefs.rows.pop();
+        if (gone.root.parentNode) gone.root.parentNode.removeChild(gone.root);
+      }
+      for (var c = 0; c < crits.length; c++) {
+        if (!ovCritRefs.rows[c]) {
+          var cb = el('div', 'banner b-critical');
+          cb.appendChild(el('b', null, 'Refusal: '));
+          var cs = el('span');
+          cb.appendChild(cs);
+          ovCritRefs.rows[c] = { root: cb, text: cs };
+          ui.ovCrit.appendChild(cb);
+        }
+        setClampedText(ovCritRefs.rows[c].text, crits[c]);
+      }
+      if (dh && dh.critical.length > crits.length && !ovCritRefs.more) {
+        ovCritRefs.more = el('div', 'banner b-critical');
+        ui.ovCrit.appendChild(ovCritRefs.more);
+      }
+      if (ovCritRefs.more) {
+        if (dh && dh.critical.length > crits.length) {
+          setNoticeText(ovCritRefs.more, (dh.critical.length - crits.length)
+            + ' further critical refusals — see Data Health.');
+        } else if (ovCritRefs.more.parentNode) {
+          ovCritRefs.more.parentNode.removeChild(ovCritRefs.more);
+          ovCritRefs.more = null;
+        }
+      }
+    }
+    /* collapsible context detail: aggregate + grouped source warnings */
+    if (!ui.ovDhHost) return;
+    var d2 = current ? dataHealthReading(current.projects, current.warnings) : null;
+    var hasAgg = !!(d2 && d2.aggregate && d2.aggregate.length);
+    var hasGroup = !!(d2 && (d2.noncritical.length || hasAgg));
+    if (!hasGroup) {
+      if (ovDhRefs.det && ovDhRefs.det.parentNode) ovDhRefs.det.parentNode.removeChild(ovDhRefs.det);
+      ovDhRefs.det = null; ovDhRefs.summary = null; ovDhRefs.body = null; ovDhRefs.key = null;
+      return;
+    }
+    if (!ovDhRefs.det) {
+      var det = el('details', 'dh');
+      ovDhRefs.summary = el('summary');
+      det.appendChild(ovDhRefs.summary);
+      ovDhRefs.body = el('div', 'dh-body');
+      det.appendChild(ovDhRefs.body);
+      ovDhRefs.det = det;
+      ui.ovDhHost.appendChild(det);
+    }
+    setNoticeText(ovDhRefs.summary,
+      'Data health · ' + d2.noncritical.length + ' source warning'
+      + (d2.noncritical.length === 1 ? '' : 's'));
+    var rows = d2.noncritical.slice(0, 6);
+    var key = JSON.stringify([d2.aggregate || '', rows, d2.noncritical.length]);
+    if (key !== ovDhRefs.key) {
+      ovDhRefs.key = key;
+      clear(ovDhRefs.body);
+      if (hasAgg) {
+        var agg = el('div', 'dh-agg');
+        agg.appendChild(document.createTextNode('Readings not established: ' + d2.aggregate + '.'));
+        ovDhRefs.body.appendChild(agg);
+      }
+      for (var i = 0; i < rows.length; i++) {
+        var row = el('div', 'dh-row');
+        appendClamped(row, rows[i]);
+        ovDhRefs.body.appendChild(row);
+      }
+      if (d2.noncritical.length > rows.length) {
+        ovDhRefs.body.appendChild(el('div', 'dh-row',
+          (d2.noncritical.length - rows.length) + ' further source warnings — see Data Health.'));
+      }
+    }
+  }
+
+  /* ---------------- overview pair: observed workers / native capacity -------
+     Worker activity lists each project's own declared worker reading and
+     nothing else — no global worker total is invented, because declared rows
+     from different projects do not add up to a population anyone measured.
+     Capacity shows at most two native windows per project source, each with
+     its own reading and freshness; a stale or unknown reading is marked not
+     authoritative, and the full list stays one click away in the Capacity
+     view. Windows are never summed across authorities. */
+  function renderOverviewPanels() {
+    if (ui.ovWorkers) {
+      clear(ui.ovWorkers);
+      if (!current) {
+        ui.ovWorkers.appendChild(el('div', 'prow'));
+        ui.ovWorkers.firstChild.appendChild(el('span', 'pval quiet', 'waiting for the first snapshot'));
+      } else if (!current.projects.length) {
+        var pr0 = el('div', 'prow');
+        pr0.appendChild(el('span', 'pval quiet', 'no project entries in this snapshot'));
+        ui.ovWorkers.appendChild(pr0);
+      } else {
+        for (var i = 0; i < current.projects.length; i++) {
+          var p = current.projects[i];
+          var row = el('div', 'prow');
+          row.appendChild(el('span', 'pname', p.name));
+          var val = el('span', 'pval');
+          var wk = p.workers;
+          if (!wk || wk.availability === 'UNAVAILABLE') {
+            val.className = 'pval quiet';
+            val.appendChild(document.createTextNode('no declared worker reading'));
+          } else {
+            var wsum = workersSummary(wk);
+            val.appendChild(document.createTextNode(wsum
+              ? wsum : (plural(wk.rows.length, 'readable row') + ' — totals unknown')));
+          }
+          var sub = el('span', 'sub');
+          sub.appendChild(document.createTextNode(' · source ' + p.freshness.toLowerCase()));
+          val.appendChild(sub);
+          row.appendChild(val);
+          ui.ovWorkers.appendChild(row);
+        }
+      }
+    }
+    if (!ui.ovCapList) return;
+    clear(ui.ovCapList);
+    if (!current) {
+      ui.ovCapList.appendChild(el('div', 'prow'));
+      ui.ovCapList.firstChild.appendChild(el('span', 'pval quiet', 'waiting for the first snapshot'));
+      return;
+    }
+    var any = false;
+    for (var j = 0; j < current.projects.length; j++) {
+      var pj = current.projects[j];
+      if (!pj.resources.length) continue;
+      any = true;
+      var maxRows = Math.min(pj.resources.length, 2);   /* at most two native windows per source */
+      for (var w = 0; w < maxRows; w++) {
+        var v = pj.resources[w];
+        var rrow = el('div', 'prow');
+        rrow.appendChild(el('span', 'pname', w === 0 ? pj.name : '·'));
+        var rval = el('span', 'pval');
+        if (!(v && typeof v === 'object' && !Array.isArray(v))) {
+          rval.className = 'pval quiet';
+          rval.appendChild(document.createTextNode('unreadable window entry'));
+          rrow.appendChild(rval);
+          ui.ovCapList.appendChild(rrow);
+          continue;
+        }
+        var wname = (typeof v.window_name === 'string' && v.window_name.trim())
+          ? clampText(v.window_name, 64).text
+          : ((typeof v.pool_id === 'string' && v.pool_id.trim()) ? clampText(v.pool_id, 64).text : 'unnamed window');
+        var pct = resourcePercent(v);
+        var rem = finiteNumber(v.remaining);
+        var head = wname + ' · ';
+        if (pct != null) head += fmtQty(pct) + '% left';
+        else if (rem != null) head += fmtQty(rem)
+          + (typeof v.unit === 'string' && v.unit ? ' ' + v.unit : '') + ' left';
+        else { head = wname + ' · remaining unknown'; rval.className = 'pval quiet'; }
+        rval.appendChild(document.createTextNode(head));
+        var bits = [];
+        if (typeof v.observed_at === 'string' && v.observed_at) {
+          bits.push('observed ' + (fmtDateTime(v.observed_at) || v.observed_at));
+        }
+        var wfresh = (typeof v.freshness === 'string' && v.freshness.trim()) ? v.freshness : null;
+        if (wfresh === 'FRESH') bits.push('fresh');
+        else if (wfresh) bits.push(wfresh.toLowerCase() + ' — not authoritative');
+        if (bits.length) {
+          var wsub = el('span', 'sub');
+          wsub.appendChild(document.createTextNode(' · ' + bits.join(' · ')));
+          rval.appendChild(wsub);
+        }
+        rrow.appendChild(rval);
+        ui.ovCapList.appendChild(rrow);
+      }
+      if (pj.resources.length > maxRows) {
+        var orow = el('div', 'prow');
+        var oval = el('span', 'pval quiet');
+        oval.appendChild(document.createTextNode((pj.resources.length - maxRows)
+          + ' more window' + (pj.resources.length - maxRows === 1 ? '' : 's')
+          + ' declared — see the Capacity view'));
+        orow.appendChild(oval);
+        ui.ovCapList.appendChild(orow);
+      }
+    }
+    if (!any) {
+      var erow = el('div', 'prow');
+      erow.appendChild(el('span', 'pval quiet',
+        'no native resource windows declared in this snapshot'));
+      ui.ovCapList.appendChild(erow);
+    }
+  }
+
+  /* ---------------- project card + its verification view ---------------- */
+
+  /* One builder for every ring on the page: a plain DIV painted by an inline
+     conic-gradient from progressRing's safe percentage, decorative
+     (aria-hidden) because the native progress bar beside it carries the
+     accessible reading. No SVG, canvas or image markup, and no untrusted
+     string ever enters the paint. */
+  function ringEl(def) {
+    var ring = el('div', 'proring');
+    ring.setAttribute('aria-hidden', 'true');
+    ring.style.background = def.gradient;
+    ring.appendChild(el('span', 'proring-pct', def.pct + '%'));
+    return ring;
+  }
+
+  function buildCard(p) {
+    var root = el('section', 'card');
+    root.setAttribute('aria-label', p.name);
+    var refs = {};
+
+    var top = el('div', 'cardrow');
+    refs.state = el('span', 'badge', p.state);
+    top.appendChild(refs.state);
+    refs.fresh = el('span', 'badge', '');
+    top.appendChild(refs.fresh);
+    refs.tier = el('span', 'badge tier', p.tier);
+    top.appendChild(refs.tier);
+    root.appendChild(top);
+
+    refs.name = el('h3', null, p.name);
+    root.appendChild(refs.name);
+    refs.pid = el('div', 'pid', p.id);
+    root.appendChild(refs.pid);
+    refs.cap = el('div', 'cap');
+    root.appendChild(refs.cap);
+
+    refs.progress = el('div', 'progress');
+    root.appendChild(refs.progress);
+
+    refs.meta = el('div', 'meta');
+    root.appendChild(refs.meta);
+
+    refs.work = el('div', 'work');
+    root.appendChild(refs.work);
+
+    refs.blockers = el('div', 'blockers');
+    root.appendChild(refs.blockers);
+
+    /* One details per card: the Project Verification view. It is the card's
+       only disclosure, so its open state and focus survive snapshot updates by
+       node reuse, and it is keyboard-operable as a native summary. The summary
+       stays the FIRST child (the native control); the ONE wrapper after it
+       groups the six existing sections into the reference's paired panels.
+       Both are built here, once per card: renders only ever repaint INSIDE the
+       section nodes, so the wrapper's identity — and every section's — is as
+       stable as the card's own. */
+    var det = el('details', 'more');
+    det.id = verificationAnchor(p.id);
+    var sum = el('summary');
+    sum.appendChild(document.createTextNode('Project verification'));
+    var hint = el('span', 'sum-hint', 'state · tasks · checks · evidence · capacity');
+    sum.appendChild(hint);
+    det.appendChild(sum);
+    refs.summary = sum;
+
+    var vgrid = el('div', 'vgrid');
+    det.appendChild(vgrid);
+    refs.vgrid = vgrid;
+
+    refs.vstate = el('div', 'vsec vstate-sec');
+    vgrid.appendChild(refs.vstate);
+    refs.vnext = el('div', 'vsec vnext-sec');
+    vgrid.appendChild(refs.vnext);
+    refs.vflight = el('div', 'vsec vflight-sec');
+    vgrid.appendChild(refs.vflight);
+    refs.vchecks = el('div', 'vsec vchecks-sec');
+    vgrid.appendChild(refs.vchecks);
+    refs.resources = el('div', 'vsec ressec');
+    vgrid.appendChild(refs.resources);
+    refs.warnings = el('div', 'vsec vwarn-sec');
+    vgrid.appendChild(refs.warnings);
+
+    root.appendChild(det);
+    refs.details = det;
+    return { root: root, refs: refs, p: null };
+  }
+
+  function updateCard(entry, p) {
+    var r = entry.refs;
+    entry.p = p;
+    r.state.textContent = prettifyToken(p.state);
+    r.state.className = 'badge ' + stateClass(p.state);
+    r.state.title = 'Derived state token: ' + p.state;
+    r.fresh.textContent = p.freshness === 'UNKNOWN' ? 'source age unknown'
+      : 'source ' + p.freshness.toLowerCase();
+    r.fresh.className = 'badge' + (p.freshness === 'STALE' ? ' s-waiting' : (p.freshness === 'FRESH' ? ' s-live' : ''));
+    r.fresh.title = p.sourceUpdatedAt ? ('source updated ' + (fmtDateTime(p.sourceUpdatedAt) || p.sourceUpdatedAt)) : 'no declared source timestamp';
+    r.tier.textContent = p.tier + ' tier';
+    r.name.textContent = p.name;
+    r.pid.textContent = p.id;
+    /* Capability appears when declared; absence is explained once, in Data
+       Health — never as a repeated per-card placeholder. */
+    clear(r.cap);
+    if (p.capability) {
+      r.cap.appendChild(document.createTextNode('Capability: '));
+      appendClamped(r.cap, p.capability.text);
+    }
+
+    /* Progress: a ring and a bar only when a real denominator is established.
+       The ring is the same reading as the bar (progressRing over the same
+       counts); an unestablished reading keeps its honest neutral sentence and
+       draws no graphic at all — never a fabricated 0% figure. */
+    clear(r.progress);
+    if (p.progress) {
+      var bar = el('progress', 'prog');
+      bar.max = String(p.progress.required); bar.value = String(p.progress.completed);
+      bar.setAttribute('aria-label', p.name + ' progress: ' + p.progress.completed + ' of ' + p.progress.required + (p.progress.label ? ' ' + p.progress.label : '') + ' complete');
+      var row = el('div', 'row');
+      row.appendChild(el('span', 'lbl', 'Progress'));
+      row.appendChild(el('span', 'counts', p.progress.completed + ' / ' + p.progress.required));
+      if (p.progress.label) row.appendChild(el('span', 'plabel', p.progress.label));
+      row.appendChild(el('span', 'pct', progressPercent(p.progress) + '% of required'));
+      var head = el('div', 'prg-head');
+      var def = progressRing(p.progress);
+      if (def) head.appendChild(ringEl(def));
+      head.appendChild(row);
+      r.progress.appendChild(head);
+      r.progress.appendChild(bar);
+    } else {
+      r.progress.appendChild(el('div', 'prognote', 'progress not established from counts'));
+    }
+
+    /* meta: ETA (trustworthy only), next action, elapsed (only with a real start) */
+    clear(r.meta);
+    var e1 = el('span'); e1.appendChild(el('span', 'k', 'ETA'));
+    if (p.eta) { appendClamped(e1, (fmtDateTime(p.eta.at) || p.eta.at) + ' — ' + p.eta.basis.text); }
+    else e1.appendChild(el('span', 'unavail', 'Unavailable'));
+    r.meta.appendChild(e1);
+    if (p.nextAction) {
+      var e0 = el('span'); e0.appendChild(el('span', 'k', 'Next'));
+      appendClamped(e0, p.nextAction.text);
+      r.meta.appendChild(e0);
+    }
+    if (p.elapsedSeconds != null) {
+      var e2 = el('span'); e2.appendChild(el('span', 'k', 'Elapsed'));
+      /* ticks locally from the received basis (see rebuildTicks/tickNow) */
+      var eSpan = el('span', 'elapsed', fmtDuration(p.elapsedSeconds));
+      e2.appendChild(eSpan);
+      r.meta.appendChild(e2);
+      r.elapsed = eSpan;
+    } else {
+      r.elapsed = null;
+    }
+
+    /* Work counts: known chips only. Unknown is one bounded note, never four
+       repeated unknown chips, and never a zero. */
+    clear(r.work);
+    var anyUnknown = false;
+    for (var w = 0; w < WORK_KEYS.length; w++) if (p.work[WORK_KEYS[w]] == null) anyUnknown = true;
+    for (var w2 = 0; w2 < WORK_KEYS.length; w2++) {
+      var key = WORK_KEYS[w2];
+      if (p.work[key] == null) continue;
+      var chip = el('span', 'wc');
+      chip.appendChild(el('span', 'k', key + ' '));
+      chip.appendChild(document.createTextNode(String(p.work[key])));
+      if (key === 'blocked' && p.work[key] > 0) chip.className = 'wc blocked-nonzero';
+      r.work.appendChild(chip);
+    }
+    if (anyUnknown) {
+      var unk = el('span', 'wc partial', 'counts partial');
+      unk.title = 'some work counts have no valid reading; unknown is not zero — see Data health';
+      r.work.appendChild(unk);
+    }
+
+    /* blockers on card face: up to 2, plus overflow note */
+    clear(r.blockers);
+    if (p.blockers.length) {
+      var bl = el('div', 'cardrow');
+      bl.appendChild(el('span', 'lbl', p.blockers.length === 1 ? '1 blocker' : p.blockers.length + ' blockers'));
+      r.blockers.appendChild(bl);
+      for (var b = 0; b < Math.min(p.blockers.length, 2); b++) {
+        var item = el('div', 'item'); appendClamped(item, scalarText(p.blockers[b], 'blocker'));
+        r.blockers.appendChild(item);
+      }
+      if (p.blockers.length > 2) r.blockers.appendChild(el('div', 'none-declared', '+' + (p.blockers.length - 2) + ' more in the verification view'));
+    }
+
+    /* ---- the verification view: rebuilt inside stable containers ---- */
+    clear(r.vstate);
+    r.vstate.appendChild(el('span', 'lbl', 'Project state'));
+    /* the reference's wide state panel: the declared token beside the same
+       count-gated ring; no ring when the reading is not established */
+    var vhead = el('div', 'vstate-head');
+    vhead.appendChild(el('div', 'vstate', p.state));
+    var vdef = progressRing(p.progress);
+    if (vdef) vhead.appendChild(ringEl(vdef));
+    r.vstate.appendChild(vhead);
+    /* the reference's compact segmented state strip: the composition of THIS
+       project's declared work counts. It describes the declared counts only —
+       never whole-release progress — and one unknown count refuses the whole
+       strip rather than painting a partial share */
+    var vstage = el('div', 'vstage');
+    var workKnown = true;
+    for (var wk = 0; wk < WORK_KEYS.length; wk++) if (p.work[WORK_KEYS[wk]] == null) workKnown = false;
+    /* the exact COMBINED total of this project's declared counts is
+       established independently of the bar: every component may be an exact
+       safe count while the sum of all of them leaves the safe range. Such a
+       total is UNSAFE — distinct from a missing reading and from a genuine
+       zero — and once addCounts has returned null it stays null, so an
+       unsafe total can never re-enter known arithmetic or be called zero */
+    var vworkTotal = null;
+    if (workKnown) {
+      vworkTotal = 0;
+      for (var vw = 0; vw < WORK_KEYS.length; vw++) vworkTotal = addCounts(vworkTotal, p.work[WORK_KEYS[vw]]);
+    }
+    var vworkUnsafe = workKnown && vworkTotal == null;
+    var vworkDef = (workKnown && !vworkUnsafe)
+      ? compositionBar([
+          { n: p.work.active, cls: 'cb-a' }, { n: p.work.queued, cls: 'cb-q' },
+          { n: p.work.blocked, cls: 'cb-x' }, { n: p.work.completed, cls: 'cb-b' }
+        ]) : null;
+    if (vworkDef) {
+      vstage.appendChild(compBarEl(vworkDef));
+      vstage.appendChild(legendEl([['active', p.work.active], ['queued', p.work.queued],
+                                   ['blocked', p.work.blocked], ['completed', p.work.completed]]));
+      vstage.appendChild(el('div', 'vsumnote',
+        'declared work counts for this project — not release completion'));
+    } else if (workKnown && vworkTotal === 0) {
+      /* every count is declared and the exact combined total is zero: a
+         genuine ESTABLISHED ZERO for this project, stated as the zero counts
+         it is — never as unknown, incomplete or unavailable — and no
+         percentage or composition is drawn over a zero denominator */
+      var vzeroBits = [];
+      for (var vz = 0; vz < WORK_KEYS.length; vz++) vzeroBits.push(WORK_KEYS[vz] + ' ' + p.work[WORK_KEYS[vz]]);
+      vstage.appendChild(el('div', 'vsumnote',
+        'this project declares zero work — an established zero ('
+        + vzeroBits.join(' · ') + '); no percentage over a zero denominator'));
+    } else if (vworkUnsafe) {
+      vstage.appendChild(el('div', 'vsumnote',
+        'the declared work total for this project exceeds the exact safe-integer count range — composition withheld, the combined total is not exact'));
+    } else {
+      vstage.appendChild(el('div', 'vsumnote',
+        'declared work counts incomplete — composition withheld, unknown is not zero'));
+    }
+    r.vstate.appendChild(vstage);
+    if (p.progress) {
+      var prow = el('div', 'rmeta');
+      prow.appendChild(document.createTextNode('Progress ' + p.progress.completed + ' of ' + p.progress.required
+        + (p.progress.label ? ' (' + p.progress.label + ')' : '') + ' — ' + progressPercent(p.progress) + '% of the required count.'));
+      r.vstate.appendChild(prow);
+    } else {
+      var un = el('div', 'unavail');
+      un.appendChild(el('span', 'marker', 'unavailable'));
+      un.appendChild(document.createTextNode('No established count-based progress (never inferred from prose or percentages).'));
+      r.vstate.appendChild(un);
+    }
+    /* the technical reading basis — token, reason, ETA — collapses by default:
+    it stays one native disclosure away, and every unavailable variant says
+    unavailable instead of disappearing */
+    var vbasis = el('details', 'tech');
+    var vbsum = el('summary', null, 'Reading basis (as declared)');
+    vbasis.appendChild(vbsum);
+    var vbbody = el('div', 'techbody');
+    var vr = el('div', 'techrow');
+    vr.appendChild(document.createTextNode('Token ' + p.state + '. '));
+    if (p.stateReason) appendClamped(vr, p.stateReason.text);
+    else vr.appendChild(document.createTextNode('Reason unavailable.'));
+    vbbody.appendChild(vr);
+    if (p.eta) {
+      var er = el('div', 'techrow');
+      er.appendChild(document.createTextNode('ETA ' + (fmtDateTime(p.eta.at) || p.eta.at) + ' — basis: '));
+      appendClamped(er, p.eta.basis.text);
+      vbbody.appendChild(er);
+    } else {
+      vbbody.appendChild(el('div', 'techrow',
+        'ETA unavailable — no timezone-bearing moment and documented basis was established.'));
+    }
+    vbasis.appendChild(vbbody);
+    r.vstate.appendChild(vbasis);
+
+    clear(r.vnext);
+    r.vnext.appendChild(el('span', 'lbl', 'Next authorised action'));
+    if (p.nextAction) {
+      var na = el('div', 'rtext'); appendClamped(na, p.nextAction.text);
+      r.vnext.appendChild(na);
+    } else {
+      r.vnext.appendChild(el('div', 'none-declared', 'None declared in the record — absence is not permission.'));
+    }
+    if (p.blockers.length) {
+      r.vnext.appendChild(subSection('Blockers (declared)', p.blockers, function (v) {
+        var row = rowShell(); appendClamped(row._line1, scalarText(v, 'blocker')); return row;
+      }));
+    }
+
+    clear(r.vflight);
+    r.vflight.appendChild(el('span', 'lbl', 'Work in flight'));
+    var flightHead = el('div', 'rmeta');
+    flightHead.appendChild(document.createTextNode(
+      'Tasks and workers as declared by the project’s own record; neither is inferred from tier or prose.'));
+    r.vflight.appendChild(flightHead);
+    /* compact status grouping of the declared tasks: exact counts only where
+       they are derivable (every declared row shown, every status readable),
+       tokens verbatim — a declared status token is never re-labelled as
+       passed, failed, reviewed or verified */
+    var tgroups = statusGroups(p.tasks);
+    if (tgroups) {
+      var tstat = el('div', 'tstat');
+      var tkeys = Object.keys(tgroups.counts).sort();
+      for (var tg = 0; tg < tkeys.length; tg++) {
+        var chipT = el('span', 'wc');
+        chipT.appendChild(el('span', 'k', tkeys[tg] + ' '));
+        chipT.appendChild(document.createTextNode(String(tgroups.counts[tkeys[tg]])));
+        tstat.appendChild(chipT);
+      }
+      if (tgroups.unstated) tstat.appendChild(el('span', 'wc partial',
+        tgroups.unstated + ' without a readable status'));
+      r.vflight.appendChild(tstat);
+      r.vflight.appendChild(el('div', 'vsumnote',
+        'declared task statuses over ' + plural(tgroups.total, 'shown row')
+        + ' — status tokens verbatim, never re-labelled'));
+    } else if (p.tasks.length) {
+      r.vflight.appendChild(el('div', 'vsumnote',
+        'task status counts not derived — more declared rows than are shown, so no complete grouping is stated'));
+    }
+    r.vflight.appendChild(subSection('Tasks & dependencies', p.tasks, function (t) {
+      var row = rowShell();
+      if (t && typeof t === 'object') {
+        if (t.id != null) row._line1.appendChild(el('span', 'rid', String(t.id)));
+        if (t.title != null) { var tt = el('span', 'rtext', ''); appendClamped(tt, String(t.title)); row._line1.appendChild(tt); }
+        if (t.status != null) row._line1.appendChild(el('span', 'badge', String(t.status)));
+        if (t.dependency != null) {
+          var dep = el('div', 'rmeta'); dep.appendChild(document.createTextNode('depends on '));
+          appendClamped(dep, String(t.dependency));
+          row.appendChild(dep);
+        }
+      } else row._line1.appendChild(el('span', 'rtext', '(unreadable task entry)'));
+      return row;
+    }));
+    var workerAgeTicks = [], workerElapsedTicks = [];
+    var workersHost = el('div');
+    r.vflight.appendChild(workersHost);
+    clear(workersHost);
+    workersHost.appendChild(workersSection(p.workers, workerAgeTicks, workerElapsedTicks));
+    entry.workerAge = workerAgeTicks;
+    entry.workerElapsed = workerElapsedTicks;
+
+    clear(r.vchecks);
+    r.vchecks.appendChild(el('span', 'lbl', 'Independent checks (declared evidence)'));
+    /* checks/evidence summary: exact counts only where derivable — the number
+       of declared evidence rows, and a verbatim status distribution when every
+       declared row carries a readable status. An arbitrary evidence row is
+       NEVER counted as a passed test or a passed review: only tokens the
+       record itself declares are shown, verbatim */
+    var evSummary = el('div', 'rmeta');
+    evSummary.appendChild(document.createTextNode(
+      plural(p.verification.length, 'declared evidence row')
+      + ' · source ' + p.freshness.toLowerCase()
+      + ' (validity of this record, not of the checks)'));
+    r.vchecks.appendChild(evSummary);
+    var evGroups = statusGroups(p.verification);
+    if (evGroups) {
+      var evStat = el('div', 'tstat');
+      var evKeys = Object.keys(evGroups.counts).sort();
+      for (var eg = 0; eg < evKeys.length; eg++) {
+        var chipE = el('span', 'wc');
+        chipE.appendChild(el('span', 'k', evKeys[eg] + ' '));
+        chipE.appendChild(document.createTextNode(String(evGroups.counts[evKeys[eg]])));
+        evStat.appendChild(chipE);
+      }
+      if (evGroups.unstated) evStat.appendChild(el('span', 'wc partial',
+        evGroups.unstated + ' without a readable status'));
+      r.vchecks.appendChild(evStat);
+      r.vchecks.appendChild(el('div', 'vsumnote',
+        'declared statuses verbatim — never read as passed tests or reviews'));
+    }
+    r.vchecks.appendChild(subSection('Test & review evidence', p.verification, function (v) { return genericScalarRow(v, 'verification'); }));
+    var evHost = el('div');
+    r.vchecks.appendChild(evHost);
+    clear(evHost);
+    evHost.appendChild(subSection('Events (declared, timestamped)', p.events, function (ev) {
+      var row = rowShell();
+      if (ev && typeof ev === 'object') {
+        if (ev.at != null) row._line1.appendChild(el('span', 'rid', fmtDateTime(ev.at) || String(ev.at)));
+        if (ev.kind != null) row._line1.appendChild(el('span', 'badge', String(ev.kind)));
+        if (ev.text != null) { var tx = el('div', 'rtext', ''); appendClamped(tx, String(ev.text)); row.appendChild(tx); }
+      } else if (typeof ev === 'string') { appendClamped(row._line1, ev); }
+      else row._line1.appendChild(el('span', 'rtext', '(unreadable event entry)'));
+      return row;
+    }));
+
+    clear(r.resources);
+    r.resources.appendChild(el('span', 'lbl', 'Capacity (windows as declared)'));
+    r.resources.appendChild(subSection('Resource windows', p.resources, function (v) { return resourceRow(v); }));
+
+    clear(r.warnings);
+    r.warnings.appendChild(el('span', 'lbl', 'Data health (this project)'));
+    var wHost = el('div');
+    r.warnings.appendChild(wHost);
+    clear(wHost);
+    if (p.warnings.length) {
+      for (var i = 0; i < Math.min(p.warnings.length, LIMITS.rows); i++) {
+        var wr = el('div', 'warnitem'); appendClamped(wr, scalarText(p.warnings[i], 'warning'));
+        wHost.appendChild(wr);
+      }
+      if (p.warnings.length > LIMITS.rows) {
+        wHost.appendChild(el('div', 'none-declared', p.warnings.length - LIMITS.rows + ' more warnings not shown.'));
+      }
+    } else {
+      wHost.appendChild(el('div', 'none-declared', 'No project warnings declared.'));
+    }
+    r.warnings.style.display = '';
+
+    entry.root.className = 'card' + (p.freshness === 'STALE' ? ' stale-src' : '');
+  }
+
+  /* ---------------- snapshot render & reconciliation ---------------- */
+
+  /* The card whose subtree currently holds document focus, if any. Only the
+     live parent chain is walked: in a real browser activeElement is <body>
+     when nothing is focused, and the body is inside no card. */
+  function focusedCardRoot() {
+    var a = document.activeElement;
+    if (!a) return null;
+    var hit = null;
+    cards.forEach(function (entry) {
+      if (hit) return;
+      for (var p = a; p != null; p = p.parentNode) {
+        if (p === entry.root) { hit = entry.root; return; }
+      }
+    });
+    return hit;
+  }
+
+  /* Reconcile the DOM order of #cards with the snapshot order with a bounded
+     set of necessary moves — and never a move of the card that holds keyboard focus.
+
+     appendChild(node) on an attached node is remove-then-insert: the node
+     leaves the document, focus fixup strips focus from a focused element
+     inside it, and re-inserting the very same node does not hand focus back
+     (details open state survives; focus does not). The old blanket re-append
+     therefore destroyed a focused Project verification summary on EVERY
+     snapshot, order change or not. So: when the live child sequence already
+     matches the snapshot order nothing is touched at all; when the order
+     genuinely changes, a card already sitting immediately before its correct
+     successor is left alone, and the FOCUSED card is pinned — never appended,
+     never inserted — while the other, unfocused cards are moved around it
+     (the reference child of insertBefore never leaves the tree, so a focused
+     card used as the anchor of a move keeps its position and its focus).
+     Correctness does not depend on luck: children of #cards are exactly the
+     live card roots, and after the pass every card except the pinned one is
+     immediately before its snapshot successor with the last card last, which
+     admits exactly one arrangement — the snapshot order. A project that
+     disappears still has its card removed above, and focus goes with it,
+     honestly. */
+  function reconcileCardOrder() {
+    var n = order.length;
+    var kids = ui.cards.childNodes;
+    var seq = [];
+    var same = kids.length === n;
+    for (var i = 0; i < n; i++) {
+      var root = cards.get(order[i]).root;
+      seq.push(root);
+      if (same && kids[i] !== root) same = false;
+    }
+    if (same) return; /* unchanged order: not one node is disturbed */
+    var pinned = focusedCardRoot();
+    var ref = null;
+    for (var k = n - 1; k >= 0; k--) {
+      var node = seq[k];
+      if (node === pinned) { ref = node; continue; }
+      if (node.nextSibling !== ref) ui.cards.insertBefore(node, ref);
+      ref = node;
+    }
+  }
+
+  /* ---------------- persistent navigation: six implemented destinations -------
+     Every destination below is a real view over the same validated snapshot;
+     there is deliberately no Settings, Release or Approval entry — this page
+     is a read-only projection and holds none of those authorities. Views are
+     swapped by hiding, so every view's nodes (and any focus inside them) keep
+     their identity across navigation; nothing is rebuilt to change section. */
+  var NAV_VIEWS = [
+    { key: 'overview',   viewId: 'view-overview',   btnId: 'nav-overview',   headId: 'h-overview',   title: 'Overview' },
+    { key: 'projects',   viewId: 'view-projects',   btnId: 'nav-projects',   headId: 'h-projects',   title: 'Projects' },
+    { key: 'verify',     viewId: 'view-verify',     btnId: 'nav-verify',     headId: 'h-verify',     title: 'Verification' },
+    { key: 'activity',   viewId: 'view-activity',   btnId: 'nav-activity',   headId: 'h-activity',   title: 'Activity' },
+    { key: 'capacity',   viewId: 'view-capacity',   btnId: 'nav-capacity',   headId: 'h-capacity',   title: 'Capacity' },
+    { key: 'datahealth', viewId: 'view-datahealth', btnId: 'nav-datahealth', headId: 'h-datahealth', title: 'Data Health' }
+  ];
+  var navNodes = [];
+  for (var ni = 0; ni < NAV_VIEWS.length; ni++) {
+    var nvdef = NAV_VIEWS[ni];
+    navNodes.push({
+      key: nvdef.key, title: nvdef.title,
+      view: document.getElementById(nvdef.viewId),
+      btn: document.getElementById(nvdef.btnId),
+      head: document.getElementById(nvdef.headId)
+    });
+  }
+  /* the shell is progressive: without the rail nodes (or before they exist)
+     every renderer below still runs exactly as before, all views visible */
+  var navWired = navNodes.length > 0 && navNodes.every(function (n) { return !!(n.view && n.btn); });
+  var navCurrent = null;
+  var navReducedMotion = false;
+  try {
+    navReducedMotion = (typeof window.matchMedia === 'function')
+      && !!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (e) { navReducedMotion = false; }
+
+  function navTo(key, opts) {
+    if (!navWired) return;
+    opts = opts || {};
+    var target = null;
+    for (var i = 0; i < navNodes.length; i++) if (navNodes[i].key === key) target = navNodes[i];
+    if (!target) return;
+    /* leaving the focused workspace by any route returns the project's own
+       disclosure to its card (closed — deliberate explicit-navigation
+       decision, see restoreVerification), so the Projects list is never left
+       incomplete and never keeps a silently-expanded stale row */
+    if (navCurrent === 'verify' && key !== 'verify') restoreVerification();
+    if (key === 'verify' && !verificationEntry()) renderVerifyEmpty();
+    for (var j = 0; j < navNodes.length; j++) {
+      var n = navNodes[j];
+      var on = n === target;
+      n.view.hidden = !on;
+      n.btn.setAttribute('aria-current', on ? 'page' : 'false');
+      n.btn.className = 'railbtn' + (on ? ' on' : '');
+    }
+    navCurrent = key;
+    if (ui.viewTitle) ui.viewTitle.textContent = target.title;
+    if (ui.backOverview) ui.backOverview.hidden = (key === 'overview');
+    if (opts.focus !== false) {
+      /* keyboard-visible handoff: the destination heading receives focus so a
+       * keyboard user lands at the top of the view; scroll is suppressed when
+       * the viewer asked for reduced motion */
+      var h = target.head;
+      try {
+        if (h && typeof h.focus === 'function') h.focus(navReducedMotion ? { preventScroll: true } : undefined);
+      } catch (e) { /* focus must never break navigation */ }
+    }
+  }
+
+  /* ---------------- overview: scannable project rows (reused, like the cards) -------
+     One row per project, kept in a Map by id and repainted in place, so a row
+     button focused before a snapshot update keeps both its node and its focus.
+     Each row shows only established readings: the ring appears only for a real
+     count-based progress; the segmented stage bar only when all four work
+     counts are declared; anything else stays an explicit unavailable note. */
+  var ovRows = new Map();   /* id -> {root, refs, p}; Map because ids are untrusted */
+  function buildOvRow(p) {
+    var root = el('div', 'ovrow');
+    var refs = {};
+    var nameHost = el('div', 'ovname');
+    refs.name = el('span', null, p.name);
+    nameHost.appendChild(refs.name);
+    refs.pid = el('div', 'pid', p.id);
+    nameHost.appendChild(refs.pid);
+    root.appendChild(nameHost);
+    var st = el('div', 'ovst');
+    refs.state = el('span', 'badge', p.state);
+    st.appendChild(refs.state);
+    refs.fresh = el('span', 'badge', '');
+    st.appendChild(refs.fresh);
+    root.appendChild(st);
+    refs.prog = el('div', 'ovprog');
+    root.appendChild(refs.prog);
+    refs.meta = el('div', 'ovmeta');
+    root.appendChild(refs.meta);
+    /* ONE button per row for the page's lifetime; the listener reads the
+       CURRENT id from module state at click time, never a stale closure */
+    var btn = el('button', 'ovbtn', 'Open verification');
+    btn.type = 'button';
+    var btnId = p.id;
+    btn.addEventListener('click', function () { openVerification(btnId); });
+    refs.btn = btn;
+    root.appendChild(btn);
+    return { root: root, refs: refs, p: null };
+  }
+  function updateOvRow(entry, p) {
+    var r = entry.refs;
+    entry.p = p;
+    r.name.textContent = p.name;
+    r.pid.textContent = p.id;
+    r.state.textContent = prettifyToken(p.state);
+    r.state.className = 'badge ' + stateClass(p.state);
+    r.state.title = 'Derived state token: ' + p.state;
+    r.fresh.textContent = p.freshness === 'UNKNOWN' ? 'source age unknown' : 'source ' + p.freshness.toLowerCase();
+    r.fresh.className = 'badge' + (p.freshness === 'STALE' ? ' s-waiting' : (p.freshness === 'FRESH' ? ' s-live' : ' s-unknown'));
+    clear(r.prog);
+    var def = progressRing(p.progress);
+    if (def) {
+      r.prog.appendChild(ringEl(def));
+      r.prog.appendChild(el('span', 'counts', p.progress.completed + ' / ' + p.progress.required));
+    } else {
+      var un = el('span', 'unavail', 'progress not established from counts');
+      un.title = 'never inferred from prose, percentages or tiers';
+      r.prog.appendChild(un);
+    }
+    /* the declared scope of the count sits beside it on one quiet wrapping
+       line: the validated source label verbatim (already clamped to its bound
+       by validation, so the text IS the full retained source and the title
+       repeats it for any clamp that ever appears); with no declared label the
+       concise fallback invents no unit, stage, percentage or zero — and the
+       line never claims whole-release completion */
+    var scopeTxt = (p.progress && p.progress.label) ? p.progress.label : 'Declared project counts';
+    var scopeEl = el('span', 'ovscope', scopeTxt);
+    scopeEl.title = scopeTxt;
+    r.prog.appendChild(scopeEl);
+    /* segmented stage bar: only when every work count is declared; the legend
+       carries the accessible reading, the segments are decorative paint over
+       the same declared counts */
+    var segHost = el('div');
+    var allKnown = true, totalWork = 0;
+    for (var w = 0; w < WORK_KEYS.length; w++) {
+      if (p.work[WORK_KEYS[w]] == null) { allKnown = false; break; }
+      totalWork += p.work[WORK_KEYS[w]];
+    }
+    if (allKnown && totalWork > 0) {
+      var seg = el('div', 'segbar');
+      seg.setAttribute('aria-hidden', 'true');
+      var segCls = { active: 'seg-a', queued: 'seg-q', blocked: 'seg-b', completed: 'seg-c' };
+      for (var s = 0; s < WORK_KEYS.length; s++) {
+        var k = WORK_KEYS[s];
+        var sp = el('span', segCls[k]);
+        sp.style.width = (Math.round(p.work[k] * 1000 / totalWork) / 10) + '%';
+        seg.appendChild(sp);
+      }
+      segHost.appendChild(seg);
+    }
+    var legendBits = [];
+    for (var l = 0; l < WORK_KEYS.length; l++) {
+      var kk = WORK_KEYS[l];
+      if (p.work[kk] != null) legendBits.push(kk + ' ' + p.work[kk]);
+    }
+    if (legendBits.length && allKnown && totalWork === 0) {
+      /* every count declared and all zero: an ESTABLISHED ZERO on the row —
+         the zero counts stay visible, the state is named, and no share is
+         painted over a zero denominator */
+      segHost.appendChild(el('div', null, legendBits.join(' · ')
+        + ' — an established zero, no declared work'));
+    } else if (legendBits.length) {
+      segHost.appendChild(el('div', null, legendBits.join(' · ')
+        + (allKnown ? '' : ' · some work counts unknown — not zero')));
+    } else {
+      segHost.appendChild(el('div', null, 'work counts not declared'));
+    }
+    r.prog.appendChild(segHost);
+
+    clear(r.meta);
+    var bits = [];
+    bits.push(el('b', null, p.tier + ' tier'));
+    bits[0].title = 'registry classification, not observed activity';
+    var wsum = workersSummary(p.workers);
+    r.meta.appendChild(bits[0]);
+    r.meta.appendChild(document.createTextNode(' · '));
+    if (wsum) r.meta.appendChild(document.createTextNode(wsum));
+    else r.meta.appendChild(document.createTextNode('no declared worker reading'));
+    if (p.blockers.length) {
+      r.meta.appendChild(document.createTextNode(' · '));
+      var bb = el('b', null, plural(p.blockers.length, 'blocker'));
+      r.meta.appendChild(bb);
+    }
+  }
+  function renderOverviewRows() {
+    if (!ui.ovRows || !current) return;
+    var seen = new Set();
+    for (var i = 0; i < order.length; i++) {
+      var id = order[i];
+      seen.add(id);
+      if (!ovRows.has(id)) {
+        var entry = buildOvRow(cards.get(id).p);
+        ovRows.set(id, entry);
+        ui.ovRows.appendChild(entry.root);
+      }
+      updateOvRow(ovRows.get(id), cards.get(id).p);
+    }
+    ovRows.forEach(function (entry, id) {
+      if (!seen.has(id)) {
+        if (entry.root.parentNode) entry.root.parentNode.removeChild(entry.root);
+        ovRows.delete(id);
+      }
+    });
+    /* keep the rows in snapshot order with the same bounded-move rule as the
+       cards: nothing is touched when the order already matches, and a row
+       that currently holds focus is pinned — never re-parented — so a
+       snapshot reorder cannot strip focus from a row's control */
+    var kids = ui.ovRows.childNodes, same = kids.length === order.length;
+    for (var q = 0; q < order.length && same; q++) {
+      if (kids[q] !== ovRows.get(order[q]).root) same = false;
+    }
+    if (!same) {
+      var act = document.activeElement, pinnedOv = null;
+      if (act) {
+        ovRows.forEach(function (entry) {
+          if (pinnedOv) return;
+          for (var a = act; a != null; a = a.parentNode) {
+            if (a === entry.root) { pinnedOv = entry.root; return; }
+          }
+        });
+      }
+      var ref = null;
+      for (var k = order.length - 1; k >= 0; k--) {
+        var node = ovRows.get(order[k]).root;
+        if (node === pinnedOv) { ref = node; continue; }
+        if (node.nextSibling !== ref) ui.ovRows.insertBefore(node, ref);
+        ref = node;
+      }
+    }
+  }
+
+  /* ---------------- activity: only declared, timestamped source events ------- */
+  function renderActivity() {
+    if (!ui.activityList) return;
+    clear(ui.activityList);
+    if (!current) return;
+    var shown = 0, totalDeclared = 0, exhausted = false;
+    for (var i = 0; i < current.projects.length && !exhausted; i++) {
+      var p = current.projects[i];
+      totalDeclared += p.events.length;
+      if (!p.events.length) continue;
+      var host = el('div', 'capgroup');
+      var head = el('div', 'caphead');
+      head.appendChild(el('h3', null, p.name));
+      var fb = el('span', freshClass(p.freshness), 'source ' + p.freshness.toLowerCase());
+      fb.title = p.sourceUpdatedAt ? ('source updated ' + (fmtDateTime(p.sourceUpdatedAt) || p.sourceUpdatedAt)) : 'no declared source timestamp';
+      head.appendChild(fb);
+      host.appendChild(head);
+      var rows = Math.min(p.events.length, LIMITS.rows - shown);
+      if (rows <= 0) { exhausted = true; break; }
+      for (var e = 0; e < rows; e++) {
+        var ev = p.events[e];
+        var row = rowShell();
+        if (ev && typeof ev === 'object') {
+          if (ev.at != null) row._line1.appendChild(el('span', 'rid', fmtDateTime(ev.at) || String(ev.at)));
+          if (ev.kind != null) row._line1.appendChild(el('span', 'badge', String(ev.kind)));
+          if (ev.text != null) { var tx = el('div', 'rtext', ''); appendClamped(tx, String(ev.text)); row.appendChild(tx); }
+        } else if (typeof ev === 'string') {
+          appendClamped(row._line1, ev);
+        } else {
+          row._line1.appendChild(el('span', 'rtext', '(unreadable event entry)'));
+        }
+        host.appendChild(row);
+        shown++;
+      }
+      if (p.events.length > rows) {
+        host.appendChild(el('div', 'none-declared', p.events.length - rows + ' further declared events not shown.'));
+        exhausted = true;
+      }
+      ui.activityList.appendChild(host);
+    }
+    if (totalDeclared === 0) {
+      /* honest absence: no declared events in this snapshot. Nothing is
+         synthesized from page visits, viewer time or test runs. */
+      ui.activityList.appendChild(el('div', 'none-declared',
+        'No timestamped events are declared by any project record in this snapshot. Activity appears here only when a source records it.'));
+    } else if (exhausted && shown < totalDeclared) {
+      ui.activityList.appendChild(el('div', 'none-declared',
+        (totalDeclared - shown) + ' further declared events not shown.'));
+    }
+  }
+
+  /* ---------------- capacity: native windows, per authority, never summed ------- */
+  function renderCapacity() {
+    if (!ui.capacityList) return;
+    clear(ui.capacityList);
+    if (!current) return;
+    for (var i = 0; i < current.projects.length; i++) {
+      var p = current.projects[i];
+      var host = el('div', 'capgroup');
+      var head = el('div', 'caphead');
+      head.appendChild(el('h3', null, p.name));
+      var fb = el('span', freshClass(p.freshness), 'source ' + p.freshness.toLowerCase());
+      fb.title = p.sourceUpdatedAt ? ('source updated ' + (fmtDateTime(p.sourceUpdatedAt) || p.sourceUpdatedAt)) : 'no declared source timestamp';
+      head.appendChild(fb);
+      var tier = el('span', 'rid', p.tier + ' tier · registry classification');
+      head.appendChild(tier);
+      host.appendChild(head);
+      if (p.resources.length) {
+        var rows = Math.min(p.resources.length, LIMITS.rows);
+        for (var r = 0; r < rows; r++) host.appendChild(resourceRow(p.resources[r]));
+        if (p.resources.length > rows) {
+          host.appendChild(el('div', 'none-declared', p.resources.length - rows + ' further declared windows not shown.'));
+        }
+      } else {
+        host.appendChild(el('div', 'none-declared',
+          'No resource windows declared for this project. Absence is not an unused or exhausted pool.'));
+      }
+      ui.capacityList.appendChild(host);
+    }
+  }
+
+  /* ---------------- data-health badge: visible from every view -------
+     A compact pointer into the Data Health view, so a critical refusal is never
+     hidden behind a section change. It reports counts only, and it is SOURCE
+     health — the live-connection indicator stays in the rail and the two are
+     never labelled the same way. */
+  function renderHealthBadge() {
+    if (!ui.healthBadge) return;
+    var crits = 0, warns = 0;
+    if (current) {
+      var dh = dataHealthReading(current.projects, current.warnings);
+      crits = dh.critical.length;
+      warns = dh.noncritical.length;
+    }
+    var dq = dataQualityNote ? 1 : 0;
+    if (!crits && !warns && !dq) {
+      ui.healthBadge.hidden = true;
+      ui.healthBadge.className = 'healthbadge';
+      ui.healthBadge.textContent = '';
+      return;
+    }
+    ui.healthBadge.hidden = false;
+    ui.healthBadge.className = 'healthbadge' + (crits || dq ? ' h-crit' : '');
+    var parts = [];
+    if (crits) parts.push(plural(crits, 'critical refusal'));
+    if (dq) parts.push('data quality note');
+    if (warns) parts.push(plural(warns, 'source warning'));
+    setNoticeText(ui.healthBadge, parts.join(' · ') + ' — Data Health');
+  }
+
+  function renderSnapshot() {
+    if (!current) return;
+    var seen = new Set();      /* prototype-safe: ids are untrusted data */
+    order = [];
+    for (var i = 0; i < current.projects.length; i++) {
+      var p = current.projects[i];
+      seen.add(p.id);
+      order.push(p.id);
+      if (!cards.has(p.id)) {
+        var entry = buildCard(p);
+        cards.set(p.id, entry);
+        ui.cards.appendChild(entry.root);
+      }
+      updateCard(cards.get(p.id), p);
+    }
+    cards.forEach(function (entry, id) {
+      if (!seen.has(id)) {
+        if (entry.root.parentNode) entry.root.parentNode.removeChild(entry.root);
+        cards.delete(id);
+      }
+    });
+    reconcileCardOrder();
+
+    /* the focused project's card leaving the snapshot is honest loss: the
+       workspace states it and clears the selection; nothing is invented and
+       no card is moved by the update itself */
+    if (verifyId && !cards.has(verifyId)) {
+      verifyId = null;
+      renderVerifyEmpty('The selected project left the snapshot; its verification view went with it. Open another project from Overview or Projects.');
+    } else if (verifyId) {
+      renderVerifyHead();   /* repaint the workspace head in place; the moved
+                               disclosure keeps its node, open state, focus */
+    }
+
+    rebuildStateOptions();
+    renderMissionState();
+    renderNextDecision();
+    renderVisualSummary();
+    renderTiles();
+    renderObsline();
+    renderBanners();
+    renderOverviewNotices();
+    renderOverviewRows();
+    renderOverviewPanels();
+    renderActivity();
+    renderCapacity();
+    renderHealthBadge();
+    renderFooter();
+    applyFilters();
+    rebuildTicks();
+    /* No unconditional panel wipe here: renderStatePanel (via applyFilters) owns
+       the no-projects / no-filter-match panel and hides it itself whenever the
+       snapshot populates the list. Wiping it after the fact erased the designed
+       empty-state panel on every snapshot render. */
+  }
+
+  function rebuildStateOptions() {
+    var present = new Set();   /* prototype-safe: state tokens are untrusted data */
+    for (var i = 0; i < current.projects.length; i++) present.add(current.projects[i].state);
+    var tokens = Array.from(present).sort();
+    var prev = ui.fState.value;
+    clear(ui.fState);
+    ui.fState.appendChild(new Option('All states', ''));
+    for (var t = 0; t < tokens.length; t++) {
+      var tok = tokens[t];
+      ui.fState.appendChild(new Option(prettifyToken(tok) + (tok === 'UNKNOWN' ? ' (unavailable state)' : ''), tok));
+    }
+    if (present.has('UNKNOWN')) ui.fState.appendChild(new Option('Only state unavailable', '__unknown__'));
+    /* restore selection if still meaningful; otherwise fall back to all states */
+    var still = false;
+    for (var o = 0; o < ui.fState.options.length; o++) if (ui.fState.options[o].value === prev) still = true;
+    ui.fState.value = still ? prev : '';
+  }
+
+  function applyFilters() {
+    if (!current) { ui.results.textContent = ''; return; }
+    var q = ui.q.value.trim().toLowerCase();
+    var st = ui.fState.value, tier = ui.fTier.value, fresh = ui.fFresh.value;
+    var shown = 0;
+    for (var i = 0; i < order.length; i++) {
+      var entry = cards.get(order[i]);
+      if (!entry) continue;
+      var keep = matchesFilter(entry.p, q, st, tier, fresh);
+      entry.root.hidden = !keep;
+      if (keep) shown++;
+    }
+    ui.results.textContent = 'Showing ' + shown + ' of ' + order.length + ' projects (snapshot order).';
+    renderStatePanel(shown);
+  }
+
+  function renderStatePanel(shown) {
+    clear(ui.panel);
+    ui.panel.style.display = '';
+    if (current && order.length === 0) {
+      var d1 = el('div', 'panel-msg');
+      d1.appendChild(el('h2', null, 'No projects in this snapshot'));
+      d1.appendChild(el('p', null, 'The connected dashboard server reported zero project entries. New projects need no record change to appear once their sources are observed.'));
+      ui.panel.appendChild(d1);
+      return;
+    }
+    if (current && shown === 0) {
+      var d2 = el('div', 'panel-msg');
+      d2.appendChild(el('h2', null, 'No projects match the current filters'));
+      d2.appendChild(el('p', null, 'Adjust search or the state, tier, and telemetry filters.'));
+      var btn = el('button', 'btn', 'Clear filters'); btn.type = 'button';
+      btn.addEventListener('click', resetFilters);
+      d2.appendChild(btn);
+      ui.panel.appendChild(d2);
+      return;
+    }
+    ui.panel.style.display = 'none';
+  }
+  function resetFilters() {
+    ui.q.value = ''; ui.fTier.value = ''; ui.fFresh.value = ''; ui.fState.value = '';
+    applyFilters();
+  }
+
+  function renderFooter() {
+    clear(ui.footer);
+    if (!current) return;
+    var a = el('span'); a.appendChild(document.createTextNode('Snapshot '));
+    a.appendChild(el('code', null, current.revision.length > 40 ? current.revision.slice(0, 40) + '…' : current.revision));
+    ui.footer.appendChild(a);
+    ui.footer.appendChild(el('span', null, 'Read-only projection of durable artifacts — not a scheduler or control authority.'));
+    ui.footer.appendChild(el('span', null, 'Registered tier is classification, not observed activity; live connection is transport, not source freshness.'));
+    ui.footer.appendChild(el('span', null, 'No charts or history are drawn beyond the samples the sources declare.'));
+    /* the verbose noncritical explanations moved out of the first viewport's
+       readings strip live here; every critical refusal still has its own
+       explicit banner above */
+    ui.footer.appendChild(el('span', null,
+      'Counts are displayed readings of known project rows, not engineering completion.'));
+    ui.footer.appendChild(el('span', null,
+      'Age labels tick locally and never create state, progress or ETA.'));
+  }
+
+  /* ---------------- local ticking (labels only) ---------------- */
+
+  function rebuildTicks() {
+    tickTargets = [];
+    if (!current) return;
+    var recv = document.getElementById('tickReceived');
+    if (recv) tickTargets.push({ el: recv, kind: 'received', base: 0, at: receivedAt });
+    for (var i = 0; i < order.length; i++) {
+      var entry = cards.get(order[i]);
+      if (!entry) continue;
+      var p = entry.p;
+      var holder = entry.refs.fresh;
+      var tick = holder.querySelector('.age');
+      if (!tick) { tick = el('span', 'age'); holder.appendChild(tick); }
+      /* Basis captured at receipt: the sample's own declared reading plus the
+         locally elapsed time since then. Stable-content streams deliberately
+         omit volatile age-only updates, so the label must advance on its own
+         between events; a new sample simply replaces the basis truthfully. */
+      tickTargets.push({ el: tick, kind: 'age', base: p.ageSeconds, at: receivedAt });
+      if (entry.refs.elapsed && p.elapsedSeconds != null) {
+        tickTargets.push({ el: entry.refs.elapsed, kind: 'elapsed', base: p.elapsedSeconds, at: receivedAt });
+      }
+      if (entry.workerAge) {
+        for (var a = 0; a < entry.workerAge.length; a++) {
+          tickTargets.push({ el: entry.workerAge[a].el, kind: 'wage',
+                             base: entry.workerAge[a].base, at: receivedAt });
+        }
+        for (var d = 0; d < entry.workerElapsed.length; d++) {
+          tickTargets.push({ el: entry.workerElapsed[d].el, kind: 'elapsed',
+                             base: entry.workerElapsed[d].base, at: receivedAt });
+        }
+      }
+    }
+    tickNow();
+  }
+  function tickNow() {
+    var now = Date.now();
+    for (var i = 0; i < tickTargets.length; i++) {
+      var t = tickTargets[i];
+      var elapsed = Math.max(0, Math.floor((now - t.at) / 1000));
+      if (t.kind === 'received') {
+        t.el.textContent = fmtAge(elapsed) || '—';
+      } else if (t.kind === 'age') {
+        /* Labels only: an unknown age stays unknown; nothing here invents a
+           freshness verdict, progress, activity or ETA. */
+        t.el.textContent = (t.base == null || !isCount(t.base)) ? '' : (' · ' + (fmtAge(t.base + elapsed) || ''));
+      } else if (t.kind === 'wage') {
+        /* a declared worker's own source age: same rule, its own basis */
+        t.el.textContent = (t.base == null || !isCount(t.base)) ? '' : (fmtAge(t.base + elapsed) || '');
+      } else {
+        t.el.textContent = (t.base == null || !isCount(t.base)) ? '' : fmtDuration(t.base + elapsed);
+      }
+    }
+  }
+  setInterval(tickNow, 1000); /* single interval for the page; never one per update */
+
+  /* ---------------- intake & transport ---------------- */
+
+  function intake(raw, via) {
+    if (typeof raw !== 'string') raw = String(raw);
+    if (raw.length > LIMITS.snapshotBytes) {
+      dataQualityNote = 'ignored an oversized ' + via + ' payload (' + raw.length + ' chars); last valid data retained';
+      renderBanners();
+      return;
+    }
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (e) {
+      dataQualityNote = 'ignored an unparseable ' + via + ' payload (' + String(e.message || e) + '); last valid data retained';
+      renderBanners();
+      return;
+    }
+    var v = validateSnapshot(parsed);
+    if (!v.ok) {
+      dataQualityNote = 'ignored a malformed ' + via + ' snapshot (' + v.reason + '); last valid data retained';
+      renderBanners();
+      return;
+    }
+    dataQualityNote = null;
+    current = { observedAt: v.observedAt, revision: v.revision, projects: v.projects, warnings: v.warnings };
+    receivedAt = Date.now();
+    renderSnapshot();
+    if (esStarted && transport !== 'live') setConn('live', 'Live', 'stream recovered');
+  }
+
+  function fetchInitial() {
+    setConn('connecting', 'Connecting', 'requesting /api/snapshot');
+    fetch('/api/snapshot', { cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.text();
+      })
+      .then(function (txt) {
+        var had = !!current;
+        intake(txt, 'HTTP');
+        if (!current) {
+          setConn('error', 'Data unavailable', 'initial snapshot rejected');
+          showErrorPanel('The server responded, but the snapshot did not satisfy rp-live-dashboard-1.');
+          return;
+        }
+        setConn('live', 'Live', had ? '' : 'connected');
+        startEvents();
+      })
+      .catch(function (err) {
+        setConn('offline', 'Connection unavailable', String(err.message || err));
+        showErrorPanel('Could not reach the local dashboard server (GET /api/snapshot). It may not be running on this loopback port.');
+        scheduleBackoff();
+      });
+  }
+  function showErrorPanel(msg) {
+    clear(ui.panel);
+    ui.panel.style.display = '';
+    var d = el('div', 'panel-msg');
+    d.appendChild(el('h2', null, 'Connection unavailable'));
+    var p = el('p'); appendClamped(p, msg); d.appendChild(p);
+    var btn = el('button', 'btn', 'Retry connection'); btn.type = 'button';
+    btn.addEventListener('click', function () { clear(ui.panel); backoffMs = 1000; fetchInitial(); });
+    d.appendChild(btn);
+    ui.panel.appendChild(d);
+  }
+  function scheduleBackoff() {
+    if (backoffTimer) clearTimeout(backoffTimer);
+    var wait = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, 15000);
+    backoffTimer = setTimeout(function () {
+      if (!current) fetchInitial(); else startEvents();
+    }, wait);
+  }
+
+  function startEvents() {
+    if (esStarted && es) return; /* never duplicate listeners */
+    esStarted = true;
+    try { es = new EventSource('/events'); } catch (e) { scheduleBackoff(); return; }
+    es.addEventListener('open', function () {
+      setConn('live', 'Live', 'stream open');
+    });
+    es.addEventListener('snapshot', function (ev) {
+      intake(ev.data, 'event');
+    });
+    es.addEventListener('error', function () {
+      if (es && es.readyState === EventSource.CLOSED) {
+        setConn('offline', 'Connection lost', 'stream closed; retrying');
+        try { es.close(); } catch (e) { /* ignore */ }
+        es = null; esStarted = false;
+        scheduleBackoff(); /* automatic recovery; no manual reload required */
+      } else {
+        setConn('reconnecting', 'Reconnecting', 'stream retrying');
+      }
+    });
+  }
+
+  /* ---------------- wiring ---------------- */
+
+  ui.q.addEventListener('input', applyFilters);
+  ui.fState.addEventListener('change', applyFilters);
+  ui.fTier.addEventListener('change', applyFilters);
+  ui.fFresh.addEventListener('change', applyFilters);
+  ui.clear.addEventListener('click', resetFilters);
+  window.addEventListener('beforeunload', function () { if (es) es.close(); });
+
+  /* rail wiring: buttons are native <button> elements, so Enter and Space
+     already operate them; each gets exactly one listener */
+  if (navWired) {
+    for (var wi = 0; wi < navNodes.length; wi++) {
+      (function (n) {
+        n.btn.addEventListener('click', function () { navTo(n.key); });
+      })(navNodes[wi]);
+    }
+    if (ui.backOverview) ui.backOverview.addEventListener('click', function () { navTo('overview'); });
+    if (ui.ovAll) ui.ovAll.addEventListener('click', function () { navTo('projects'); });
+    if (ui.ovCapLink) ui.ovCapLink.addEventListener('click', function () { navTo('capacity'); });
+    if (ui.healthBadge) ui.healthBadge.addEventListener('click', function () { navTo('datahealth'); });
+    /* establish the initial destination without moving focus */
+    navTo('overview', { focus: false });
+  }
+
+  /* the first viewport states its not-yet-connected condition honestly */
+  renderMissionState();
+  renderNextDecision();
+  renderOverviewNotices();
+  renderOverviewPanels();
+  renderVerify();
+  renderActivity();
+  renderCapacity();
+  renderHealthBadge();
+
+  fetchInitial();
+})();
+
+
+
+
+
+
+
+</script>
+
+</body>
+</html>

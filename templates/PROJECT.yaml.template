@@ -444,6 +444,21 @@ workspace_classification:
   # A machine-level `core.excludesFile` once excluded `*.jsonl` while a
   # project's required files were JSONL in a tracked directory. `git add` committed
   # nothing, silently, and every gate stayed green.
+  #
+  # REQUIRED TRACKING IS CHECKED INDEPENDENTLY OF THE BUCKETS ABOVE. An
+  # existing untracked path that matches `safe_generated` or `ignore_private`
+  # AND a declaration here is classified private or generated AND still
+  # reported as an untracked requirement that blocks closure; matching a
+  # bucket never exempts it. The
+  # overlap is the project author's to resolve: declare genuinely required
+  # paths, narrow enough that no generated or private subtree sits beneath
+  # them — check what a directory actually holds before declaring one. It is
+  # not resolved by letting the classification win, nor by force-adding
+  # private or generated files to quiet the report.
+  #
+  # The check enumerates only paths that exist on disk: a declaration naming
+  # work not yet done reports nothing, so a pass here is not evidence the
+  # required file has arrived.
   must_be_tracked:               # e.g. ["annotations/", "data/gold.csv"]
 
   # Content-exempt paths for `tools/outgoing_scan.py`. Narrow and deliberate:
