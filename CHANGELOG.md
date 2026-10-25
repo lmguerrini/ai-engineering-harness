@@ -133,6 +133,13 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 **Node runtime for browser-module tests.** `tools/tests/node_runtime.py` resolves Node from `RP_NODE` or `PATH`,
   and fails explicitly when no usable runtime is available; `tools/tests/test_node_runtime.py` covers that selection.
 
+**Mission projection and loopback server.** `tools/mission_control_projection.py` adds validated mission and
+  coordination readings while keeping unknown, partial, refused, stale and measured zero distinct;
+  `tools/mission_control_server.py` composes the read-only, loopback-only, GET-only server with a fixed asset allowlist;
+  `tools/mission_control_git.py` reads local Git data only for configured repositories and never fetches.
+  `tools/tests/test_mission_control_projection.py`, `tools/tests/test_mission_control_server.py` and
+  `tools/tests/test_mission_control_git.py` cover these parts.
+
 ### What a consumer will notice
 
 The signature grade stays the freeze's derivation — `tools/surface_diff.py` over `aa55575b..HEAD`,
