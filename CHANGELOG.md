@@ -149,6 +149,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
   `tools/tests/test_mission_control_timers.py` and `tools/tests/test_mission_control_quality.py` cover the browser
   workspace and its settings, timing and quality behavior.
 
+**Mission Control documentation.** `docs/MISSION-CONTROL-CONTRACT.md` defines the data and safety contract;
+  `docs/MISSION-CONTROL-UI.md` describes the interface; `docs/MISSION-CONTROL-ROUTING-FUTURE.md` records the
+  future routing boundary.
+
 ### What a consumer will notice
 
 The signature grade stays the freeze's derivation — `tools/surface_diff.py` over `aa55575b..HEAD`,
