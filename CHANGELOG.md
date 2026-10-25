@@ -140,6 +140,15 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
   `tools/tests/test_mission_control_projection.py`, `tools/tests/test_mission_control_server.py` and
   `tools/tests/test_mission_control_git.py` cover these parts.
 
+**Mission Control browser workspace.** `tools/mission_control/index.html`, `app.js`, `components.js`, `domain.js`,
+  `fixture.js`, `icon.svg`, `pages.js`, `telemetry.js` and `tokens.css` provide the read-only interface, REAL by default
+  and with synthetic DEMO only when explicitly selected. Its ingress validation preserves unknown, partial, stale
+  and zero as distinct readings; density and spacing act independently, and System is the default display time zone.
+  `tools/tests/mission_control_ui_oracles.cjs` and `tools/tests/test_mission_control_ui.py`,
+  `tools/tests/test_mission_control_settings.py`, `tools/tests/test_mission_control_settings_presentation.py`,
+  `tools/tests/test_mission_control_timers.py` and `tools/tests/test_mission_control_quality.py` cover the browser
+  workspace and its settings, timing and quality behavior.
+
 ### What a consumer will notice
 
 The signature grade stays the freeze's derivation — `tools/surface_diff.py` over `aa55575b..HEAD`,

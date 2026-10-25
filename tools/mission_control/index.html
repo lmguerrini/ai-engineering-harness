@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>AI Engineering Harness — Mission Control</title>
+<link rel="icon" href="/mc/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/mc/tokens.css">
+<script src="/mc/fixture.js" defer></script>
+<script src="/mc/domain.js" defer></script>
+<script src="/mc/telemetry.js" defer></script>
+<script src="/mc/components.js" defer></script>
+<script src="/mc/pages.js" defer></script>
+<script src="/mc/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="shell">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand-row">
+      <a href="#overview" class="brand" aria-label="AI Engineering Harness overview">
+        <span class="brand-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1.5" y="2" width="7" height="6" rx="1"/><rect x="15.5" y="2" width="7" height="6" rx="1"/><rect x="1.5" y="16" width="7" height="6" rx="1"/><rect x="15.5" y="16" width="7" height="6" rx="1"/><path d="M8.5 7l3.5 5 3.5-5M8.5 17l3.5-5 3.5 5"/><path d="M12 9l3 3-3 3-3-3z" fill="currentColor"/></svg></span>
+        <span>AI Engineering <br>Harness</span>
+      </a>
+      <button id="sidebar-toggle" class="icon-button sidebar-toggle" aria-label="Collapse sidebar" title="Collapse sidebar" aria-expanded="true"></button>
+    </div>
+    <div class="sidebar-caption">Mission Control</div>
+    <nav id="navigation" aria-label="Main pages"></nav>
+    <div class="sidebar-bottom">
+      <button class="health-trigger" data-action="health" title="Data and mode information" aria-label="Data and mode information"><span aria-hidden="true">ⓘ</span><span class="nav-label">Data &amp; mode</span></button>
+      <div class="sidebar-meta"><strong>Mission Control</strong><span>read-only</span><span id="sidebar-transport">No connection yet</span></div>
+    </div>
+  </aside>
+  <main id="main" tabindex="-1">
+    <header class="page-header">
+      <div>
+        <div class="eyebrow">AI ENGINEERING HARNESS / WORKSPACE</div>
+        <h1 id="page-title">Mission Control</h1>
+      </div>
+      <div class="header-controls">
+        <span id="conn-slot" aria-live="polite"></span>
+        <div class="mode-control">
+          <label class="sr-only" for="mode-select">Data mode</label>
+          <select id="mode-select"><option value="real" selected>REAL / OBSERVED</option><option value="demo">DEMO / SYNTHETIC DATA</option></select>
+          <span id="mode-caption">live read-only pipeline</span>
+        </div>
+      </div>
+    </header>
+    <div class="mode-banner" id="mode-banner"><span class="mode-symbol" aria-hidden="true">◇</span><b>REAL / OBSERVED</b><span>Every reading below comes from the owning continuation records through the read-only live pipeline. Unobserved stays unobserved; nothing synthetic is substituted.</span></div>
+    <div id="quality-slot" role="status" aria-live="polite"></div>
+    <div id="page-content"><div class="panel"><div class="empty-state"><p>Connecting to the live pipeline…</p></div></div></div>
+    <footer><span>AI Engineering Harness · Mission Control</span><span id="footer-mode">REAL / OBSERVED · live read-only</span><span>read-only projection · no dispatch</span></footer>
+  </main>
+</div>
+<dialog class="glass" id="dialog" aria-labelledby="dialog-title">
+  <div class="dialog-header">
+    <div><div class="eyebrow" id="dialog-mode">REAL / OBSERVED</div><h2 id="dialog-title" tabindex="-1">Details</h2></div>
+    <button class="icon-button close-button" data-action="close-dialog" aria-label="Close dialog" title="Close">×</button>
+  </div>
+  <div id="dialog-body"></div>
+  <div class="dialog-footer"><span id="dialog-scope">Read-only inspection · no operational actions exist in this UI</span><button data-action="close-dialog">Close panel</button></div>
+</dialog>
+</body>
+</html>

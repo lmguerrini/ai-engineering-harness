@@ -149,6 +149,7 @@ Derived from the tracked tree, not maintained by hand
     │   ├── mission_control_git.py          optional local Git readings for configured repositories; no fetching
     │   ├── mission_control_projection.py   additive validated mission and coordination readings
     │   ├── mission_control_server.py      Mission Control's read-only loopback HTTP server and fixed asset routes
+    │   ├── mission_control/               browser workspace: REAL by default, with explicitly selected synthetic DEMO
     │   ├── activity.py             two histories: when code changed, and what durable artifacts can date
     │   ├── confine.py              the sandbox profile a dispatched worker runs under
     │   ├── continuation.py         coordinator state derived from artifacts, so silence has a name
