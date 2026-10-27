@@ -546,6 +546,49 @@
     }
     return { availability, rows, counts };
   }
+  function sanitizeVerification(raw) {
+    const own = (o, k) => !!o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+    const rows = [];
+    if (Array.isArray(raw)) for (let i = 0; i < Math.min(raw.length, LIMITS.rows); i++) if (own(raw, String(i))) rows.push(raw[i]);
+    return rows.map((v) => {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      const name = own(v, 'name') && typeof v.name === 'string' ? clampText(v.name, 80) : '';
+      const value = own(v, 'value') && typeof v.value === 'string' ? clampText(v.value, LIMITS.text) : '';
+      const rawKind = own(v, 'kind') && typeof v.kind === 'string' ? v.kind : '';
+      const kind = ['text', 'record', 'list', 'other'].includes(rawKind) ? rawKind : 'other';
+      const candidateSchema = own(v, 'schema') && typeof v.schema === 'string' ? v.schema : null;
+      const schema = ['rp-mission-1', 'rp-coordination-1'].includes(candidateSchema) ? candidateSchema : null;
+      const s = own(v, 'summary') && v.summary && typeof v.summary === 'object' && !Array.isArray(v.summary) ? v.summary : null;
+      const summary = {};
+      const str = (key, limit) => { if (own(s, key) && typeof s[key] === 'string') summary[key] = clampText(s[key], limit); };
+      if (s && kind === 'text') str('status', LIMITS.text);
+      if (s && schema === 'rp-mission-1') {
+        str('scope', 120); str('observed_at', 40); str('population_id', 120);
+        if (own(s, 'complete') && typeof s.complete === 'boolean') summary.complete = s.complete;
+        if (own(s, 'declared_tasks') && isCount(s.declared_tasks)) summary.declared_tasks = s.declared_tasks;
+        if (own(s, 'capabilities') && isCount(s.capabilities)) summary.capabilities = s.capabilities;
+      } else if (s && schema === 'rp-coordination-1') {
+        str('mode', 80); str('observed_at', 40);
+        if (own(s, 'assignments') && isCount(s.assignments)) summary.assignments = s.assignments;
+      } else if (s && schema == null && kind === 'record') {
+        if (own(s, 'fields') && Array.isArray(s.fields)) summary.fields = s.fields.filter((x) => typeof x === 'string').slice(0, 24).map((x) => clampText(x, 80));
+        if (own(s, 'scalars') && s.scalars && typeof s.scalars === 'object' && !Array.isArray(s.scalars)) {
+          const scalars = {};
+          for (const key of Object.keys(s.scalars).slice(0, 6)) {
+            const x = s.scalars[key];
+            if (typeof x === 'string') scalars[clampText(key, 80)] = clampText(x, 120);
+            else if (typeof x === 'boolean' || (typeof x === 'number' && Number.isFinite(x))) scalars[clampText(key, 80)] = x;
+          }
+          summary.scalars = scalars;
+        }
+      } else if (s && kind === 'list' && own(s, 'items') && isCount(s.items)) summary.items = s.items;
+      return {
+        name, value, kind, schema, summary,
+        detail: own(v, 'detail') && typeof v.detail === 'string' ? v.detail.slice(0, 4000) : '',
+        detailTruncated: own(v, 'detail_truncated') && typeof v.detail_truncated === 'boolean' ? v.detail_truncated : false,
+      };
+    }).filter(Boolean);
+  }
   function sanitizeProject(p, position, nowMs) {
     if (!p || typeof p !== 'object' || Array.isArray(p)) return { err: 'entry ' + position + ' is not an object' };
     const id = typeof p.id === 'string' && p.id.trim() ? clampText(p.id, 80) : null;
@@ -595,10 +638,7 @@
         kind: clampText(String(e.kind == null ? '' : e.kind), 40),
         text: clampText(String(e.text == null ? '' : e.text), LIMITS.eventText),
       })).filter((e) => e.at),
-      verification: arr(p.verification).map((v) => ({
-        name: clampText(String(v.name == null ? '' : v.name), 80),
-        value: clampText(String(v.value == null ? '' : v.value), LIMITS.text),
-      })),
+      verification: sanitizeVerification(Object.prototype.hasOwnProperty.call(p, 'verification') ? p.verification : null),
       resources: arr(p.resources).slice(0, LIMITS.resourceRows),
       warnings: Array.isArray(p.warnings) ? p.warnings.filter((w) => typeof w === 'string').map((w) => clampText(w, LIMITS.text)).slice(0, 16) : [],
       mission: validateMission(p.mission, nowMs),

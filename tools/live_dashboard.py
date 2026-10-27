@@ -1705,6 +1705,87 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
                 f"the record declares {len(record.actionable)} authorised items; work counts are "
                 f"computed over all of them, only the first unblocked one is shown as next action")
 
+    def _verification_row(name: object, value: object) -> dict:
+        """Keep the legacy fields while exposing a bounded, typed reading."""
+        if isinstance(value, str):
+            kind = "text"
+        elif isinstance(value, dict):
+            kind = "record"
+        elif isinstance(value, list):
+            kind = "list"
+        else:
+            kind = "other"
+
+        schema = (value.get("schema") if isinstance(value, dict) else None)
+        if schema not in ("rp-mission-1", "rp-coordination-1"):
+            schema = None
+        summary: dict = {}
+        if kind == "text":
+            summary["status"] = _clip(value)
+        elif schema == "rp-mission-1":
+            for key in ("scope", "observed_at", "population_id"):
+                field = value.get(key)
+                if isinstance(field, str):
+                    summary[key] = _clip(field, 200)
+            if isinstance(value.get("complete"), bool):
+                summary["complete"] = value["complete"]
+            if isinstance(value.get("declared_tasks"), int) and not isinstance(value.get("declared_tasks"), bool):
+                summary["declared_tasks"] = value["declared_tasks"]
+            if isinstance(value.get("capabilities"), list):
+                summary["capabilities"] = len(value["capabilities"])
+        elif schema == "rp-coordination-1":
+            for key in ("mode", "observed_at"):
+                field = value.get(key)
+                if isinstance(field, str):
+                    summary[key] = _clip(field, 200)
+            if isinstance(value.get("assignments"), list):
+                summary["assignments"] = len(value["assignments"])
+        elif kind == "record":
+            keys = sorted((key for key in value if isinstance(key, str)), key=lambda key: key)
+            summary["fields"] = [_clip(key, 80) for key in keys[:24]]
+            scalars = {}
+            for key in keys:
+                field = value[key]
+                if isinstance(field, (str, int, float, bool)) and not isinstance(field, (dict, list)):
+                    if isinstance(field, str):
+                        scalars[_clip(key, 80)] = _clip(field, 120)
+                    elif isinstance(field, bool) or isinstance(field, int):
+                        scalars[_clip(key, 80)] = field
+                    else:
+                        import math
+                        if math.isfinite(field):
+                            scalars[_clip(key, 80)] = field
+                    if len(scalars) >= 6:
+                        break
+            summary["scalars"] = scalars
+        elif kind == "list":
+            summary["items"] = len(value)
+
+        if isinstance(value, str):
+            detail = value
+        else:
+            try:
+                detail = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+            except Exception:
+                try:
+                    detail = str(value)
+                except Exception:
+                    detail = "[unavailable]"
+        truncated = len(detail) > 4000
+        detail = detail[:4000]
+        try:
+            legacy_value = _clip(value if isinstance(value, str) else json.dumps(value, default=str)[:MAX_TEXT])
+        except Exception:
+            try:
+                legacy_value = _clip(str(value))
+            except Exception:
+                legacy_value = "[unavailable]"
+        return {
+            "name": _clip(name, 80), "value": legacy_value,
+            "kind": kind, "schema": schema, "summary": summary,
+            "detail": detail, "detail_truncated": truncated,
+        }
+
     verification = []
     if record is not None and isinstance(record.evidence, dict):
         for name in sorted(record.evidence):
@@ -1716,11 +1797,7 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
                         "resource_observations"):
                 continue
             value = record.evidence[name]
-            verification.append({
-                "name": _clip(name, 80),
-                "value": _clip(value if isinstance(value, str) else json.dumps(value,
-                                                                               default=str)[:MAX_TEXT]),
-            })
+            verification.append(_verification_row(name, value))
             if len(verification) >= MAX_EVENTS:
                 break
 

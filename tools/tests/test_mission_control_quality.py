@@ -244,6 +244,44 @@ function verificationMarkupIsEscaped() {
   excludes(page, 'onerror=alert(1)>', 'the raw handler never closes a tag');
 }
 
+/* --- group 6b: typed evidence cards preserve declarations without interpreting prose --- */
+function typedVerificationCardsStayReadableAndSafe() {
+  const raw = rawOne();
+  raw.projects[0].verification = [
+    { name: 'acceptance_repairs', value: '{"schema":"rp-mission-1"}', kind: 'record', schema: 'rp-mission-1',
+      summary: { scope: 'release scope', observed_at: '2026-10-22T09:30:00Z', population_id: 'pop-1', complete: true, declared_tasks: 4, capabilities: 2 },
+      detail: '{\n  "scope": "release scope"\n}', detail_truncated: false },
+    { name: 'coordination', value: '{}', kind: 'record', schema: 'rp-coordination-1',
+      summary: { mode: 'parallel', observed_at: '2026-10-22T09:30:00Z', assignments: 2 }, detail: '{}', detail_truncated: false },
+    { name: 'integration', value: '9999 tests passed; pending native gate', kind: 'text', schema: null,
+      summary: { status: '9999 tests passed; pending native gate' }, detail: '9999 tests passed; pending native gate', detail_truncated: false },
+    { name: 'unknown', value: '{}', kind: 'record', schema: 'rp-foreign-2',
+      summary: { fields: ['a', 'b'], scalars: { a: '<b>safe</b>' } }, detail: '{"a":"<b>safe</b>"}', detail_truncated: true },
+  ];
+  const page = qualityPage(validate(raw).snapshot);
+  includes(page, 'Acceptance Repairs', 'the evidence key becomes a readable title');
+  includes(page, 'acceptance_repairs', 'the original evidence key remains visible');
+  includes(page, 'continuation evidence · mission record', 'mission evidence type is clear');
+  includes(page, 'coordination record', 'coordination evidence type is clear');
+  includes(page, 'text', 'plain text evidence type is clear');
+  includes(page, '9999 tests passed; pending native gate', 'declared text stays verbatim');
+  includes(page, 'release scope', 'mission scope is shown');
+  includes(page, '2026-10-22T09:30:00Z', 'exact timestamp is kept in the time title or datetime');
+  includes(page, '22 Oct 11:30', 'timestamp display follows the selected Europe/Rome timezone');
+  includes(page, '<details><summary>View technical details</summary><pre>{\n  &quot;scope&quot;: &quot;release scope&quot;\n}</pre>', 'the inspector contains escaped original detail');
+  includes(page, 'Technical detail truncated.', 'truncated detail is disclosed');
+  includes(page, 'structured record · 2 fields', 'unknown schema uses the safe fields fallback');
+  includes(page, '&lt;b&gt;safe&lt;/b&gt;', 'markup in summary/detail fields is escaped');
+  excludes(page, '<b>safe</b>', 'unknown evidence cannot inject markup');
+  excludes(summaryOf(page) || '', '9999', 'text is not counted in mission review/gate coverage');
+  excludes(page, '9999 passed', 'text is never re-labelled as passed checks');
+
+  const inherited = rawOne();
+  inherited.projects[0].verification = [Object.create({ name: 'inherited', value: '<img src=x>', kind: 'text', summary: { status: 'x' } })];
+  const safe = qualityPage(validate(inherited).snapshot);
+  excludes(safe, '<img src=x', 'inherited verification fields never reach markup');
+}
+
 /* --- group 7: the Overview state tally counts every project exactly once -------------- */
 function overviewStateTallyCountsEveryProjectOnce() {
   const withStates = (states) => {
@@ -557,6 +595,7 @@ const GROUPS = {
   'own-prototype-named-states-counted-verbatim': ownPrototypeNamedStatesAreCountedVerbatim,
   'verification-prose-never-a-counter': verificationProseIsNeverACounter,
   'verification-markup-is-escaped': verificationMarkupIsEscaped,
+  'typed-verification-cards-readable-safe': typedVerificationCardsStayReadableAndSafe,
   'overview-state-tally-counts-every-project-once': overviewStateTallyCountsEveryProjectOnce,
   'distinct-mission-readings-stay-distinct': distinctReadingsStayDistinct,
   'zero-established-only-over-complete-coverage': zeroIsEstablishedOnlyOverCompleteCoverage,
@@ -590,6 +629,7 @@ GROUPS = [
     "own-prototype-named-states-counted-verbatim",
     "verification-prose-never-a-counter",
     "verification-markup-is-escaped",
+    "typed-verification-cards-readable-safe",
     "overview-state-tally-counts-every-project-once",
     "distinct-mission-readings-stay-distinct",
     "zero-established-only-over-complete-coverage",

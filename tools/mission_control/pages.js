@@ -92,6 +92,40 @@
       + '>' + esc(D.compactTime(at, tz)) + '</time>';
   }
 
+  function verificationCard(project, v, tz) {
+    const title = v.name.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) || 'Evidence';
+    const type = v.schema === 'rp-mission-1' ? 'continuation evidence · mission record'
+      : v.schema === 'rp-coordination-1' ? 'coordination record'
+        : v.kind === 'text' ? 'text' : v.kind === 'list' ? 'list'
+          : v.kind === 'record' ? 'structured record' : 'other';
+    const s = v.summary || {};
+    const observed = typeof s.observed_at === 'string' && s.observed_at
+      ? '<div class="evidence-time">Observed ' + compactEventTime(s.observed_at, tz) + ' <small>freshness not declared</small></div>' : '';
+    const pairs = [];
+    if (typeof s.scope === 'string') pairs.push(['Scope', s.scope]);
+    if (typeof s.population_id === 'string') pairs.push(['Population', s.population_id]);
+    if (typeof s.mode === 'string') pairs.push(['Mode', s.mode]);
+    if (typeof s.complete === 'boolean') pairs.push(['Complete', s.complete ? 'Declared complete' : 'Not declared complete']);
+    if (typeof s.declared_tasks === 'number') pairs.push(['Declared tasks', String(s.declared_tasks)]);
+    if (typeof s.capabilities === 'number') pairs.push(['Capabilities', String(s.capabilities)]);
+    if (typeof s.assignments === 'number') pairs.push(['Assignments', String(s.assignments)]);
+    if (typeof s.items === 'number') pairs.push(['Items', String(s.items)]);
+    let summaryMarkup = '';
+    if (pairs.length) summaryMarkup += '<dl class="evidence-fields">' + pairs.map(([a, b]) => '<div><dt>' + esc(a) + '</dt><dd>' + esc(b) + '</dd></div>').join('') + '</dl>';
+    if (v.kind === 'record' && (v.schema == null || pairs.length === 0)) {
+      const n = Array.isArray(s.fields) ? s.fields.length : Object.keys(s).length;
+      summaryMarkup += '<p class="evidence-fallback">structured record · ' + esc(n) + ' fields</p>';
+      if (Array.isArray(s.fields) && s.fields.length) summaryMarkup += '<small class="evidence-keys">' + s.fields.map(esc).join(' · ') + '</small>';
+    }
+    if (v.kind === 'text' && typeof s.status === 'string') summaryMarkup += '<p class="evidence-status">' + esc(s.status) + '</p>';
+    if (v.kind === 'other' && v.schema == null && !Array.isArray(s.fields) && v.value) summaryMarkup += '<p class="evidence-status">' + esc(v.value) + '</p>';
+    if (v.kind === 'list' && typeof s.items === 'number' && !pairs.length) summaryMarkup += '<p class="evidence-fallback">' + esc(s.items) + ' items</p>';
+    const truncated = v.detailTruncated ? '<p class="evidence-truncated">Technical detail truncated.</p>' : '';
+    return '<article class="evidence-card"><header><div><h3>' + esc(title) + '</h3><small class="evidence-key">' + esc(v.name) + ' · ' + esc(project) + '</small></div><span class="evidence-type">' + esc(type) + '</span></header>'
+      + summaryMarkup + observed
+      + '<details><summary>View technical details</summary><pre>' + esc(v.detail) + '</pre>' + truncated + '</details></article>';
+  }
+
   /* --- project cards (both modes) -------------------------------------------------- */
   function projectCard(ctx, p) {
     const pm = D.projectMission(p);
@@ -573,7 +607,7 @@
     return '<div class="page-stack">'
       + C.observedNotice('<b>REAL / OBSERVED.</b> The frozen live contract supplies no structured quality-check counts. Verification evidence below is the owning records\' own text, never re-labelled as passed tests or reviews; no count is inferred from prose.')
       + '<div class="grid wide-left"><section class="panel">' + C.head('Declared verification evidence')
-      + (list.flatMap((p) => p.verification.map((v) => C.fact(p.name + ' · ' + v.name, D.clampText(v.value, 110)))).join('') || '<div class="scope-note">No verification evidence is declared by the selected source(s).</div>')
+      + (list.flatMap((p) => p.verification.map((v) => verificationCard(p.name, v, ctx.prefs.tz))).join('') || '<div class="scope-note">No verification evidence is declared by the selected source(s).</div>')
       + '</section>'
       + '<section class="panel">' + C.head('Declared blockers & reviews')
       + (list.flatMap((p) => p.blockers.map((b) => '<div class="review-lane"><span><b>' + esc(p.name) + ' · ' + esc(b.kind || 'blocker') + '</b><small>' + esc(b.detail) + '</small></span>' + C.button('Inspect', 'decision-dialog', 'data-project="' + esc(p.id) + '"', 'small') + '</div>')).join('') || '<div class="scope-note">No blockers are declared by the selected source(s).</div>')

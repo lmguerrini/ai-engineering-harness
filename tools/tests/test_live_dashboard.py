@@ -1527,6 +1527,55 @@ def test_verification_rows_come_from_standing_evidence(tmp_path):
     assert project["verification"][0]["value"].startswith("demo 1.4.0")
 
 
+def test_verification_rows_keep_legacy_values_and_add_bounded_shapes(tmp_path):
+    root = tmp_path / "typed-evidence"
+    root.mkdir()
+    mission = {"schema": "rp-mission-1", "scope": "release", "observed_at": _iso(T0),
+               "population_id": "p-1", "complete": True, "declared_tasks": 3,
+               "capabilities": [{"nested": {"x": 1}}]}
+    coordination = {"schema": "rp-coordination-1", "mode": "parallel",
+                    "observed_at": _iso(T0), "assignments": [{"id": "a"}]}
+    evidence = {
+        "text": "NOT_INTEGRATED; native guards pending", "mission": mission, "coordination": coordination,
+        "unknown": {"z": {"nested": True}, "a": "plain", "count": 2},
+        "list": [1, {"nested": 2}], "huge": "x" * 5000,
+        "wrong": {"schema": "rp-mission-1", "complete": "yes", "declared_tasks": "3"},
+        "foreign": {"schema": "rp-foreign-99", "x": True},
+    }
+    _save_record(root, updated_at=_iso(T0 - 60), evidence=evidence)
+    registry = _write_registry(tmp_path / "r.json", [{"root": str(root)}])
+    rows = {row["name"]: row for row in _snap(registry)["projects"][0]["verification"]}
+    assert rows["text"]["value"] == "NOT_INTEGRATED; native guards pending"
+    assert rows["text"]["kind"] == "text" and rows["text"]["summary"] == {"status": evidence["text"]}
+    assert rows["mission"]["schema"] == "rp-mission-1"
+    assert rows["mission"]["summary"] == {"scope": "release", "observed_at": _iso(T0),
+        "population_id": "p-1", "complete": True, "declared_tasks": 3, "capabilities": 1}
+    assert rows["coordination"]["summary"] == {"mode": "parallel", "observed_at": _iso(T0), "assignments": 1}
+    assert rows["unknown"]["summary"]["fields"] == ["a", "count", "z"]
+    assert rows["unknown"]["summary"]["scalars"] == {"a": "plain", "count": 2}
+    assert rows["list"]["kind"] == "list" and rows["list"]["summary"] == {"items": 2}
+    assert rows["wrong"]["summary"] == {}  # wrong-type known fields are omitted, never interpreted
+    assert rows["foreign"]["schema"] is None
+    assert rows["huge"]["detail_truncated"] is True and len(rows["huge"]["detail"]) == 4000
+    assert rows["huge"]["name"] == "huge" and rows["huge"]["value"] == live_dashboard._clip("x" * 5000)
+
+
+def test_verification_non_json_value_still_has_a_row(tmp_path):
+    class NotJson:
+        def __str__(self):
+            return "non-json evidence"
+    root = tmp_path / "typed-evidence"
+    root.mkdir()
+    record = continuation.ContinuationRecord(capability="x", updated_at=_iso(T0 - 60),
+        waits=(), actionable=(), blockers=(), terminal=False, evidence={"odd": NotJson()}, budgets={})
+    entry = live_dashboard.RegistryEntry("odd", "Odd", root)
+    project = live_dashboard._project_snapshot(entry, live_dashboard._ProjectCache(record=record, derive_error="test declaration"),
+        stale_after=3600, now_epoch=T0)
+    row = project["verification"][0]
+    assert row["name"] == "odd" and row["kind"] == "other"
+    assert row["value"] == '"non-json evidence"' and row["detail"] == '"non-json evidence"'
+
+
 # --- text: bounded, escaped by being data ----------------------------------------------
 
 

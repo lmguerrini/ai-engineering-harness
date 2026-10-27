@@ -148,6 +148,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
   `tools/tests/test_mission_control_settings.py`, `tools/tests/test_mission_control_settings_presentation.py`,
   `tools/tests/test_mission_control_timers.py` and `tools/tests/test_mission_control_quality.py` cover the browser
   workspace and its settings, timing and quality behavior.
+  Quality checks render declared verification evidence as readable cards: provenance, allowlisted summary fields
+  and an accessible technical-details disclosure holding the bounded source.
 
 **Mission Control documentation.** `docs/MISSION-CONTROL-CONTRACT.md` defines the data and safety contract;
   `docs/MISSION-CONTROL-UI.md` describes the interface; `docs/MISSION-CONTROL-ROUTING-FUTURE.md` records the
