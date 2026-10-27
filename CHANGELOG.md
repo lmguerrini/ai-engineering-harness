@@ -148,6 +148,9 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
   `tools/tests/test_mission_control_settings.py`, `tools/tests/test_mission_control_settings_presentation.py`,
   `tools/tests/test_mission_control_timers.py` and `tools/tests/test_mission_control_quality.py` cover the browser
   workspace and its settings, timing and quality behavior.
+  Every view reflows without horizontal overflow from desktop down to a 320px viewport, and the project
+  workspace shows its evidence through the same structured cards; progress-ring labels stay inside the ring
+  at 11px or more, or move below it.
   Quality checks render declared verification evidence as readable cards: provenance, allowlisted summary fields
   and an accessible technical-details disclosure holding the bounded source.
 

@@ -115,11 +115,24 @@
 
   function verificationCard(project, v, tz) {
     const title = v.name.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()) || 'Evidence';
-    const type = v.schema === 'rp-mission-1' ? 'continuation evidence · mission record'
+    const kind = ['text', 'list', 'record', 'other'].includes(v.kind) ? v.kind : null;
+    const type = !v.kindDeclared ? 'type not declared' : v.schema === 'rp-mission-1' ? 'continuation evidence · mission record'
       : v.schema === 'rp-coordination-1' ? 'coordination record'
-        : v.kind === 'text' ? 'text' : v.kind === 'list' ? 'list'
-          : v.kind === 'record' ? 'structured record' : 'other';
-    const s = v.summary || {};
+        : kind === 'text' ? 'text' : kind === 'list' ? 'list'
+          : kind === 'record' ? 'structured record' : kind === 'other' ? 'other' : 'type not declared';
+    const s = v.summary && typeof v.summary === 'object' ? v.summary : {};
+    const value = typeof v.value === 'string' ? v.value : '';
+    const detail = typeof v.detail === 'string' ? v.detail : '';
+    const source = detail.trim() ? detail : value;
+    const sourceIsDetail = !!detail.trim();
+    const sourceTruncated = sourceIsDetail ? !!v.detailTruncated : !!v.valueTruncated;
+    let parsedSource, sourceParses = false, sourceIsStructured = false;
+    if (source.trim()) {
+      try { parsedSource = JSON.parse(source); sourceParses = true; sourceIsStructured = parsedSource !== null && typeof parsedSource === 'object'; } catch (_) { /* ordinary text unless its declared kind requires JSON */ }
+    }
+    const valueAtSourceLimit = !sourceIsDetail && !v.valueTruncated && !sourceParses && source.length === 200;
+    const abbreviated = sourceTruncated || valueAtSourceLimit;
+    const malformedJson = !abbreviated && (kind === 'record' || kind === 'list') && source.trim() && !sourceParses;
     const observed = typeof s.observed_at === 'string' && s.observed_at
       ? '<div class="evidence-time">Observed ' + compactEventTime(s.observed_at, tz) + ' <small>freshness not declared</small></div>' : '';
     const pairs = [];
@@ -133,18 +146,37 @@
     if (typeof s.items === 'number') pairs.push(['Items', String(s.items)]);
     let summaryMarkup = '';
     if (pairs.length) summaryMarkup += '<dl class="evidence-fields">' + pairs.map(([a, b]) => '<div><dt>' + esc(a) + '</dt><dd>' + esc(b) + '</dd></div>').join('') + '</dl>';
-    if (v.kind === 'record' && (v.schema == null || pairs.length === 0)) {
+    if (kind === 'record' && (v.schema == null || pairs.length === 0)) {
       const n = Array.isArray(s.fields) ? s.fields.length : Object.keys(s).length;
       summaryMarkup += '<p class="evidence-fallback">structured record · ' + esc(n) + ' fields</p>';
       if (Array.isArray(s.fields) && s.fields.length) summaryMarkup += '<small class="evidence-keys">' + s.fields.map(esc).join(' · ') + '</small>';
     }
-    if (v.kind === 'text' && typeof s.status === 'string') summaryMarkup += '<p class="evidence-status">' + esc(s.status) + '</p>';
-    if (v.kind === 'other' && v.schema == null && !Array.isArray(s.fields) && v.value) summaryMarkup += '<p class="evidence-status">' + esc(v.value) + '</p>';
-    if (v.kind === 'list' && typeof s.items === 'number' && !pairs.length) summaryMarkup += '<p class="evidence-fallback">' + esc(s.items) + ' items</p>';
+    const status = typeof s.status === 'string' ? s.status : '';
+    const statusStructured = !!status.trim() && (() => { try { const x = JSON.parse(status); return x !== null && typeof x === 'object'; } catch (_) { return false; } })();
+    if (kind === 'text' && status.trim() && !statusStructured) summaryMarkup += '<p class="evidence-status">' + esc(status) + '</p>';
+    if (statusStructured) summaryMarkup += '<p class="evidence-fallback">Structured status is available in technical details.</p>';
+    const canShowTextValue = !sourceIsStructured && !malformedJson && value.trim() && !status.trim() && (!abbreviated || kind === 'text');
+    let valueShownInline = false;
+    if (canShowTextValue && (!summaryMarkup || (sourceParses && !sourceIsStructured))) { summaryMarkup += '<p class="evidence-status">' + esc(value) + '</p>'; valueShownInline = true; }
+    if (kind === 'list' && typeof s.items === 'number' && !pairs.length) summaryMarkup += '<p class="evidence-fallback">' + esc(s.items) + ' items</p>';
+    if (!summaryMarkup) summaryMarkup = '<p class="evidence-fallback">' + (sourceIsStructured ? 'structured record · no summary declared by the source' : !source.trim() ? 'unavailable · summary not declared' : 'not declared') + '</p>';
+    if (malformedJson) summaryMarkup += '<p class="evidence-fallback">unavailable · declared structured value is not valid JSON</p>';
+    if (abbreviated) {
+      const note = sourceIsDetail ? 'Technical detail truncated by the source' : valueAtSourceLimit
+        ? 'Value reaches the source\'s 200-character limit and may be abbreviated · full source value is not available here'
+        : 'Value abbreviated by the 200-character display limit · ' + (detail.trim() ? 'full value is in technical details' : 'full source value is not available here');
+      summaryMarkup += '<p class="evidence-fallback">' + note + '</p>';
+    }
     const truncated = v.detailTruncated ? '<p class="evidence-truncated">Technical detail truncated.</p>' : '';
+    const timeUnavailable = !observed ? '<div class="evidence-time">Observed time not declared · freshness not declared</div>' : '';
+    const statusDetail = statusStructured ? '\nDeclared status: ' + status : '';
+    const ordinaryCompleteValue = valueShownInline && !abbreviated;
+    const detailsContent = detail.trim() ? detail : !value.trim() ? 'Technical details unavailable · not declared'
+      : ordinaryCompleteValue ? 'No separate technical detail declared · the full source value is shown above' : value;
+    const detailsMarkup = '<details><summary>View technical details</summary><pre>' + esc(detailsContent + statusDetail) + '</pre>' + truncated + '</details>';
     return '<article class="evidence-card"><header><div><h3>' + esc(title) + '</h3><small class="evidence-key">' + esc(v.name) + ' · ' + esc(project) + '</small></div><span class="evidence-type">' + esc(type) + '</span></header>'
-      + summaryMarkup + observed
-      + '<details><summary>View technical details</summary><pre>' + esc(v.detail) + '</pre>' + truncated + '</details></article>';
+      + summaryMarkup + (observed || timeUnavailable)
+      + detailsMarkup + '</article>';
   }
 
   /* --- project cards (both modes) -------------------------------------------------- */
@@ -427,9 +459,9 @@
       + '<section class="panel">' + C.head('Workers & roles', C.chip(rr.workers.availability))
       + workersBlock(p, rr)
       + '</section></div>'
-      + '<div class="grid g3 fill">'
+      + '<div class="grid g3 fill project-lower">'
       + '<section class="panel">' + C.head('Quality & gates', C.route('quality', 'small', 'Quality checks ↗', { project: p.id }))
-      + (p.verification.length ? p.verification.slice(0, 6).map((v) => C.fact(v.name, D.clampText(v.value, 90))).join('') : '<div class="scope-note">No structured quality-check counts are declared by this source; verification evidence stays text.</div>')
+      + (p.verification.length ? p.verification.slice(0, 6).map((v) => verificationCard(p.name, v, ctx.prefs.tz)).join('') + (p.verification.length > 6 ? '<p class="scope-note">' + (p.verification.length - 6) + ' more on ' + C.route('quality', 'inline-link', 'Quality checks ↗', { project: p.id }) + '.</p>' : '') : '<div class="scope-note">No structured quality-check counts are declared by this source; verification evidence stays text.</div>')
       + C.fact('Declared blockers', String(p.blockers.length))
       + C.route('decisions', 'button small spacer-top', 'Inspect decisions ↗', { project: p.id })
       + '</section>'
@@ -437,11 +469,11 @@
       + (rr.rolesAvailable ? '<div class="row" style="flex-wrap:wrap">' + rr.byRole.filter((r) => r.assignments.length).map((r) => C.chip(r.role.replace(/_/g, ' ') + ' · ' + r.assignments.length)).join('') + '</div>'
         + '<div class="scope-note">Explicit role assignments from the coordination contract; worker counts are never roles.</div>'
         : '<div class="coord-mini"><span>Roles</span><b>unobserved</b><small>' + esc(D.clampText(rr.rolesReason, 90)) + '</small></div>')
-      + (windows.length ? '<div class="spacer-top"><h3>Native quota windows</h3>' + windows.map(windowRow).join('') + '</div>' : '')
+      + (windows.length ? '<div class="spacer-top"><h3>Native quota windows</h3>' + windows.map((w) => windowRow(w, ctx.prefs.tz, p.resources)).join('') + '</div>' : '')
       + C.route('capacity', 'button small spacer-top', 'Provider details ↗')
       + '</section>'
       + '<section class="panel">' + C.head('Recent project activity', C.route('activity', 'small', 'Timeline ↗', { project: p.id }))
-      + (p.events.length ? '<div class="mini-events">' + p.events.slice(0, 5).map((e) => '<div class="mini-event"><time>' + esc(D.formatInZone(e.at, ctx.prefs.tz)) + '</time><span><b>' + esc(D.clampText(e.text, 70)) + '</b><small>' + esc(e.kind) + '</small></span>' + C.glyph('•') + '</div>').join('') + '</div>'
+      + (p.events.length ? '<div class="mini-events">' + p.events.slice(0, 5).map((e) => '<div class="mini-event">' + compactEventTime(e.at, ctx.prefs.tz) + '<span><b>' + esc(e.text) + '</b><small>' + esc(e.kind) + '</small></span>' + C.glyph('•') + '</div>').join('') + '</div>'
         : '<div class="scope-note">No timestamped events are declared by this record.</div>')
       + '<div class="scope-note">Git observation: ' + (gitReading && gitReading.availability === 'AVAILABLE' ? 'attached — see Git & GitHub' : 'unavailable — no scan or fetch is performed') + '.</div>'
       + '</section></div></div>';
@@ -455,10 +487,24 @@
       + '<div class="label-row"><span>Declared states</span><span>' + Object.entries(pm.counts).filter(([, n]) => n).map(([k, n]) => n + ' ' + k).join(' · ') + '</span></div>'
       + C.segments(pm.counts);
   }
-  function windowRow(w) {
-    return '<div class="window"><div class="row"><span>' + esc(w.name) + (w.native ? '' : ' · planning') + '</span><b>' + (w.nativeRemaining != null ? D.fmtInt(w.nativeRemaining) + ' / ' + D.fmtInt(w.nativeLimit) + ' ' + esc(w.nativeUnit || '') : esc(w.planning || 'counters unobserved')) + '</b></div>'
-      + (w.percent == null ? '<div class="unknown-track"></div>' : C.bar(Math.round(w.percent), 100))
-      + '<small>' + esc(w.freshness) + (w.resetsAt ? ' · resets ' + esc(w.resetsAt) : '') + ' · ' + (w.native ? 'native quota window' : 'declared planning allowance, not a native quota') + (w.pool ? ' · pool ' + esc(w.pool) : '') + '</small></div>';
+  function windowRow(w, tz, rawResources) {
+    const current = w.freshness === 'FRESH';
+    const source = (rawResources || []).find((r) => r && (r.pool_id || null) === (w.pool || null) && (r.window || r.kind || 'unnamed window') === (w.window || w.kind || w.name));
+    const authKey = source && ['route_authorization', 'authorization', 'route'].find((key) => Object.prototype.hasOwnProperty.call(source, key));
+    const authSource = authKey ? source[authKey] : null;
+    const authStructured = authSource !== null && typeof authSource === 'object';
+    const authValue = authSource == null ? null : typeof authSource === 'string' ? (authSource === '' ? 'declared empty' : authSource) : authStructured ? 'structured authorization record' : String(authSource);
+    const authDetail = authStructured ? '<details><summary>View authorization details</summary><pre>' + esc(JSON.stringify(authSource, null, 2)) + '</pre></details>' : '';
+    const quota = w.nativeRemaining != null ? D.fmtInt(w.nativeRemaining) + ' / ' + D.fmtInt(w.nativeLimit) + ' ' + esc(w.nativeUnit || '') : esc(w.planning || 'counters unobserved');
+    const observed = w.observedAt ? compactEventTime(w.observedAt, tz) : 'time unobserved';
+    return '<div class="window' + (current ? '' : ' historical-window') + '"><div class="row"><span>' + esc(w.name) + (w.native ? '' : ' · planning') + '</span></div>'
+      + (current ? '<div class="quota-reading"><b>' + quota + '</b></div>' : '<div class="historical-reading"><b>Historical reading · not current capacity</b><span>Observed ' + observed + (w.resetsAt ? ' · reset reported ' + compactEventTime(w.resetsAt, tz) : ' · reset time unobserved') + '</span></div>')
+      + (current ? (w.percent == null ? '<div class="unknown-track"></div>' : C.bar(Math.round(w.percent), 100)) : '<div class="unknown-track historical-track" aria-label="Historical reading, not current capacity"></div>')
+      + '<div class="quota-facts"><span><b>Observed quota</b> · ' + (current ? 'current: ' : 'historical: ') + quota + '</span>'
+      + '<span><b>Source freshness</b> · ' + esc(w.freshness) + '</span>'
+      + '<span><b>Dispatch authorization</b> · ' + (authValue == null ? 'not observed in this snapshot' : esc(authValue)) + '</span>' + authDetail
+      + (current && w.resetsAt ? '<span><b>Reset reported</b> · ' + compactEventTime(w.resetsAt, tz) + '</span>' : '') + '</div>'
+      + '<small>' + (w.native ? 'native quota window' : 'declared planning allowance, not a native quota') + (w.pool ? ' · pool ' + esc(w.pool) : '') + '</small></div>';
   }
   function workersBlock(p, rr) {
     const w = rr.workers;
@@ -708,20 +754,22 @@
     const anyWindows = windowsByProject.some((x) => x.windows.length);
     const ws = workerSummary(ctx);
     return '<div class="page-stack">'
-      + C.observedNotice('<b>REAL / OBSERVED.</b> Route names below are this pack\'s routing vocabulary, not observations: provider identity is not assumed from pool ids, no route is qualified by appearing here, and historical samples are not dispatch admission.')
+      + C.observedNotice('<b>REAL / OBSERVED.</b> Route vocabulary and native quota readings are shown from this snapshot.')
+      + '<details class="capacity-explanation"><summary>Route vocabulary and reading boundaries</summary><p>Names below are this pack\'s routing vocabulary, not observations. Provider identity is not assumed from pool ids; no route is qualified by appearing here; historical samples are not dispatch admission. Quota readings belong to their source pool and freshness.</p></details>'
       + '<div class="grid capacity-layout"><section class="panel">' + C.head('Eight-route vocabulary', '<span class="meta">visibility entries · no qualification claimed</span>')
-      + '<div role="group" aria-label="Route vocabulary">' + D.ROUTE_VOCABULARY.map((id) => '<div class="provider-select" aria-label="route ' + esc(id) + '"><span><b>' + esc(id) + '</b><small>vocabulary entry</small></span><span>no quota observation attached<small>identity not assumed · not qualified</small></span><span class="meta">—</span></div>').join('') + '</div>'
-      + '<div class="scope-note">Observed native windows (when a source publishes them) are listed separately below with their own pool attribution.</div></section>'
-      + '<section class="panel provider-detail">' + C.head('Declared worker readings', C.chip(ws.availability.AVAILABLE + ' available'))
+      + '<p class="route-note">Identity is not assumed and qualification is not claimed for vocabulary entries.</p>'
+      + '<div role="group" aria-label="Route vocabulary">' + D.ROUTE_VOCABULARY.map((id) => { const names = { codex: 'Codex', claude: 'Claude', glm: 'GLM', vendor_d: 'Vendor D', vendor_g: 'Vendor G', vendor_x: 'Vendor X', kimi: 'Kimi', qwen: 'Qwen' }; return '<div class="provider-select" aria-label="route ' + esc(id) + '"><span><b>' + names[id] + '</b><small>' + esc(id) + '</small></span><span>no quota observation attached<small>observation state: not observed</small></span><span class="meta">—</span></div>'; }).join('') + '</div>'
+      + '<div class="scope-note">Observed native windows (when a source publishes them) are listed separately below with their own pool attribution.</div>'
+      + '</section><section class="panel provider-detail">' + C.head('Declared worker readings', C.chip(ws.availability.AVAILABLE + ' available'))
       + C.fact('Worker readings', ws.availability.AVAILABLE + ' available · ' + ws.availability.PARTIAL + ' partial · ' + ws.availability.UNAVAILABLE + ' unavailable')
       + C.fact('Declared rows', String(ws.rows))
       + C.fact('Running total', ws.runningKnown ? String(ws.running) : 'unknown — a partial population is not counted')
       + C.fact('Roles', 'unobserved without the coordination contract — a worker count is never a role')
       + '<div class="scope-note">Stale worker rows are declared evidence, not current activity; freshness is per row on the Project Workspace page.</div></section></div>'
       + (anyWindows ? '<section class="panel">' + C.head('Observed native quota windows', '<span class="meta">each window its own reading · never summed across pools</span>')
-        + windowsByProject.map(({ p, windows }) => windows.length ? '<h3>' + esc(p.name) + '</h3>' + windows.map(windowRow).join('') : '').join('')
+        + windowsByProject.map(({ p, windows }) => windows.length ? '<h3>' + esc(p.name) + '</h3>' + windows.map((w) => windowRow(w, ctx.prefs.tz, p.resources)).join('') : '').join('')
         + '<div class="scope-note">Native windows keep their own denominators and freshness verdicts; allocation is a different measure and is never rendered as quota.</div></section>' : '')
-      + C.unavailable('Allocation & utilization unavailable', 'No allocation or utilization contract exists in the frozen live snapshot: active/declared slots, token totals and request outcomes are not established, and none are invented here.', ctx.mode)
+      + '<details class="capacity-explanation"><summary>Allocation & utilization unavailable</summary><p>No allocation or utilization contract exists in the frozen live snapshot: active/declared slots, token totals and request outcomes are not established, and none are invented here.</p></details>'
       + '</div>';
   }
   function demoProviderDetail(p, dispatches) {
@@ -834,11 +882,10 @@
     const localPanel = localDaily && rangeValid
       ? C.heatmap('local', localDaily, range.start, range.end, { title: 'Local Git', unit: 'commits' })
       : C.unavailable('Local daily counts unavailable', 'No complete observed daily series is attached for every repository in this scope, so no local heatmap is drawn — an unobserved series is not a zero series.', ctx.mode);
-    const remotePanel = attached.some((p) => p.git.git.remote)
-      ? (remoteDaily && rangeValid
-        ? C.heatmap('remote', remoteDaily, range.start, range.end, { title: 'GitHub', unit: 'commits' })
-        : C.unavailable('Remote daily counts unavailable', 'A comparable remote ref exists, but its daily series is not completely observed for this scope, so no remote heatmap is drawn.', ctx.mode))
-      : C.unavailable('No comparable remote observed', 'A missing remote is unavailable, never a zero heatmap. No GitHub request is made.', ctx.mode);
+    const hasComparableRemote = attached.some((p) => p.git.git.remote && p.git.git.comparable);
+    const remotePanel = hasComparableRemote
+      ? '<section class="panel unavailable-note">Remote observation present — no remote count is rendered; public and private histories are separate lineages.</section>'
+      : '<section class="panel unavailable-note"><b>No comparable remote observation</b> — public and private histories are separate lineages and are never compared by commit count</section>';
     return header + scopeNote + windowNote
       + '<div class="git-comparison">'
       + localPanel
@@ -851,13 +898,13 @@
         if (!projectLocal && attached.length > 1) {
           return '<div class="git-repo compact-repo"><div class="row spread"><h3>' + esc(p.name) + '</h3>' + C.chip(rel ? (rel.behind ? 'Diverged' : 'Local work ahead') : 'Remote not comparable') + '</div>'
             + '<div class="repo-summary"><span>' + esc(g.local.branch || 'branch unobserved') + '</span><b>' + (rel ? rel.ahead + ' ahead · ' + rel.behind + ' behind' : 'ahead/behind unavailable') + '</b>'
-            + '<span>' + D.fmtInt(g.local.total) + ' local' + (g.remote ? ' / ' + D.fmtInt(g.remote.total) + ' remote' : ' / remote unobserved') + ' · 365d</span></div>'
+            + '<span>' + D.fmtInt(g.local.total) + ' local · ' + (g.remote ? 'remote observation present' : 'remote unobserved') + ' · 365d</span></div>'
             + C.route('projectgit', 'button small', 'Project Git detail ↗', { project: p.id }) + '</div>';
         }
         return '<div class="git-repo"><div class="row spread"><h3>' + esc(p.name) + '</h3>' + C.chip(rel ? (rel.behind ? 'Diverged' : 'Local work ahead') : 'Remote not comparable') + '</div>'
           + C.properties([
             ['Branch', g.local.branch || 'unobserved'],
-            ['Local / remote commits', D.fmtInt(g.local.total) + ' / ' + (g.remote ? D.fmtInt(g.remote.total) : 'unobserved') + ' · rolling scope'],
+            ['Local commits', D.fmtInt(g.local.total) + ' · rolling scope'],
             ['Comparable refs', g.local.head && g.remote ? g.local.head + ' ↔ ' + g.remote.head : 'not established'],
             ['Ahead / behind', rel ? rel.ahead + ' / ' + rel.behind + ' · declared object-set difference' : 'unavailable'],
             ['Unpublished work', rel ? rel.ahead + ' · declared identity difference, never total subtraction' : 'unavailable'],
@@ -874,8 +921,8 @@
           ['Range', rangeValid ? range.start + ' → ' + range.end : 'not established'],
           ['GitHub profile calendar', 'not collected · different metric'],
         ])
-        + '<div class="boundary-note"><h3>Rewritten history is a separate lineage</h3><p>Private and public sanitized histories are not comparable without an authorized verified mapping; none is included or inferred here.</p></div>'
-        + '<div class="scope-note">Read-only projection. This UI never fetches, queries GitHub, changes refs or requests permissions.</div></section></div></div>';
+        + '<details class="git-provenance"><summary>Provenance</summary><div class="boundary-note"><h3>Rewritten history is a separate lineage</h3><p>Private and public sanitized histories are not comparable without an authorized verified mapping; none is included or inferred here.</p></div>'
+        + '<p class="scope-note">Read-only projection. This UI never fetches, queries GitHub, changes refs or requests permissions.</p></details></section></div></div>';
   }
 
   /* --- coordination ------------------------------------------------------------------ */

@@ -41,6 +41,7 @@
   let telemetry = null;
   let dialogOpener = null;
   let dialogOpenerKey = null;
+  let ringFitFrame = null;
 
   /* --- preferences: allowlisted presentation values only ------------------------------ */
   let storageOk = true; /* a refused localStorage keeps the session working, just unpersisted */
@@ -178,10 +179,12 @@
        .nav-label collapses with the rail, so each anchor also carries the same label as an
        escaped aria-label + title (the accessible name never disappears with the icon rail)
        and aria-current="page" marks the anchor whose destination IS the current page. */
+    const parents = { project: 'projects', projectgit: 'git', coordination: 'execution' };
+    const activePage = parents[state.page] || state.page;
     return P.NAV.map(([id, label]) =>
-      '<a class="nav-item' + (state.page === id ? ' active' : '') + '" href="#' + id + '" data-page="' + id + '"'
+      '<a class="nav-item' + (activePage === id ? ' active' : '') + '" href="#' + id + '" data-page="' + id + '"'
       + ' aria-label="' + C.esc(label) + '" title="' + C.esc(label) + '"'
-      + (state.page === id ? ' aria-current="page"' : '') + '>'
+      + (activePage === id ? ' aria-current="page"' : '') + '>'
       + C.icon(id) + '<span class="nav-label">' + C.esc(label) + '</span></a>').join('');
   }
   function modeChrome() {
@@ -274,6 +277,7 @@
     if (key && document.activeElement !== before) restoreFocus(key);
     modeChrome();
     updateAppearanceReadout(); /* the token grid shows the values THIS render actually applied */
+    C.fitRingLabels(document);
   }
 
   /* --- transport badge (independent of every source freshness) --------------------------- */
@@ -295,6 +299,7 @@
     dialogOpenerKey = focusedKey(dialogOpener);            /* a live revision may replace the opener node */
     $('#dialog-title').textContent = title;
     setHTML($('#dialog-body'), bodyHTML);
+    C.fitRingLabels($('#dialog-body'));
     $('#dialog-scope').textContent = scopeNote || 'Read-only inspection · no operational actions exist in this UI';
     $('#dialog-mode').textContent = mode === 'demo' ? 'DEMO / SYNTHETIC DATA' : 'REAL / OBSERVED';
     if (!dlg.open) dlg.showModal();
@@ -331,6 +336,13 @@
   function projectIds() { return snapshot ? snapshot.projects.map((p) => p.id) : []; }
   function wireEvents() {
     global.addEventListener('hashchange', () => { parseHash(); render(); });
+    global.addEventListener('resize', () => {
+      if (ringFitFrame !== null) return;
+      ringFitFrame = global.requestAnimationFrame(() => {
+        ringFitFrame = null;
+        C.fitRingLabels(document);
+      });
+    });
 
     document.addEventListener('click', (ev) => {
       /* A native disclosure nested inside a routed panel (the REAL decision hero's
@@ -480,7 +492,7 @@
   }
 
   global.MCApp = {
-    boot, render, state,
+    boot, render, state, navHTML,
     get mode() { return mode; },
     get snapshot() { return snapshot; },
     get prefs() { return prefs; },

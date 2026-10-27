@@ -47,11 +47,94 @@
   function ring(n, d, cls, label) {
     const p = D.percentOf(n, d);
     const known = p !== null;
+    const ringLabel = label != null ? String(label) : known ? p + '%' : '—';
+    const ariaLabel = known ? esc(n) + ' of ' + esc(d) + '; ' + p + ' percent'
+      : (label != null && ringLabel !== '—' ? esc(ringLabel) + '; Unmeasured, not zero' : 'Unmeasured, not zero');
     return '<div class="ring ' + (cls || '') + ' ' + (known ? '' : 'unknown') + '" role="img" aria-label="'
-      + (known ? esc(n) + ' of ' + esc(d) + '; ' + p + ' percent' : 'Unmeasured, not zero') + '"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="44" fill="none" stroke="#3a3a3a" stroke-width="6"'
+      + ariaLabel + '"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="44" fill="none" stroke="#3a3a3a" stroke-width="6"'
       + (known ? '' : ' stroke-dasharray="3 5"') + '/>'
       + (known ? '<circle cx="50" cy="50" r="44" fill="none" stroke="#eee" stroke-width="6" pathLength="100" stroke-dasharray="' + p + ' 100"/>' : '')
-      + '</svg><strong>' + (label != null ? esc(label) : (known ? p + '%' : '—')) + '</strong></div>';
+      + '</svg><strong>' + esc(ringLabel) + '</strong></div>';
+  }
+  // Canvas metrics can differ from rendered ink by about 1px across engines.
+  const KEEP_CLEARANCE_PX = 0.1;
+  // Reduced labels retain at least 1px plus 0.5px for sub-pixel rounding.
+  const REDUCE_CLEARANCE_PX = 1.5;
+  function ringLabelPlan({ sizePx, preferredPx, scale, measure }) {
+    if (!Number.isFinite(sizePx) || sizePx <= 0 || !Number.isFinite(preferredPx) || preferredPx <= 0) return null;
+    const pref = Math.max(11, preferredPx);
+    const radius = 0.41 * sizePx;
+    const fits = (f, clearance) => {
+      const m = measure(f);
+      return Math.hypot(Math.abs(m.dx) + m.width / 2, Math.abs(m.dy) + m.height / 2) <= radius - clearance;
+    };
+    if (fits(pref, KEEP_CLEARANCE_PX)) return { placement: 'inside', fontPx: pref };
+    for (let f = Math.floor(pref * 4) / 4; f >= 11; f -= 0.25) {
+      if (f < pref && fits(f, REDUCE_CLEARANCE_PX)) return { placement: 'inside', fontPx: f };
+    }
+    const factor = Number.isFinite(scale) ? scale : 1;
+    return { placement: 'outside', fontPx: Math.max(11, Math.min(pref, 12 * factor)) };
+  }
+  function fitRingLabels(root) {
+    if (typeof document === 'undefined' || !root) return;
+    const rings = [];
+    if (root.matches && root.matches('.ring')) rings.push(root);
+    if (root.querySelectorAll) rings.push(...root.querySelectorAll('.ring'));
+    const items = rings.map((ring) => ({ ring, strong: ring.querySelector('strong') })).filter((x) => x.strong);
+    for (const { ring, strong } of items) {
+      ring.classList.remove('ring-label-outside');
+      ring.style.removeProperty('margin-bottom');
+      ring.style.removeProperty('margin-left');
+      ring.style.removeProperty('margin-right');
+      strong.style.removeProperty('font-size');
+    }
+    let ctx = null;
+    const canvas = document.createElement('canvas');
+    ctx = canvas.getContext('2d');
+    const plans = items.map(({ ring, strong }) => {
+      const ringStyle = getComputedStyle(ring);
+      const labelStyle = getComputedStyle(strong);
+      const sizePx = parseFloat(ringStyle.width);
+      const preferredPx = parseFloat(labelStyle.fontSize);
+      const scale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--scale'));
+      const marginBottom = parseFloat(ringStyle.marginBottom) || 0;
+      const text = strong.textContent;
+      const n = [...text].length;
+      const ls = parseFloat(labelStyle.letterSpacing) || 0;
+      const measure = (f) => {
+        ctx.font = labelStyle.fontStyle + ' ' + labelStyle.fontWeight + ' ' + f + 'px ' + labelStyle.fontFamily;
+        const m = ctx.measureText(text);
+        const width = m.actualBoundingBoxLeft + m.actualBoundingBoxRight + ls * (n - 1);
+        const height = m.actualBoundingBoxAscent + m.actualBoundingBoxDescent;
+        const advance = m.width + ls * n;
+        let dy;
+        if (Number.isFinite(m.fontBoundingBoxAscent) && Number.isFinite(m.fontBoundingBoxDescent)) {
+          dy = ((m.actualBoundingBoxDescent - m.actualBoundingBoxAscent)
+            - (m.fontBoundingBoxDescent - m.fontBoundingBoxAscent)) / 2;
+        } else dy = Math.abs(m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+        const dx = (m.actualBoundingBoxRight - m.actualBoundingBoxLeft + ls * (n - 1)) / 2 - advance / 2;
+        return { width, height, dx, dy, advance };
+      };
+      const plan = ringLabelPlan({ sizePx, preferredPx, scale, measure });
+      const plannedAdvance = plan ? measure(plan.fontPx).advance : 0;
+      return { ring, strong, sizePx, preferredPx, marginBottom, plannedAdvance, plan };
+    });
+    for (const item of plans) {
+      const { ring, strong, preferredPx, marginBottom, plannedAdvance, plan } = item;
+      if (!plan) continue;
+      if (plan.placement === 'inside') {
+        if (plan.fontPx !== preferredPx) strong.style.fontSize = (Math.round(plan.fontPx * 100) / 100) + 'px';
+      } else {
+        strong.style.fontSize = (Math.round(plan.fontPx * 100) / 100) + 'px';
+        ring.classList.add('ring-label-outside');
+        ring.style.marginBottom = Math.max(marginBottom, Math.ceil(4 + 1.2 * plan.fontPx)) + 'px';
+        if (plannedAdvance > item.sizePx) {
+          const side = Math.ceil((plannedAdvance - item.sizePx) / 2) + 'px';
+          ring.style.marginLeft = side;
+          ring.style.marginRight = side;
+        }
+      }
+    }
   }
   function bar(n, d) {
     const p = D.percentOf(n, d);
@@ -327,7 +410,7 @@
       + '<div class="token-grid" id="token-grid"></div>'
       + '<div class="meta">Values are read back from the computed CSS the browser actually applied after every render and preference change — never from a hardcoded token table. Actual applied geometry (panel padding, stack row gap, chart height, graph detail visibility, resolved secondary text and the live sidebar width), not the stored preference strings.</div>'
       + '</section>'
-      + '<section class="panel">' + head('Accessibility &amp; interaction defaults') + '<div class="stat-grid">'
+      + '<section class="panel">' + head('Accessibility & interaction defaults') + '<div class="stat-grid">'
       + stat('Keyboard', 'Visible focus', 'rail links keep labels when collapsed')
       + stat('Dialogs', 'Escape / close', 'focus returns to the opener')
       + stat('Motion', 'Reduced supported', 'OS setting or explicit preference — never weakened')
@@ -337,7 +420,7 @@
 
   global.MCComponents = {
     esc, fmt, icon, glyph, chip, modeTag, head, arrow, fact, stat, properties, route, button,
-    ring, bar, segments, histogram, etaBand, etaText, unavailable, observedNotice,
+    ring, ringLabelPlan, fitRingLabels, bar, segments, histogram, etaBand, etaText, unavailable, observedNotice,
     connPill, healthSection, heatmap, gitStrip, freshnessChip, monthLabels,
     appearanceSettings, SAMPLE_MOMENT_ISO,
   };

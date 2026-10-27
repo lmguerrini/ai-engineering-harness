@@ -668,7 +668,7 @@ control(async function aLateUnhandledRejectionCannotPassTheVerdict() {
 
   const noRemote = D.validateSnapshot(snapshotBody([projectRow('p')]), NOW).snapshot;
   const pageNoRemote = P.gitPage({ snapshot: noRemote, mode: 'real', prefs: D.validatePrefs(null), state: { gitScope: 'all' }, project: noRemote.projects[0] });
-  includes(pageNoRemote, 'No comparable remote observed', 'a missing remote renders unavailable, never a zero heatmap');
+  includes(pageNoRemote, 'No comparable remote observation</b> — public and private histories are separate lineages and are never compared by commit count', 'a missing remote renders the one-line lineage boundary');
 })();
 
 (function subsetScopeIsDisclosed() {
@@ -684,7 +684,58 @@ control(async function aLateUnhandledRejectionCannotPassTheVerdict() {
   const snap = D.validateSnapshot(snapshotBody([projectRow('p', { git: gitEnvelope({ availability: 'PARTIAL', reason: 'the remote comparison could not be computed' }) })]), NOW).snapshot;
   const page = P.gitPage({ snapshot: snap, mode: 'real', prefs: D.validatePrefs(null), state: { gitScope: 'all' }, project: snap.projects[0] });
   includes(page, 'data-heatmap-day', 'PARTIAL local observations still draw the LOCAL heatmap');
-  includes(page, 'No comparable remote observed', 'the independently unavailable remote renders unavailable');
+  includes(page, 'No comparable remote observation</b> — public and private histories are separate lineages and are never compared by commit count', 'the independently unavailable remote renders the one-line lineage boundary');
+})();
+
+/* ==================================== native quota honesty -------------------------- */
+(function quotaFreshnessAndVocabulary() {
+  const resource = (freshness, observed, extra = {}) => ({
+    pool_id: 'pool-a', kind: 'native', window: 'rolling_5h', window_name: 'rolling_5h',
+    native_remaining: 42, native_limit: 100, native_unit: 'tokens', availability: 'AVAILABLE',
+    freshness, observed_at: observed, resets_at: '2026-10-22T15:00:00+00:00', ...extra,
+  });
+  const render = (resources) => {
+    const snap = D.validateSnapshot(snapshotBody([projectRow('quota', { resources })]), NOW).snapshot;
+    return P.capacity({ snapshot: snap, mode: 'real', prefs: D.validatePrefs({ tz: 'UTC' }), state: {}, project: snap.projects[0] });
+  };
+  const stale = render([resource('STALE', '2026-09-01T09:30:00+00:00')]);
+  ok(stale.includes('Historical reading · not current capacity'), 'stale quota is explicitly historical');
+  ok(stale.includes('datetime="2026-09-01T09:30:00+00:00"'), 'historical observed time keeps its exact ISO');
+  ok(stale.includes('datetime="2026-10-22T15:00:00+00:00"'), 'reported reset keeps its exact ISO');
+  const staleWindow = (stale.match(/<div class="window historical-window"[\s\S]*?<\/div>/) || [''])[0];
+  excludes(staleWindow, 'class="track', 'stale window never draws a current filled bar');
+  includes(stale, 'Source freshness', 'quota facts include source freshness separately');
+  includes(stale, 'Dispatch authorization</b> · not observed in this snapshot', 'no dispatch authorization is inferred');
+  ok(!/\b(?:AVAILABLE|qualified|disabled)\b/.test((stale.match(/<div class="window historical-window"[\s\S]*?<\/div>/) || [''])[0]), 'a quota pool does not imply availability, qualification or disabled status');
+  const fresh = render([resource('FRESH', '2026-10-22T09:30:00+00:00')]);
+  ok(/class="window"[\s\S]*?class="track"/.test(fresh), 'fresh quota keeps the current filled bar');
+  ok(fresh.includes('Observed quota</b> · current:'), 'fresh quota is identified as current');
+  const authorized = render([resource('FRESH', '2026-10-22T09:30:00+00:00', { route_authorization: 'route policy says inspect only' })]);
+  ok(authorized.includes('Dispatch authorization</b> · route policy says inspect only'), 'an explicit authorization field is shown verbatim');
+  const vocabulary = render([]);
+  for (const [id, name] of Object.entries({ codex: 'Codex', claude: 'Claude', glm: 'GLM', vendor_d: 'Vendor D', vendor_g: 'Vendor G', vendor_x: 'Vendor X', kimi: 'Kimi', qwen: 'Qwen' })) {
+    includes(vocabulary, '<b>' + name + '</b><small>' + id + '</small>', name + ' has a readable name and original id');
+  }
+})();
+
+(function gitRemoteNeverShowsCountsAndDisclosesProvenance() {
+  const snap = D.validateSnapshot(snapshotBody([projectRow('git', { git: gitEnvelope({ comparable: true, ahead: 1, behind: 0, remote: { daily: [], total: 73, last_commit: 'remote', branch: 'main', head: 'r1' } }) })]), NOW).snapshot;
+  const page = P.gitPage({ snapshot: snap, mode: 'real', prefs: D.validatePrefs(null), state: { gitScope: 'all' }, project: snap.projects[0] }, true);
+  ok(page.includes('data-heatmap-day'), 'the project Git view keeps the observed local heatmap');
+  ok(page.includes('<details class="git-provenance"><summary>Provenance</summary>'), 'Git provenance is disclosed in details');
+  excludes(page, D.fmtInt(snap.projects[0].git.git.remote.total), 'the remote commit count is never rendered');
+})();
+
+(function navigationParentActiveStates() {
+  const pages = ['overview', 'projects', 'project', 'execution', 'quality', 'activity', 'capacity', 'decisions', 'git', 'projectgit', 'coordination', 'settings'];
+  for (const page of pages) {
+    MCApp.state.page = page;
+    const html = MCApp.navHTML();
+    eq((html.match(/ class="nav-item[^\"]* active/g) || []).length, 1, page + ' has exactly one active navigation item');
+    eq((html.match(/aria-current="page"/g) || []).length, 1, page + ' has exactly one aria-current item');
+    const parent = { project: 'projects', projectgit: 'git', coordination: 'execution' }[page] || page;
+    ok(new RegExp('data-page="' + parent + '"[^>]*aria-current="page"').test(html), page + ' maps to its expected navigation item');
+  }
 })();
 
 /* ==================================== navigation + rendering contracts (both modes) -- */
@@ -713,6 +764,327 @@ control(async function aLateUnhandledRejectionCannotPassTheVerdict() {
   for (const n of nav) includes(String(P.projectCard(ctxReal, real.projects[0])), 'data-page', 'project cards navigate');
 })();
 
+(function projectEvidenceUsesStructuredCards() {
+  const render = (rows, resources = []) => {
+    const snap = D.validateSnapshot(snapshotBody([projectRow('evidence', { verification: rows, resources })]), NOW).snapshot;
+    return String(P.project({ snapshot: snap, mode: 'real', prefs: D.validatePrefs({ tz: 'UTC' }), state: {}, project: snap.projects[0] }));
+  };
+  const outsideTechnicalDetails = (html) => html.replace(/<pre>[\s\S]*?<\/pre>/g, '');
+  const real = render([{ name: 'acceptance_repairs', kind: 'record', schema: 'rp-coordination-1', value: '{"mode":"coordination"}', summary: { mode: 'observed', observed_at: '2026-10-25T12:00:00Z', assignments: 2 }, detail: '{"mode":"coordination"}' }]);
+  includes(real, 'View technical details', 'Project evidence uses the shared technical details disclosure');
+  includes(real, 'acceptance_repairs · ', 'Project evidence includes provenance key and project');
+  excludes(real.replace(/<pre>[\s\S]*?<\/pre>/g, ''), '{&quot;', 'structured evidence JSON is outside ordinary presentation only in pre');
+  const legacyValue = '{"source":"legacy","nested":{"declared":true}}';
+  const legacy = render([{ name: 'legacy', value: legacyValue }]);
+  includes(legacy, 'structured record · no summary declared by the source', 'legacy JSON receives neutral summary fallback');
+  includes(legacy, '<pre>' + legacyValue.replace(/"/g, '&quot;') + '</pre>', 'legacy JSON is retained, escaped, in technical details');
+  excludes(legacy.replace(/<pre>[\s\S]*?<\/pre>/g, ''), legacyValue.replace(/"/g, '&quot;'), 'legacy JSON never appears in ordinary presentation');
+  const missionRecord = { scope: 'mission scope', population_id: 'population-a', mode: 'REAL', complete: true, declared_tasks: 8, capabilities: 3, payload: 'm'.repeat(280) };
+  const coordinationRecord = { mode: 'coordination mode', assignments: 12, payload: 'c'.repeat(280) };
+  const plainRecord = Object.fromEntries(Array.from({ length: 30 }, (_, i) => ['key' + i, 'value' + i]));
+  const longList = Array.from({ length: 60 }, (_, i) => 'item-' + i);
+  const serverRow = (name, record, kind, schema, summary) => {
+    const compactPython = JSON.stringify(record).replace(/,/g, ', ').replace(/:/g, ': ');
+    return { name, kind, schema, summary, detail: JSON.stringify(record, null, 2), value: compactPython.slice(0, 200) };
+  };
+  const shapedRows = [
+    serverRow('mission-shaped', missionRecord, 'record', 'rp-mission-1', { scope: missionRecord.scope, population_id: missionRecord.population_id, mode: missionRecord.mode, complete: true, declared_tasks: 8, capabilities: 3 }),
+    serverRow('coord-shaped', coordinationRecord, 'record', 'rp-coordination-1', { mode: coordinationRecord.mode, assignments: 12 }),
+    serverRow('plain-shaped', plainRecord, 'record', null, { fields: ['key0', 'key1', 'key2'] }),
+    serverRow('list-shaped', longList, 'list', null, { items: 60 }),
+  ];
+  for (const row of shapedRows) eq(row.value.length, 200, row.name + ' matches the server 200-character excerpt shape');
+  const shaped = render(shapedRows);
+  excludes(shaped, 'declared structured value is not valid JSON', 'valid technical details win over clipped legacy values');
+  excludes(shaped, 'Value abbreviated by the 200-character display limit', 'complete technical detail is not classified from the clipped display field');
+  includes(shaped, '<dd>mission scope</dd>', 'mission declared scope remains visible');
+  includes(shaped, '<dd>population-a</dd>', 'mission declared population remains visible');
+  includes(shaped, '<dd>Declared complete</dd>', 'mission declared completion remains visible');
+  includes(shaped, '<dd>8</dd>', 'mission declared task count remains visible');
+  includes(shaped, '<dd>3</dd>', 'mission declared capability count remains visible');
+  includes(shaped, '<dd>12</dd>', 'coordination declared assignments remain visible');
+  includes(shaped, 'structured record · 3 fields', 'plain record declared summary remains visible');
+  includes(shaped, '<dd>60</dd>', 'list declared item count remains visible');
+  excludes(outsideTechnicalDetails(shaped), '{"', 'unescaped JSON is absent outside technical details');
+  excludes(outsideTechnicalDetails(shaped), '{&quot;', 'escaped JSON is absent outside technical details');
+  includes(shaped, '<pre>{\n  &quot;scope&quot;:', 'pretty technical JSON remains in preformatted details');
+  const legacyExcerptValue = JSON.stringify({ source: 'legacy', payload: 'z'.repeat(240) }).replace(/,/g, ', ').replace(/:/g, ': ').slice(0, 200);
+  const legacyExcerpt = render([{ name: 'legacy clipped JSON', value: legacyExcerptValue }]);
+  eq(legacyExcerptValue.length, 200, 'legacy excerpt is exactly the source field limit');
+  excludes(legacyExcerpt, 'declared structured value is not valid JSON', 'legacy clipped JSON is not mislabeled malformed');
+  includes(legacyExcerpt, 'Value reaches the source\'s 200-character limit and may be abbreviated', 'exact-limit excerpt is classified by source length');
+  excludes(outsideTechnicalDetails(legacyExcerpt), legacyExcerptValue.replace(/"/g, '&quot;'), 'legacy JSON excerpt stays in technical details');
+  const truncatedBroken = render([{ name: 'truncated detail', kind: 'record', value: '{also broken', detail: '{still broken', detail_truncated: true, summary: { fields: ['declared'] } }]);
+  excludes(truncatedBroken, 'declared structured value is not valid JSON', 'truncated unparsable technical detail is abbreviated rather than malformed');
+  includes(truncatedBroken, 'Technical detail truncated by the source', 'source detail truncation is described accurately');
+  includes(truncatedBroken, 'structured record · 1 fields', 'truncated detail does not remove declared summary');
+  const abbreviatedRecord = render([{ name: 'abbreviated record', kind: 'list', value: 'x'.repeat(240) }]);
+  excludes(outsideTechnicalDetails(abbreviatedRecord), 'x'.repeat(30), 'abbreviated non-text excerpt stays out of inline presentation');
+  includes(abbreviatedRecord, 'Value abbreviated by the 200-character display limit · full source value is not available here', 'sanitizer-clipped value note describes unavailable source');
+  const detailOnly = render([{ name: 'detail only value', kind: 'record', value: 'not rendered inline', detail: 'value shown only in details' }]);
+  includes(detailOnly, '<pre>value shown only in details</pre>', 'value shown only in technical details remains available');
+  excludes(outsideTechnicalDetails(detailOnly), 'value shown only in details', 'details-only value does not leak inline');
+  const demoText = render([{ name: 'synthetic suite', kind: 'text', value: '4 passed / 0 failed cases (synthetic)', summary: { status: '4 passed / 0 failed cases (synthetic)' } }]);
+  includes(demoText, '4 passed / 0 failed cases (synthetic)', 'plain text evidence remains readable');
+  const realScalarSnap = D.validateSnapshot(snapshotBody([projectRow('real-scalar', { verification: [{ name: 'scalar check', value: '4 passed / 0 failed cases (synthetic)' }] })]), NOW).snapshot;
+  const realScalarHtml = String(P.project({ snapshot: realScalarSnap, mode: 'real', prefs: D.validatePrefs({ tz: 'UTC' }), state: {}, project: realScalarSnap.projects[0] }));
+  const realScalarOrdinary = realScalarHtml.replace(/<pre>[\s\S]*?<\/pre>/g, '');
+  includes(realScalarOrdinary, '<p class="evidence-status">4 passed / 0 failed cases (synthetic)</p>', 'REAL sanitizer path keeps a no-kind plain value visible outside technical details');
+  excludes(realScalarOrdinary, '<p class="evidence-fallback">not declared</p>', 'REAL no-kind plain value does not use the not declared summary fallback');
+  const malformed = render([{ name: 'broken', kind: 'record', value: '{broken JSON' }]);
+  includes(malformed, 'unavailable · declared structured value is not valid JSON', 'malformed declared record is explicitly unavailable');
+  includes(malformed, '<pre>{broken JSON</pre>', 'malformed declared record remains available in technical details');
+  includes(malformed, 'Observed time not declared · freshness not declared', 'unknown timing remains explicit');
+  includes(malformed, 'unavailable · declared structured value is not valid JSON', 'malformed declared record remains explicitly classified');
+  const malformedWithSummary = render([{ name: 'broken summary', kind: 'record', value: '{broken JSON', schema: 'rp-mission-1', summary: { scope: 'kept scope', complete: true } }]);
+  includes(malformedWithSummary, '<dd>kept scope</dd>', 'malformed note appends without replacing declared fields');
+  includes(malformedWithSummary, 'unavailable · declared structured value is not valid JSON', 'malformed note is appended to declared fields');
+  const scalar = render([{ name: 'count', value: '42' }]);
+  includes(scalar, '<p class="evidence-status">42</p>', 'JSON scalar remains ordinary inline text');
+  for (const [kind, scalarJson] of [['record', '42'], ['list', 'true'], ['record', 'null']]) {
+    const scalarEvidence = render([{ name: 'valid JSON scalar', kind, value: scalarJson }]);
+    excludes(scalarEvidence, 'declared structured value is not valid JSON', kind + ' JSON scalar is valid JSON');
+    includes(outsideTechnicalDetails(scalarEvidence), scalarJson, kind + ' JSON scalar is shown as ordinary text');
+  }
+  const truncatedSource = '{"payload":"' + 'x'.repeat(240) + '"}';
+  const abbreviated = render([{ name: 'long record', kind: 'record', value: truncatedSource }]);
+  includes(abbreviated, 'Value abbreviated by the 200-character display limit · full source value is not available here', 'valid oversized JSON is classified as abbreviated');
+  includes(abbreviated, '<pre>{&quot;payload&quot;:&quot;' + 'x'.repeat(187) + '…</pre>', 'abbreviated excerpt is available in technical details');
+  excludes(abbreviated, 'declared structured value is not valid JSON', 'abbreviated JSON is never called malformed');
+  const abbreviatedText = render([{ name: 'long text', kind: 'text', value: 'x'.repeat(240) }]);
+  includes(abbreviatedText, '<p class="evidence-status">' + 'x'.repeat(199) + '…</p>', 'abbreviated value is inline only for declared text');
+  const draft = render([{ name: 'draft', value: '[draft] note' }]);
+  includes(draft, '<p class="evidence-status">[draft] note</p>', 'bracket prose is ordinary text');
+  const braceProse = render([{ name: 'note', value: '{ not a record' }]);
+  includes(braceProse, '<p class="evidence-status">{ not a record</p>', 'brace prose without structured kind is ordinary text');
+  includes(braceProse, 'type not declared', 'undeclared kind uses the undeclared type label');
+  const detailFallback = render([{ name: 'fallback detail', kind: 'record', value: 'source text' }]);
+  includes(detailFallback, '<pre>source text</pre>', 'technical details fall back to the value when detail is empty');
+  const fallbackText = render([{ name: 'inline fallback detail', value: 'source text' }]);
+  includes(fallbackText, 'No separate technical detail declared · the full source value is shown above', 'technical details avoid repeating a complete inline value');
+  eq((fallbackText.match(/source text/g) || []).length, 1, 'complete fallback value occurs only once');
+  const emptyStatus = render([{ name: 'empty status', kind: 'text', value: '', summary: { status: '   ' } }]);
+  excludes(emptyStatus, '<p class="evidence-status"></p>', 'empty text status does not render an empty paragraph');
+  ok(!/<p class="evidence-status">\s*<\/p>/.test(emptyStatus), 'whitespace status does not emit an empty evidence-status paragraph');
+  const whitespace = render([{ name: 'whitespace', value: '   ' }]);
+  includes(whitespace, '<pre>Technical details unavailable · not declared</pre>', 'whitespace-only value is unavailable');
+  excludes(whitespace, '<pre> </pre>', 'whitespace-only value does not become a blank technical pre');
+  const emptyRecord = render([{ name: 'empty record', kind: 'record', value: '{}', summary: { fields: [] } }]);
+  includes(emptyRecord, 'structured record · 0 fields', 'empty declared record restores the zero-fields condition');
+  const structuredStatus = render([{ name: 'structured status', kind: 'text', value: '', summary: { status: '{"ok":true}' } }]);
+  includes(structuredStatus, 'Structured status is available in technical details.', 'structured status gets a neutral inline note');
+  includes(structuredStatus, 'Declared status: {&quot;ok&quot;:true}', 'structured status is disclosed under a declared status line');
+  excludes(structuredStatus.replace(/<pre>[\s\S]*?<\/pre>/g, ''), '{&quot;ok&quot;', 'structured status is not shown inline');
+  const many = render(Array.from({ length: 8 }, (_, i) => ({ name: 'check' + i, kind: 'text', value: 'ok', summary: { status: 'ok' } })));
+  const windowResource = (authorization) => [{ pool_id: 'pool-a', window: 'hour', route_authorization: authorization, freshness: 'FRESH', native_remaining: 2, native_limit: 5, observed_at: '2026-10-25T12:00:00Z' }];
+  const windowHtml = render([], windowResource({ allowed: true, source: 'declared' }));
+  includes(windowHtml, 'structured authorization record', 'non-string route authorization is summarized without inline JSON');
+  includes(windowHtml, '<summary>View authorization details</summary><pre>{', 'non-string authorization source remains available in technical details');
+  includes(windowHtml, '&quot;allowed&quot;: true', 'authorization disclosure preserves its declared scalar value');
+  excludes(windowHtml.replace(/<pre>[\s\S]*?<\/pre>/g, ''), '{&quot;allowed&quot;', 'authorization JSON is absent from ordinary markup');
+  const authArray = render([], windowResource(['route-a', 'route-b']));
+  includes(authArray, 'structured authorization record', 'array authorization is summarized as structured');
+  const authBoolean = render([], windowResource(false));
+  includes(authBoolean, 'Dispatch authorization</b> · false', 'boolean authorization is rendered literally');
+  excludes(authBoolean, 'structured authorization record', 'boolean authorization is not labeled structured');
+  const authNumber = render([], windowResource(7));
+  includes(authNumber, 'Dispatch authorization</b> · 7', 'number authorization is rendered literally');
+  const authEmpty = render([], windowResource(''));
+  includes(authEmpty, 'Dispatch authorization</b> · declared empty', 'empty authorization string is explicitly declared empty');
+  const authNull = render([], windowResource(null));
+  includes(authNull, 'Dispatch authorization</b> · not observed in this snapshot', 'null authorization remains not observed');
+  includes(many, '2 more on ', 'Project evidence announces rows beyond its six-card slice');
+  ok((many.match(/class="evidence-card"/g) || []).length === 6, 'Project evidence renders at most six cards');
+})();
+
+(function ringLabelPlannerAndAccessibleDescriptions() {
+  const labels = ['18/36', '8/12', '100%', '120/240', '1000/2000', '7', '—'];
+  const sizes = [43, 44, 45, 52, 55, 56, 58, 60, 62, 64, 65, 66, 70, 72, 85, 88];
+  const preferred = [11, 13, 14, 17, 18, 20, 22, 23, 26];
+  const factors = [0.92, 1, 1.12];
+  const measureFor = (text, offset) => (f) => ({
+    width: 0.55 * [...text].length * f, height: 0.72 * f,
+    dx: offset ? 0.05 * f : 0, dy: offset ? 0.04 * f : 0,
+  });
+  for (const label of labels) for (const sizePx of sizes) for (const preferredPx of preferred) for (const offset of [false, true]) {
+    const measure = measureFor(label, offset);
+    const plan = C.ringLabelPlan({ sizePx, preferredPx, scale: 1, measure });
+    const fitsAt = (f, clearance) => { const m = measure(f); return Math.hypot(Math.abs(m.dx) + m.width / 2, Math.abs(m.dy) + m.height / 2) <= 0.41 * sizePx - clearance; };
+    const preferred = Math.max(11, preferredPx);
+    ok(plan && plan.fontPx >= 11, 'ring label plans never fall below the 11px floor');
+    if (fitsAt(preferred, 0.1)) {
+      eq(plan.placement, 'inside', 'a fitting preferred label stays inside');
+      eq(plan.fontPx, preferred, 'a fitting preferred label keeps its exact size');
+    } else {
+      ok(plan.placement === 'inside' || plan.placement === 'outside', 'overprinting preferred labels have a valid plan');
+      if (plan.placement === 'inside') {
+        ok(fitsAt(plan.fontPx, 1.5), 'shrunk ring label satisfies the strict ink-box fit inequality');
+        if (plan.fontPx + 0.25 !== preferred) ok(!fitsAt(plan.fontPx + 0.25, 1.5), 'next quarter-pixel size fails strict fit');
+      } else ok(!fitsAt(11, 1.5), 'outside placement is used only when no 11px label fits');
+    }
+    if (plan.placement === 'outside') for (const scale of factors) {
+      const outside = C.ringLabelPlan({ sizePx, preferredPx, scale, measure });
+      eq(outside.fontPx, Math.max(11, Math.min(Math.max(11, preferredPx), 12 * scale)), 'outside label size follows scale and floor');
+    }
+  }
+  let signedOffsetCase = null;
+  signedOffsets: for (const sizePx of sizes) for (const preferredPx of preferred) for (const label of labels) {
+    const base = measureFor(label, false), positive = (f) => ({ ...base(f), dx: 0.05 * f, dy: 0.04 * f });
+    const negative = (f) => ({ ...base(f), dx: -0.05 * f, dy: -0.04 * f });
+    const zeroPlan = C.ringLabelPlan({ sizePx, preferredPx, scale: 1, measure: base });
+    const positivePlan = C.ringLabelPlan({ sizePx, preferredPx, scale: 1, measure: positive });
+    const negativePlan = C.ringLabelPlan({ sizePx, preferredPx, scale: 1, measure: negative });
+    if (JSON.stringify(positivePlan) !== JSON.stringify(zeroPlan)) {
+      eq(JSON.stringify(negativePlan), JSON.stringify(positivePlan), 'negative label offsets plan identically to positive offsets');
+      signedOffsetCase = { sizePx, preferredPx, label };
+      break signedOffsets;
+    }
+  }
+  ok(signedOffsetCase, 'offset oracle includes a plan changed by nonzero offsets');
+  for (const sizePx of [0, -1, NaN]) eq(C.ringLabelPlan({ sizePx, preferredPx: 14, scale: 1, measure: measureFor('x', false) }), null, 'invalid ring sizes return null');
+  for (const preferredPx of [0, -1, NaN]) eq(C.ringLabelPlan({ sizePx: 44, preferredPx, scale: 1, measure: measureFor('x', false) }), null, 'invalid preferred sizes return null');
+  const floorPlan = C.ringLabelPlan({ sizePx: 88, preferredPx: 8, scale: 1, measure: measureFor('x', false) });
+  eq(floorPlan.fontPx, 11, 'preferred sizes below 11 are treated as 11');
+  let returned = false;
+  try { C.fitRingLabels({}); returned = true; } catch (e) { returned = false; }
+  ok(returned, 'fitRingLabels safely returns when document is undefined');
+  const fraction = C.ring(1, 4);
+  includes(fraction, 'role="img"', 'fraction ring keeps image semantics');
+  includes(fraction, 'aria-label="1 of 4; 25 percent"', 'fraction ring has exact measured accessible description');
+  includes(C.ring(1, 2), 'aria-label="1 of 2; 50 percent"', 'percentage ring has exact measured accessible description');
+  includes(C.ring(0, 2), 'aria-label="0 of 2; 0 percent"', 'known zero stays measured');
+  includes(C.ring(null, null), 'aria-label="Unmeasured, not zero"', 'dash ring stays explicitly unmeasured');
+  for (const args of [[null, null, null, '—'], [5, null, null, '—']]) {
+    const markup = C.ring(...args);
+    includes(markup, 'aria-label="Unmeasured, not zero"', 'explicit dash aria remains unmeasured');
+    includes(markup, '<strong>—</strong>', 'explicit dash remains visible');
+  }
+  includes(C.ring(null, null, '', '3'), 'aria-label="3; Unmeasured, not zero"', 'custom count preserves unmeasured semantics');
+  includes(C.ring(null, null, '', 'Off'), 'aria-label="Off; Unmeasured, not zero"', 'custom status preserves unmeasured semantics');
+  const escapedLabel = C.ring(null, null, '', '<b>&"');
+  includes(escapedLabel, 'aria-label="&lt;b&gt;&amp;&quot;; Unmeasured, not zero"', 'custom aria label is escaped');
+  excludes(escapedLabel, '<b>', 'custom label markup is escaped throughout ring markup');
+  const longRing = C.ring(1000, 2000, 'lg', '1000/2000');
+  excludes(longRing, 'data-label-length', 'ring does not expose the rejected length formula input');
+  includes(longRing, '<strong>1000/2000</strong>', 'long acceptance label remains complete without clipping');
+})();
+
+(function fitRingLabelsDomStep() {
+  const previousDocument = globalThis.document;
+  const previousGetComputedStyle = globalThis.getComputedStyle;
+  const events = [];
+  const styleFor = (initial, name) => new Proxy({ ...initial, removeProperty(key) { delete this[key.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]; } }, {
+    set(target, key, value) { events.push(['apply', name, key]); target[key] = value; return true; },
+  });
+  const makeRing = ({ size = 62, text = 'x', preferred = 18, margin = 2 } = {}) => {
+    const label = { textContent: text, style: styleFor({}, 'label') };
+    const classes = new Set();
+    const ring = { style: styleFor({}, 'ring'), classList: {
+      add(value) { events.push(['apply', 'class', 'add']); classes.add(value); },
+      remove(value) { events.push(['reset', 'class', 'remove']); classes.delete(value); },
+      contains(value) { return classes.has(value); },
+    }, querySelector(selector) { return selector === 'strong' ? label : null; }, matches() { return true; } };
+    ring._values = { size, preferred, margin };
+    return ring;
+  };
+  const fakeDocument = {
+    documentElement: {},
+    createElement(tag) { return { getContext() { return { font: '', measureText(text) {
+      events.push(['measure', text]);
+      const font = parseFloat((this.font.match(/([\d.]+)px/) || [])[1]) || 16, advance = [...text].length * font * 0.55;
+      return { width: advance, actualBoundingBoxLeft: 0, actualBoundingBoxRight: advance,
+        actualBoundingBoxAscent: font * 0.52, actualBoundingBoxDescent: font * 0.2,
+        fontBoundingBoxAscent: font * 0.8, fontBoundingBoxDescent: font * 0.2 };
+    } }; } }; },
+  };
+  globalThis.document = fakeDocument;
+  globalThis.getComputedStyle = (element) => {
+    events.push(['computed', element === fakeDocument.documentElement ? 'root' : element._values ? 'ring' : 'label']);
+    if (element === fakeDocument.documentElement) return { getPropertyValue: () => '1' };
+    if (element._values) return { width: `${element._values.size}px`, marginBottom: `${element._values.margin}px` };
+    return { fontSize: '18px', letterSpacing: '0px', fontStyle: 'normal', fontWeight: '600', fontFamily: 'sans-serif' };
+  };
+  try {
+    const fitting = makeRing({ size: 88, text: 'x' });
+    C.fitRingLabels(fitting);
+    eq(fitting.querySelector('strong').style.fontSize, undefined, 'fitting label receives no inline font size');
+
+    const reduced = makeRing({ size: 43, text: '12345678' });
+    events.length = 0;
+    C.fitRingLabels(reduced);
+    eq(reduced.querySelector('strong').style.fontSize, '12px', 'outside overprinting label receives its exact planned inline size');
+    const reducedFirstWrite = events.findIndex((event) => event[0] === 'apply');
+    ok(reducedFirstWrite >= 0, 'fit applies a DOM write');
+    ok(events.slice(reducedFirstWrite + 1).every((event) => event[0] !== 'computed' && event[0] !== 'measure'), 'all computed-style and canvas reads precede first plan write');
+    const reducedFirst = JSON.stringify({ cls: reduced.classList.contains('ring-label-outside'), style: reduced.style, label: reduced.querySelector('strong').style });
+    const inside = makeRing({ size: 62, text: '12345' });
+    const insideMeasure = (font) => {
+      const width = 5 * font * 0.55;
+      const height = font * (0.52 + 0.2);
+      const dx = 0;
+      const dy = font * 0.14;
+      return Math.hypot(Math.abs(dx) + width / 2, Math.abs(dy) + height / 2);
+    };
+    let expectedInside = null;
+    for (let font = Math.floor(18 * 4) / 4; font >= 11; font -= 0.25) {
+      if (font < 18 && insideMeasure(font) <= 0.41 * 62 - 1.5) { expectedInside = font; break; }
+    }
+    C.fitRingLabels(inside);
+    eq(expectedInside, 16.25, 'independent stub-metric calculation selects inside fit size');
+    eq(inside.querySelector('strong').style.fontSize, `${expectedInside}px`, 'inside reduction writes the exact planned inline size');
+    ok(expectedInside < 18, 'inside fixture reduces below preferred size');
+    ok(!inside.classList.contains('ring-label-outside'), 'inside-reduced label stays in ring');
+    eq(inside.style.marginLeft, undefined, 'inside reduction writes no left margin');
+    eq(inside.style.marginRight, undefined, 'inside reduction writes no right margin');
+    eq(inside.style.marginBottom, undefined, 'inside reduction writes no bottom margin');
+
+    const first = reducedFirst;
+    events.length = 0;
+    C.fitRingLabels(reduced);
+    const second = JSON.stringify({ cls: reduced.classList.contains('ring-label-outside'), style: reduced.style, label: reduced.querySelector('strong').style });
+    eq(second, first, 'second fit run is identical');
+
+    const outside = makeRing({ size: 43, text: 'x'.repeat(30), margin: 2 });
+    C.fitRingLabels(outside);
+    ok(outside.classList.contains('ring-label-outside'), 'no-fit label moves outside');
+    const outsideFont = parseFloat(outside.querySelector('strong').style.fontSize);
+    eq(outside.style.marginBottom, `${Math.max(2, Math.ceil(4 + 1.2 * outsideFont))}px`, 'outside label reserves bottom margin');
+    const advance = 30 * outsideFont * 0.55;
+    eq(outside.style.marginLeft, `${Math.ceil((advance - 43) / 2)}px`, 'wide outside label reserves left side margin');
+    eq(outside.style.marginRight, `${Math.ceil((advance - 43) / 2)}px`, 'wide outside label reserves right side margin');
+    const narrowOutside = makeRing({ size: 15, text: '1' });
+    C.fitRingLabels(narrowOutside);
+    ok(narrowOutside.classList.contains('ring-label-outside'), 'narrow outside label receives outside class');
+    ok(narrowOutside.style.marginBottom !== undefined, 'narrow outside label receives bottom margin');
+    eq(narrowOutside.style.marginLeft, undefined, 'narrow outside label receives no left margin');
+    eq(narrowOutside.style.marginRight, undefined, 'narrow outside label receives no right margin');
+
+    const batchInside = makeRing({ size: 62, text: '12345' });
+    const batchOutside = makeRing({ size: 15, text: '1' });
+    const batchRoot = { matches() { return false; }, querySelectorAll(selector) { return selector === '.ring' ? [batchInside, batchOutside] : []; } };
+    events.length = 0;
+    C.fitRingLabels(batchRoot);
+    const batchFirstApply = events.findIndex((event) => event[0] === 'apply');
+    const batchReadIndices = events.map((event, i) => (event[0] === 'computed' || event[0] === 'measure') ? i : -1).filter((i) => i >= 0);
+    ok(batchFirstApply >= 0 && batchReadIndices.length > 0 && Math.max(...batchReadIndices) < batchFirstApply, 'batch computes and measures both rings before first apply');
+    ok(events.slice(batchFirstApply).every((event) => event[0] !== 'computed' && event[0] !== 'measure'), 'batch performs no reads after first write');
+    eq(batchInside.querySelector('strong').style.fontSize, `${expectedInside}px`, 'batch applies planned inside result');
+    ok(!batchInside.classList.contains('ring-label-outside'), 'batch inside ring remains inside');
+    eq(batchInside.style.marginBottom, undefined, 'batch inside ring writes no bottom margin');
+    ok(batchOutside.classList.contains('ring-label-outside'), 'batch applies planned outside placement');
+    ok(batchOutside.style.marginBottom !== undefined, 'batch applies planned outside margin');
+
+    outside.querySelector('strong').textContent = 'x';
+    C.fitRingLabels(outside);
+    ok(!outside.classList.contains('ring-label-outside'), 'fitting label clears outside class');
+    for (const key of ['marginBottom', 'marginLeft', 'marginRight']) eq(outside.style[key], undefined, 'fitting label clears ' + key);
+    eq(outside.querySelector('strong').style.fontSize, undefined, 'fitting label clears inline font size');
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document; else globalThis.document = previousDocument;
+    if (previousGetComputedStyle === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = previousGetComputedStyle;
+  }
+})();
+
 (function preferencesAreAllowlistedOnly() {
   const clean = D.validatePrefs({ tone: 'graphite', tz: 'UTC', mode: 'demo', authority: 'worker', bogus: 'x' });
   eq(clean.tone, 'graphite', 'allowlisted appearance values persist');
@@ -729,6 +1101,10 @@ control(async function aLateUnhandledRejectionCannotPassTheVerdict() {
   const snap = D.validateSnapshot(F.snapshot(), NOW);
   ok(snap.ok, 'the frozen fixture validates through the REAL validation path: ' + (snap.ok ? '' : snap.reason));
   eq(snap.snapshot.populationComplete, true, 'the fixture population is complete (no dropped rows)');
+  const demoResources = snap.snapshot.projects.flatMap((p) => p.resources || []);
+  for (const r of demoResources) ok(r.resets_at == null || Number.isFinite(Date.parse(r.resets_at)), 'every DEMO reset is null or a valid date');
+  const weekly = demoResources.find((r) => r.window_name === 'Weekly');
+  ok(weekly && new Date(weekly.resets_at).getUTCDay() === 2, 'the DEMO weekly reset falls on Tuesday');
   const ma = D.missionAcceptance(snap.snapshot.projects, { populationPartial: false, dropped: 0 });
   ok(ma.known, 'DEMO mission acceptance is measured, not refused: ' + (ma.known ? '' : ma.reason));
   eq(ma.accepted, 18, 'the approved scenario accepts 18 tasks');

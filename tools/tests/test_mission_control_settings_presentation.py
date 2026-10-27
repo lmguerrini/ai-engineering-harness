@@ -173,6 +173,34 @@ def test_default_timezone_resolves_system_and_never_rewrites_source_moments(node
         assert out[flag] is True, (flag, out)
 
 
+def test_capacity_panel_siblings_and_historical_hatch_stays_on_track(node) -> None:
+    script = (
+        "const project=projectRow('p1',{resources:[{pool_id:'pool-a',kind:'rolling',window:'week',"
+        "window_name:'Weekly',native_remaining:12,native_limit:40,native_unit:'requests',"
+        "freshness:'STALE',observed_at:'2026-10-20T09:00:00+00:00'}]});"
+        "const snap=D.validateSnapshot(snapshotBody([project]),NOW).snapshot;"
+        "const html=P.capacity(ctxFor(snap,'UTC'));"
+        "const vocab=html.indexOf('aria-label=\"Route vocabulary\"');"
+        "const worker=html.indexOf('Declared worker readings');"
+        "const vocabClose=html.indexOf('</section>',vocab);"
+        "const card=html.match(/<div class=\"window historical-window\">([\\s\\S]*?)<\\/div>/);"
+        "console.log('RESULT::'+JSON.stringify({"
+        "workerAfterVocabulary:vocab>=0&&vocabClose>vocab&&worker>vocabClose,"
+        "historicalTextPresent:html.includes('Historical reading · not current capacity'),"
+        "historicalTrack:html.includes('unknown-track historical-track'),"
+        "cardHasNoHatch:!!card&&!/class=\"[^\"]*hatched|background:\\s*var\\(--hatch\\)/.test(card[0])}));"
+    )
+    out = result_of(node(script))
+    for flag in ("workerAfterVocabulary", "historicalTextPresent", "historicalTrack", "cardHasNoHatch"):
+        assert out[flag] is True, (flag, out)
+
+
+def test_preview_charts_and_mini_events_have_shrinkable_tracks() -> None:
+    assert re.search(r"\.preview-charts\s*\{[^}]*grid-template-columns:[^}]*minmax\(0", TOKENS)
+    assert re.search(r"\.mini-event\s*\{[^}]*grid-template-columns:[^}]*minmax\(0", TOKENS)
+    assert re.search(r"\.mini-event\s*\{[^}]*min-width:\s*0", TOKENS)
+
+
 def test_demo_clock_values_are_never_fabricated_into_moments(node) -> None:
     """The fixture's bare HH:MM clock values stay their raw bounded text with no
     machine datetime attribute; the compact form is honest about undateable input."""
@@ -564,6 +592,16 @@ def test_preset_comparison_reuses_shared_primitives_and_token_literals(node) -> 
     assert out["onlyTokenOverrides"] is True, out
 
 
+def test_settings_preview_grids_can_shrink_to_their_column() -> None:
+    """The preview and its comparison rows must not impose intrinsic minimum widths."""
+    css = TOKENS
+    assert ".preview-canvas{display:grid;grid-template-columns:minmax(0,1fr)" in css
+    assert ".preview-surface{display:grid;grid-template-columns:minmax(0,1fr)" in css
+    assert ".preset-compare-row{grid-template-columns:repeat(2,minmax(0,1fr))}" in css
+    assert ".preset-compare-row{grid-template-columns:minmax(0,1fr)}" in css
+    assert ".preview-body{font-size:calc(13px * var(--scale));color:var(--ink);line-height:1.5;min-width:0;overflow-wrap:anywhere}" in css
+
+
 def test_preset_comparison_cells_reference_the_same_tokens_the_root_rules_own(node) -> None:
     """Each RENDERED comparison cell references the same custom property its dimension's
     root rules declare, with the literal read back from the real tokens.css on disk —
@@ -637,3 +675,40 @@ def test_domain_motion_comment_and_allowlist_agree() -> None:
     m = re.search(r"motion:\s*\[([^\]]*)\]", DOMAIN)
     assert m and [v.strip().strip("'") for v in m.group(1).split(",")] == ["system", "reduce"]
     assert "+off" not in DOMAIN, "no stale 'off gains a choice' prose may remain in domain.js"
+
+
+
+def test_settings_heading_and_readback_value_hierarchy_are_readable(node) -> None:
+    html = result_of(node(
+        "const html=C.appearanceSettings({snapshot:null,mode:'real',prefs:D.validatePrefs(null),state:{}});"
+        "console.log('RESULT::'+JSON.stringify({html}));"
+    ))["html"]
+    assert "Accessibility &amp; interaction defaults" in html
+    assert "Accessibility &amp;amp; interaction defaults" not in html
+    token_values = re.findall(r"\.token-grid b\{font-size:([^;}]+)", TOKENS)
+    heading = re.search(r"h2\{font-size:([^;}]+)", TOKENS)
+    assert token_values and heading
+    def computed_px(expression: str, scale: float = 1.0) -> float:
+        match = re.fullmatch(r"calc\((\d+(?:\.\d+)?)px \* var\(--scale\)\)", expression)
+        assert match, expression
+        return float(match.group(1)) * scale
+
+    token_size = computed_px(token_values[-1])
+    heading_size = computed_px(heading.group(1))
+    assert token_size < heading_size, "computed-token values stay below computed heading size at the default scale"
+
+
+def test_settings_compare_cells_fit_sample_labels_on_one_line_at_desktop() -> None:
+    assert re.search(r"\.preset-compare-row\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)", TOKENS)
+    assert re.search(r"\.preset-compare-cell \.preview-list-row b\{[^}]*white-space:nowrap", TOKENS)
+
+
+def test_global_readability_floor_and_compact_settings_rows() -> None:
+    assert ".meta{font-size:11px" in TOKENS
+    assert ".tiny{font-size:11px" in TOKENS
+    assert ".mono{font-family:var(--mono);font-size:11px" in TOKENS
+    assert re.search(r"\.preferences \.setting-row\{[^}]*min-height:52px[^}]*padding:4px 0", TOKENS)
+    assert re.search(r"\.preferences \.setting-row select\{[^}]*min-height:44px", TOKENS)
+    small_sizes = [float(value) for value in re.findall(r"font-size:\s*(?:calc\()?([0-9]+(?:\.[0-9]+)?)px", TOKENS) if float(value) < 11]
+    small_shorthands = [float(value) for value in re.findall(r"font:\s*(?:calc\()?([0-9]+(?:\.[0-9]+)?)px", TOKENS) if float(value) < 11]
+    assert not small_sizes and not small_shorthands

@@ -180,6 +180,19 @@
     return Object.keys(out).map((date) => ({ date, count: out[date] })).sort((a, b) => a.date < b.date ? -1 : 1);
   };
   const resourceRows = (p) => {
+    const demoDate = CLOCK.slice(0, 10);
+    const weekdayIndex = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+    const resetMoment = (reset) => {
+      if (reset === 'No reset modeled') return null;
+      const clock = reset.match(/^(\d{2}:\d{2}) · demo clock$/);
+      if (clock) return demoDate + 'T' + clock[1] + ':00Z';
+      const calendar = reset.match(/^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (\d{2}:\d{2}) · demo calendar$/);
+      if (!calendar) return null;
+      const date = new Date(demoDate + 'T00:00:00Z');
+      const delta = (weekdayIndex[calendar[1]] - date.getUTCDay() + 7) % 7 || 7;
+      date.setUTCDate(date.getUTCDate() + delta);
+      return date.toISOString().slice(0, 10) + 'T' + calendar[2] + ':00Z';
+    };
     const used = agents.filter((a) => a.project === p.id).map((a) => providerById(a.provider));
     const seen = new Set(); const rows = [];
     for (const v of used) {
@@ -187,7 +200,7 @@
       for (const w of v.windows) rows.push({
         pool_id: 'demo/' + v.id, kind: null, window: null,
         remaining: Math.round(w.remaining / w.total * 10000) / 100, unit: w.unit,
-        freshness: 'FRESH', observed_at: CLOCK, resets_at: w.reset.startsWith('No') ? null : '2026-10-21T' + w.reset.slice(0, 5) + ':00Z',
+        freshness: 'FRESH', observed_at: CLOCK, resets_at: resetMoment(w.reset),
         window_name: w.name, native_remaining: w.native ? w.remaining : null,
         native_limit: w.native ? w.total : null, native_unit: w.native ? w.unit : null,
         remaining_percentage: Math.round(w.remaining / w.total * 10000) / 100,

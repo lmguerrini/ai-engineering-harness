@@ -553,7 +553,8 @@
     return rows.map((v) => {
       if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
       const name = own(v, 'name') && typeof v.name === 'string' ? clampText(v.name, 80) : '';
-      const value = own(v, 'value') && typeof v.value === 'string' ? clampText(v.value, LIMITS.text) : '';
+      const sourceValue = own(v, 'value') && typeof v.value === 'string' ? v.value : '';
+      const value = clampText(sourceValue, LIMITS.text);
       const rawKind = own(v, 'kind') && typeof v.kind === 'string' ? v.kind : '';
       const kind = ['text', 'record', 'list', 'other'].includes(rawKind) ? rawKind : 'other';
       const candidateSchema = own(v, 'schema') && typeof v.schema === 'string' ? v.schema : null;
@@ -584,6 +585,8 @@
       } else if (s && kind === 'list' && own(s, 'items') && isCount(s.items)) summary.items = s.items;
       return {
         name, value, kind, schema, summary,
+        valueTruncated: sourceValue.split(/\s+/).join(' ').length > LIMITS.text,
+        kindDeclared: ['text', 'record', 'list', 'other'].includes(rawKind),
         detail: own(v, 'detail') && typeof v.detail === 'string' ? v.detail.slice(0, 4000) : '',
         detailTruncated: own(v, 'detail_truncated') && typeof v.detail_truncated === 'boolean' ? v.detail_truncated : false,
       };
