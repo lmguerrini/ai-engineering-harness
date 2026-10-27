@@ -482,6 +482,20 @@ control(async function aLateUnhandledRejectionCannotPassTheVerdict() {
   ok(!/"[0-9]+ of [0-9]+; [0-9]+ percent"/.test(page) || !page.includes('Mission task acceptance — '), 'no measured global percentage is drawn');
 })();
 
+/* Presentation claims stay tied to the validated REAL readings. */
+(function overviewWorkCountsNameTheirReportingProjects() {
+  const v = D.validateSnapshot(snapshotBody([
+    projectRow('reported', { name: 'Reported project', work: { active: 0, queued: 0, blocked: 2, completed: 0 } }),
+    projectRow('missing', { name: 'Missing project', work: { active: null, queued: null, blocked: null, completed: null } }),
+    null,
+  ]), NOW);
+  ok(v.ok, 'the scoped work fixture validates');
+  const page = P.overview({ snapshot: v.snapshot, mode: 'real', prefs: D.validatePrefs(null), state: {}, project: v.snapshot.projects[0] });
+  includes(page, '0 running · 0 queued · 2 blocked — across 1 of 2 projects that report work', 'counts disclose the reporting subset');
+  includes(page, 'work not reported: Missing project', 'unknown project is named instead of counted as zero');
+  includes(page, '<h2>UNKNOWN</h2>', 'the incomplete global population stays UNKNOWN');
+})();
+
 (function duplicateProjectIdsStayPartial() {
   const v = D.validateSnapshot(snapshotBody([projectRow('dup'), projectRow('dup')]), NOW);
   ok(v.ok, 'a duplicate id does not destroy the whole snapshot');
@@ -733,7 +747,7 @@ control(async function aLateUnhandledRejectionCannotPassTheVerdict() {
   ok(withBlocked.every((p) => p.state === 'IN_PROGRESS'),
     'projects with a blocked task but executing/queued work stay IN_PROGRESS — a task blocker is not a project blocker');
   const overview = P.overview({ snapshot: snap.snapshot, mode: 'demo', prefs: D.validatePrefs(null), state: {}, project: snap.snapshot.projects[0] });
-  includes(overview, 'Mission task acceptance — 18/36', 'DEMO overview shows the measured global acceptance');
+  includes(overview, 'Mission tasks accepted · 18/36', 'DEMO overview shows the measured global acceptance');
   excludes(overview, 'Mission acceptance unmeasured', 'DEMO must not render the REAL refusal label');
 })();
 

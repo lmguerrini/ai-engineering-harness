@@ -52,6 +52,40 @@ def test_node_oracles_pass_against_actual_modules() -> None:
     assert checks >= 60, f"expected a substantial control suite, saw {checks} checks"
 
 
+def test_real_decisions_render_blockers_without_duplicates_or_commas() -> None:
+    """REAL blocker cards join cleanly and only disclose additional blocker text."""
+    script = r"""
+const path = require('path');
+const root = process.argv[1];
+for (const name of ['domain.js', 'components.js', 'pages.js']) require(path.join(root, name));
+const P = globalThis.MCPages;
+function render(details) {
+  return P.decisions({
+    mode: 'real', state: {}, prefs: {},
+    snapshot: { projects: details.map((detail, i) => ({
+      id: 'p' + i, name: 'Project ' + i, blockers: [{ kind: 'human', detail, blocks: [] }],
+      state: 'BLOCKED_ON_HUMAN', freshness: 'FRESH', nextAction: 'Review',
+    })) },
+  });
+}
+const two = render(['First blocker sentence.', 'Second blocker sentence.']);
+if (two.includes('</section>,<section') || two.includes('</section>,')) throw new Error('comma leaked between blocker cards');
+if ((two.match(/<summary>Full declared blocker<\/summary>/g) || []).length !== 0) throw new Error('identical one-sentence blocker was disclosed twice');
+const oneSentence = render(['Single blocker sentence.']);
+if (oneSentence.includes('<summary>Full declared blocker</summary>')) throw new Error('identical blocker has duplicate disclosure');
+const multi = render(['First sentence. Additional context follows.']);
+if (!multi.includes('<summary>Full declared blocker</summary>') || !multi.includes('<p>First sentence. Additional context follows.</p>')) throw new Error('multi-sentence blocker disclosure missing');
+"""
+    proc = subprocess.run(
+        [node_executable(), "-e", script, MC.as_posix()],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode == 0, f"Decisions rendering regression failed:\n{out[-3000:]}"
+
+
 def _run_oracle_fragment(mode: str) -> subprocess.CompletedProcess:
     """Run the oracle's own runner fragment in isolation.
 
@@ -147,6 +181,18 @@ def test_heatmap_is_contained_by_bounded_internal_scroll() -> None:
         "the 53-column grid needs a min-width so its >=11px cells survive inside the scroll"
     )
     assert css.count("min-width:11px") >= 1, "11px heat-cell floor must be preserved"
+
+
+def test_timeline_and_secondary_copy_rules_are_view_local() -> None:
+    """Activity title clamping, compact disclosures and secondary capability copy use
+    local classes without changing global typography or spacing tokens."""
+    css = (MC / "tokens.css").read_text(encoding="utf-8")
+    title_rule = re.search(r"\.timeline-entry b\{[^}]*-webkit-line-clamp:2[^}]*\}", css)
+    assert title_rule, "timeline titles must clamp to at most two lines"
+    assert ".timeline-entry small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" in css
+    assert ".timeline-method>summary" in css and ".about-readings>summary" in css
+    assert ".capability-secondary" in css and ".decision-next" in css
+    assert "--gap:" not in re.search(r"/\* Local secondary headings, compact disclosures and timeline\.[\s\S]*", css).group(0)
 
 
 def test_transport_is_single_authority_in_source() -> None:

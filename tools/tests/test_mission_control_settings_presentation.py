@@ -291,14 +291,14 @@ def test_real_decision_hero_state_reason_fallback(node) -> None:
 
 def test_no_gate_declared_hero_is_unchanged(node) -> None:
     script = (
-        "const snap=D.validateSnapshot(snapshotBody([projectRow('p1')]),NOW).snapshot;"
+        "const snap=D.validateSnapshot(snapshotBody([projectRow('p1',{next_action:null})]),NOW).snapshot;"
         "const html=P.overview(ctxFor(snap,null));"
         "console.log('RESULT::'+JSON.stringify({"
         "zeroPending:html.includes('0 pending observed'),"
-        "notPermission:html.includes('Absence of a declared blocker is not permission')}));"
+        "noAction:html.includes('No authorized next action is declared')}));"
     )
     out = result_of(node(script))
-    assert out["zeroPending"] is True and out["notPermission"] is True, out
+    assert out["zeroPending"] is True and out["noAction"] is True, out
 
 
 # --------------------------------------------------------------------------- overview population
@@ -392,7 +392,7 @@ def test_overview_layout_and_semantics_unchanged(node) -> None:
         "const ov=P.overview(ctxFor(snap,null));"
         "console.log('RESULT::'+JSON.stringify({"
         "threeCards:(ov.match(/overview-lower/g)||[]).length>0&&ov.includes('Recent activity')&&ov.includes('Git &amp; GitHub')&&ov.includes('Provider capacity'),"
-        "knownZeroRendered:ov.includes('0 running · 0 queued'),"
+        "knownZeroRendered:ov.includes('0 running · 0 queued · 0 blocked'),"
         "quotaFreshness:ov.includes('FRESH')&&ov.includes('native remaining'),"
         "remoteNotObserved:ov.includes('remote not observed'),"
         "noFakeRemoteZero:!ov.includes('0 ahead'),"
@@ -403,6 +403,85 @@ def test_overview_layout_and_semantics_unchanged(node) -> None:
     out = result_of(node(script))
     for flag in ("threeCards", "knownZeroRendered", "quotaFreshness", "remoteNotObserved",
                  "noFakeRemoteZero", "healthDisclosure", "criticalVisible", "projectCount"):
+        assert out[flag] is True, (flag, out)
+
+
+def test_overview_scopes_work_and_keeps_project_names_primary(node) -> None:
+    script = (
+        "const partial=D.validateSnapshot(snapshotBody(["
+        "projectRow('p1',{name:'Active & <One>',work:{active:0,queued:0,blocked:2,completed:0}}),"
+        "projectRow('p2',{name:'No work',work:{active:null,queued:null,blocked:null,completed:null}}),"
+        "projectRow('p3',{name:'Dropped row',work:{active:null,queued:null,blocked:null,completed:null}}) ,null]),NOW).snapshot;"
+        "const ctx=ctxFor(partial,null);const ov=P.overview(ctx);"
+        "const card=P.projectCard(ctx,partial.projects[0]);"
+        "const project=P.project(ctx);"
+        "console.log('RESULT::'+JSON.stringify({"
+        "unknownGlobal:(ov.match(/<h2>([^<]*)<\\/h2>/)||[])[1]==='UNKNOWN',"
+        "scopedCounts:ov.includes('0 running · 0 queued · 2 blocked — across 1 of 3 projects that report work'),"
+        "unreportedNamed:ov.includes('work not reported: No work, Dropped row'),"
+        "hostileProjectEscaped:ov.includes('Active &amp; &lt;One&gt;')&&!ov.includes('<One>'),"
+        "projectNameHeading:card.includes('<h3>Active &amp; &lt;One&gt;</h3>'),"
+        "capabilitySecondary:!card.includes('<h3>C1</h3>')&&card.includes('class=\\\"capability\\\" title=\\\"C1\\\"'),"
+        "workspaceNamePrimary:project.includes('<h2>Active &amp; &lt;One&gt;</h2>'),"
+        "workspaceCapabilitySecondary:project.includes('class=\\\"capability-secondary\\\" title=\\\"C1\\\"')}));"
+    )
+    out = result_of(node(script))
+    for flag in ("unknownGlobal", "scopedCounts", "unreportedNamed", "hostileProjectEscaped",
+                 "projectNameHeading", "capabilitySecondary", "workspaceNamePrimary",
+                 "workspaceCapabilitySecondary"):
+        assert out[flag] is True, (flag, out)
+
+
+def test_decisions_render_each_blocker_with_full_escaped_text(node) -> None:
+    details = [
+        "First requirement is & <script>alert(1)</script>. Second sentence must remain in the disclosure.",
+        "Second requirement cannot be skipped; the owning continuation records it.",
+    ]
+    script = (
+        f"const first={json.dumps(details[0])};const second={json.dumps(details[1])};"
+        "const snap=D.validateSnapshot(snapshotBody([projectRow('p1',{name:'A & <B>',"
+        "state:'BLOCKED_ON_HUMAN',freshness:'STALE',source_updated_at:'2026-10-20T09:00:00+00:00',age_seconds:172800,next_action:null,blockers:["
+        "{kind:'human',detail:first,blocks:['T1']},{kind:'human',detail:second,blocks:['T2']}]}),"
+        "projectRow('p2',{next_action:'<img src=x onerror=1>'})]),NOW).snapshot;"
+        "const ctx=ctxFor(snap,null);const html=P.decisions(ctx);const q=P.quality(ctx);const ov=P.overview(ctx);"
+        "const titles=[...html.matchAll(/<h2>([^<]*)<\\/h2>/g)].map(x=>x[1]);"
+        "console.log('RESULT::'+JSON.stringify({"
+        "twoEntries:(html.match(/class=\\\"panel decision-card\\\"/g)||[]).length===2,"
+        "readableKind:(html.match(/Human decision/g)||[]).length>=2,"
+        "titleIsFirstSentence:titles[0]==='First requirement is &amp; &lt;script&gt;alert(1)&lt;/script&gt;.'&&titles[1].startsWith('Second requirement cannot be skipped'),"
+        "titleNoEllipsis:titles.every(t=>!t.endsWith('…')&&!t.endsWith('...')) ,"
+        "fullTextDisclosed:html.includes(first.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'))&&html.includes(second),"
+        "shortDetailsOpen:html.includes('<details class=\\\"blocker-detail\\\" open>'),"
+        "noAction:html.includes('No authorized next action is declared'),"
+        "staleMarker:html.includes('data-verdict=\\\"STALE\\\"'),"
+        "inspectGate:html.includes('Inspect declared gate'),"
+        "firstUnblockedActionEscaped:ov.includes('&lt;img src=x onerror=1&gt;')&&!ov.includes('<img src=x onerror=1>'),"
+        "qualityConcise: q.includes('First requirement is &amp; &lt;script&gt;alert(1)&lt;/script&gt;.'),"
+        "escapedHostile:!html.includes('<script>alert(1)</script>')&&!q.includes('<script>alert(1)</script>')}));"
+    )
+    out = result_of(node(script))
+    for flag in ("twoEntries", "readableKind", "titleIsFirstSentence", "titleNoEllipsis",
+                 "fullTextDisclosed", "shortDetailsOpen", "noAction", "staleMarker",
+                 "inspectGate", "firstUnblockedActionEscaped", "qualityConcise", "escapedHostile"):
+        assert out[flag] is True, (flag, out)
+
+
+def test_activity_uses_compact_help_and_full_title_attribute(node) -> None:
+    full_title = "A long declared checkpoint title with & <markup> that must remain available in full."
+    script = (
+        f"const title={json.dumps(full_title)};"
+        "const snap=D.validateSnapshot(snapshotBody([projectRow('p1',{events:[{at:'2026-10-22T09:41:27+00:00',"
+        "kind:'checkpoint',text:title}]})]),NOW).snapshot;"
+        "const html=P.activity(ctxFor(snap,'Europe/Rome'));"
+        "console.log('RESULT::'+JSON.stringify({"
+        "methodDetails:html.includes('<details class=\\\"timeline-method\\\"><summary>How this timeline is built</summary>'),"
+        "eventFullTitle:html.includes('title=\\\"A long declared checkpoint title with &amp; &lt;markup&gt; that must remain available in full.\\\"'),"
+        "compactTime:html.includes('datetime=\\\"2026-10-22T09:41:27+00:00\\\"'),"
+        "fullWidthList:html.includes('class=\\\"panel activity-timeline\\\"'),"
+        "noThroughputChart:!html.includes('histogram')}));"
+    )
+    out = result_of(node(script))
+    for flag in ("methodDetails", "eventFullTitle", "compactTime", "fullWidthList", "noThroughputChart"):
         assert out[flag] is True, (flag, out)
 
 

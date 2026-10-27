@@ -43,17 +43,37 @@
   }
   function workSummary(ctx) {
     const s = { active: 0, queued: 0, blocked: 0, completed: 0, unknown: 0 };
+    const reporting = new Set();
     for (const p of (ctx.snapshot ? ctx.snapshot.projects : [])) {
       let anyUnknown = false;
+      let reportsWork = true;
       for (const k of D.WORK_KEYS) {
-        if (p.work[k] == null) { anyUnknown = true; continue; }
+        if (p.work[k] == null) { anyUnknown = true; reportsWork = false; continue; }
         const sum = D.addExact(s[k], p.work[k]);
-        if (sum == null) { anyUnknown = true; continue; }
+        if (sum == null) { anyUnknown = true; reportsWork = false; continue; }
         s[k] = sum;
       }
+      if (reportsWork) reporting.add(p.id);
       if (anyUnknown) s.unknown++;
     }
+    s.reporting = reporting;
     return s;
+  }
+  function conciseBlockerTitle(text) {
+    const value = String(text || 'Declared blocker');
+    const sentence = value.match(/^.*?[.!?](?:\s|$)/);
+    if (sentence) return sentence[0].trim();
+    const clause = value.match(/^.*?(?:;|:| — | – )(?:\s|$)/);
+    return clause ? clause[0].trim().replace(/[;:,—–-]+$/, '') : value;
+  }
+  function blockerKindLabel(kind) {
+    const value = String(kind || 'blocker');
+    return value.toLowerCase() === 'human' ? 'Human decision' : value.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  function nextDeclaredAction(ctx) {
+    const projects = ctx.snapshot ? ctx.snapshot.projects : [];
+    const p = projects.find((x) => x.nextAction && !x.blockers.length && x.state !== 'BLOCKED_ON_HUMAN');
+    return p ? p.nextAction : null;
   }
   function workerSummary(ctx) {
     const s = { availability: { AVAILABLE: 0, PARTIAL: 0, UNAVAILABLE: 0 }, running: 0, rows: 0, runningKnown: true };
@@ -64,6 +84,7 @@
       if (w.counts && D.isCount(w.counts.running)) s.running = D.addExact(s.running, w.counts.running) ?? s.running;
       else s.runningKnown = false;
     }
+    if (ctx.snapshot && !ctx.snapshot.populationComplete) s.runningKnown = false;
     return s;
   }
   function stateGroups(ctx) {
@@ -137,14 +158,14 @@
       + '<div class="project-title"><div><h3>' + esc(p.name) + '</h3>'
       + '<div class="state">' + C.glyph(blocked ? '!' : '•') + esc(p.state) + ' ' + C.freshnessChip(p.freshness) + '</div></div>'
       + (pm.known ? C.ring(pm.accepted, pm.declared, null, pm.accepted + '/' + pm.declared) : C.ring(null, null)) + '</div>'
-      + '<div class="capability">' + esc(p.capability || pm.scope || 'capability unobserved') + '</div>'
+      + '<div class="capability" title="' + esc(p.capability || pm.scope || 'capability unobserved') + '">' + esc(p.capability || pm.scope || 'capability unobserved') + '</div>'
       + '<div class="task-line">' + (pm.known && pm.capabilities.length
         ? esc(pm.capabilities.map((c) => c.id + ' ' + c.accepted + '/' + c.declared).join(' · '))
         : 'declared mission hierarchy unavailable') + '</div>'
       + (pm.known ? C.bar(pm.accepted, pm.declared) : C.bar(null, null))
-      + '<div class="project-meta"><span>' + (pm.known ? pm.accepted + '/' + pm.declared + ' mission tasks accepted — scoped, not release completion' : 'mission acceptance unmeasured: ' + esc(pm.reason)) + '</span>'
+      + '<div class="project-meta"><span>' + (pm.known ? pm.accepted + '/' + pm.declared + ' mission tasks accepted' : 'mission acceptance unmeasured') + '</span>'
       + '<span>work ' + (w.active == null ? '—' : w.active) + ' active · ' + (w.blocked == null ? '—' : w.blocked) + ' blocked · waits, not agents</span></div>'
-      + '<div class="project-bottom"><span>' + (p.nextAction ? 'next · ' + esc(D.clampText(p.nextAction, 80)) : 'no unblocked action declared') + '</span>'
+      + '<div class="project-bottom"><span>' + (p.nextAction && !p.blockers.length && p.state !== 'BLOCKED_ON_HUMAN' ? 'next · ' + esc(D.clampText(p.nextAction, 80)) : 'No authorized next action is declared') + '</span>'
       + '<span>' + (eta.conditional ? eta.conditional.range + ' · conditional' : eta.wallClock ? 'forecast ' + esc(D.formatInZone(eta.wallClock.at, ctx.prefs.tz)) : 'ETA unobserved') + '</span></div>',
       { project: p.id, label: 'Open ' + p.name + ' project workspace' });
   }
@@ -163,6 +184,7 @@
        genuinely empty COMPLETE source reads NO PROJECTS OBSERVED. Complete populations
        keep the exact previous heading. */
     const incomplete = !!snap && !snap.populationComplete;
+    const workComplete = !incomplete && ws.reporting.size === ((snap ? snap.projects : []).length);
     const none = !snap || !snap.projects.length;
     const heading = incomplete ? 'UNKNOWN' : none ? 'NO PROJECTS OBSERVED' : (top ? top[0] : 'UNKNOWN');
     return '<section class="panel mission"><div class="mission-main"><div>'
@@ -171,13 +193,13 @@
       + '<div class="row">' + C.glyph(heading === 'UNKNOWN' || heading === 'NO PROJECTS OBSERVED' ? '□' : '•') + esc(snap ? snap.projects.length : 0) + ' registered project readings · states derived from owning continuations'
       + (incomplete ? ' · population incomplete: ' + (snap.droppedProjects || 0) + ' unreadable row(s) — subset coverage only' : '') + '</div></div>'
       + '<div class="mission-acceptance">' + (ma.known ? C.ring(ma.accepted, ma.declared, 'lg', ma.accepted + '/' + ma.declared) : C.ring(null, null, 'lg'))
-      + '<span>' + (ma.known ? 'Mission task acceptance — ' + ma.accepted + '/' + ma.declared : 'Mission acceptance unmeasured') + '</span>'
-      + '<small>' + (ma.known ? 'Scoped population ' + esc(ma.populationId) + ' · not release completion' + (ma.historical ? ' · explicitly historical' : '') : esc(ma.reason)) + '</small></div></div>'
+      + '<span>' + (ma.known ? 'Mission tasks accepted · ' + ma.accepted + '/' + ma.declared : 'Mission acceptance unmeasured') + '</span>'
+      + '<small>' + (ma.known ? esc(ma.populationId) : 'Unavailable') + '</small></div></div>'
       + '<div class="mission-stats">'
-      + [[ctx.snapshot ? ctx.snapshot.projects.length : 0, 'projects'], [ws.active, 'running items'], [ws.queued, 'queued'], [ws.blocked, 'blocked'], [ws.unknown ? '—' : 'complete', 'work reading']]
+      + [[ctx.snapshot ? ctx.snapshot.projects.length : 0, 'projects'], [workComplete ? ws.active : '—', 'running items'], [workComplete ? ws.queued : '—', 'queued'], [workComplete ? ws.blocked : '—', 'blocked'], [ws.unknown || incomplete ? '—' : 'complete', 'work reading']]
         .map(([n, t]) => '<div><b>' + esc(n) + '</b><span>' + esc(t) + '</span></div>').join('')
       + '</div>'
-      + (ws.unknown ? '<div class="scope-note">' + ws.unknown + ' project(s) leave a work component unknown, so these totals are display counts, never a measured population.</div>' : '')
+      + (!workComplete ? '<div class="scope-note">' + ws.active + ' running · ' + ws.queued + ' queued · ' + ws.blocked + ' blocked — across ' + ws.reporting.size + ' of ' + ((ctx.snapshot ? ctx.snapshot.projects : []).length) + ' projects that report work; work not reported: ' + ((ctx.snapshot ? ctx.snapshot.projects : []).filter((p) => !ws.reporting.has(p.id)).map((p) => esc(p.name)).join(', ') || 'none among registered projects') + ((incomplete && ctx.snapshot.droppedProjects) ? '; ' + ctx.snapshot.droppedProjects + ' unreadable project row(s)' : '') + '</div>' : '')
       + '</section>';
   }
   function overviewDecision(ctx) {
@@ -195,7 +217,7 @@
       return C.route('decisions', 'panel decision-hero', ''
         + '<div class="row spread"><div class="eyebrow">NEXT FOUNDER DECISION</div>' + C.chip('0 pending observed') + '</div>'
         + '<h2>No human gate is declared in this snapshot</h2>'
-        + '<p class="small secondary">Absence of a declared blocker is not permission; decision records stay with their owning continuations.</p>'
+        + '<div class="decision-next"><b>Next declared action</b><span>' + esc(nextDeclaredAction(ctx) || 'No authorized next action is declared') + '</span></div>'
         + '<div class="row spread"><small>Inspect decisions ↗</small><span class="button small">Decisions ↗</span></div>');
     }
     const first = blocked[0];
@@ -207,6 +229,7 @@
        own full inspection path. */
     const kind = b && b.kind ? b.kind : 'blocker';
     const fullText = b && b.detail ? b.detail : (first.stateReason || 'blocked on human');
+    const action = nextDeclaredAction(ctx);
     return C.route('decisions', 'panel decision-hero', ''
       + '<div class="row spread"><div class="eyebrow">HUMAN GATES OBSERVED</div>' + C.chip(blocked.length + ' project(s)') + '</div>'
       + '<h2>' + esc(kind) + ' gate · ' + esc(first.name) + '</h2>'
@@ -214,6 +237,7 @@
       + '<p class="small secondary">' + esc(fullText) + '</p></details>'
       + '<div class="decision-path"><b>' + esc(first.name) + '</b><span>Declared blocker → owning continuation → founder decision</span></div>'
       + (blocked.length > 1 ? '<div class="decision-secondary"><b>Also · ' + esc(blocked.slice(1).map((p) => p.name).join(', ')) + '</b><span>each gate is inspectable on the Decisions page</span></div>' : '')
+      + '<div class="decision-next"><b>Next declared action</b><span>' + esc(action || 'No authorized next action is declared') + '</span></div>'
       + '<div class="row spread"><small>' + blocked.length + ' project gate(s) · inspection only, no approval action exists</small><span class="button small">Decisions ↗</span></div>');
   }
   function overviewMetrics(ctx) {
@@ -221,6 +245,8 @@
     const wk = workerSummary(ctx);
     const fresh = (ctx.snapshot ? ctx.snapshot.projects : []).filter((p) => p.freshness === 'FRESH').length;
     const stale = (ctx.snapshot ? ctx.snapshot.projects : []).filter((p) => p.freshness === 'STALE').length;
+    const freshUnknown = Math.max(0, (ctx.snapshot ? ctx.snapshot.projects.length : 0) - fresh - stale);
+    const workComplete = (!ctx.snapshot || ctx.snapshot.populationComplete) && ws.reporting.size === ((ctx.snapshot ? ctx.snapshot.projects : []).length);
     if (isDemo(ctx)) {
       const d = demo();
       const q = d.quality.reduce((s, x) => ({ passed: s.passed + x.passed, failed: s.failed + x.failed }), { passed: 0, failed: 0 });
@@ -232,10 +258,10 @@
         + '</div>';
     }
     return '<div class="grid g3 metrics">'
-      + '<section class="panel">' + (ws.unknown ? C.ring(null, null) : C.ring(ws.active, D.addExact(ws.active, ws.queued) ?? 0)) + '<div><div class="metric-reading">Work composition</div><div class="metric-caption">' + (ws.unknown ? ws.unknown + ' project(s) leave a component unknown — withheld, never zero' : ws.active + ' running · ' + ws.queued + ' queued · waits, not agents') + '</div></div></section>'
-      + '<section class="panel">' + C.ring(wk.runningKnown ? wk.running : null, null, null, wk.runningKnown ? String(wk.running) : '—') + '<div><div class="metric-reading">Declared worker rows</div><div class="metric-caption">' + wk.rows + ' rows · ' + wk.availability.UNAVAILABLE + ' unavailable · roles unobserved without the coordination contract</div></div></section>'
-      + '<section class="panel">' + C.ring(fresh, (ctx.snapshot ? ctx.snapshot.projects.length : 0) || 1, null, fresh + '/' + ((ctx.snapshot ? ctx.snapshot.projects.length : 0) || 1)) + '<div><div class="metric-reading">Fresh source readings</div><div class="metric-caption">' + stale + ' stale · ' + wk.availability.AVAILABLE + ' available worker readings · connection is separate</div></div></section>'
-      + '</div>';
+      + '<section class="panel">' + (!workComplete ? C.ring(null, null) : C.ring(ws.active, D.addExact(ws.active, ws.queued) ?? 0)) + '<div><div class="metric-reading">Work composition</div><div class="metric-caption">' + (workComplete ? ws.active + ' running · ' + ws.queued + ' queued · ' + ws.blocked + ' blocked' : 'Partial work counts · coverage below') + '</div></div></section>'
+      + '<section class="panel">' + C.ring(wk.runningKnown ? wk.running : null, null, null, wk.runningKnown ? String(wk.running) : '—') + '<div><div class="metric-reading">Declared worker rows</div><div class="metric-caption">' + wk.rows + ' rows · ' + wk.availability.UNAVAILABLE + ' unavailable</div></div></section>'
+      + '<section class="panel">' + C.ring(ctx.snapshot && !ctx.snapshot.populationComplete ? null : fresh, (ctx.snapshot ? ctx.snapshot.projects.length : 0) || 1, null, ctx.snapshot && !ctx.snapshot.populationComplete ? '—' : fresh + '/' + ((ctx.snapshot ? ctx.snapshot.projects.length : 0) || 1)) + '<div><div class="metric-reading">Fresh source readings</div><div class="metric-caption">' + fresh + ' fresh · ' + stale + ' stale · ' + freshUnknown + ' unknown' + (ctx.snapshot && !ctx.snapshot.populationComplete ? ' · population incomplete' : '') + '</div></div></section>'
+      + '</div><details class="about-readings"><summary>About these readings</summary><p>Work counts are partial where a project omits a component; unavailable values are not zero. Worker rows describe declared assignments, not roles or current activity. Freshness belongs to each source reading. Mission acceptance is scoped task acceptance, not release completion. ' + esc(D.missionAcceptance(ctx.snapshot ? ctx.snapshot.projects : [], { populationPartial: !!ctx.snapshot && !ctx.snapshot.populationComplete, dropped: ctx.snapshot ? ctx.snapshot.droppedProjects : 0 }).reason || 'Source coverage is shown with each reading.') + '</p></details>';
   }
   function quotaMini(ctx) {
     if (isDemo(ctx)) {
@@ -325,13 +351,14 @@
     return '<div class="page-stack">'
       + '<div class="subhead"><span class="small">' + (ctx.snapshot ? ctx.snapshot.projects.length : 0) + ' registered project reading(s) · select a workspace' + demoLabel(ctx) + '</span>'
       + '<input type="search" data-action="project-search" aria-label="Find a project" placeholder="Find a project…" value="' + esc(ctx.state.query || '') + '"></div>'
+      + ((ctx.snapshot ? ctx.snapshot.projects : []).some((p) => p.state === 'UNKNOWN' || p.freshness === 'UNKNOWN') ? '<div class="scope-note">UNKNOWN and unavailable readings describe missing source data; they are not zero or inferred progress.</div>' : '')
       + '<section class="panel"><div class="directory-list">'
       + (list.map((p) => {
         const pm = D.projectMission(p);
         const rr = D.roleReadings(p);
         return C.route('project', 'directory-row', ''
           + '<div class="directory-identity row">' + (pm.known ? C.ring(pm.accepted, pm.declared, null, pm.accepted + '/' + pm.declared) : C.ring(null, null)) + '<div><h3>' + esc(p.name) + '</h3><span class="small secondary">' + (pm.known ? pm.accepted + '/' + pm.declared + ' mission tasks accepted' : 'acceptance unmeasured') + '</span></div></div>'
-          + '<div class="directory-mission"><h3>' + esc(p.capability || 'capability unobserved') + '</h3><div class="small muted spacer-top">' + esc(p.state) + ' · ' + C.freshnessChip(p.freshness) + '</div></div>'
+          + '<div class="directory-mission"><span class="capability-secondary" title="' + esc(p.capability || 'capability unobserved') + '">' + esc(p.capability || 'capability unobserved') + '</span><div class="small muted spacer-top">' + esc(p.state) + ' · ' + C.freshnessChip(p.freshness) + '</div></div>'
           + '<div class="directory-agents"><b>' + (rr.workers.availability === 'UNAVAILABLE' ? 'workers unobserved' : rr.workers.rows.length + ' worker rows') + '</b><div class="meta">' + ((p.work.blocked || 0) > 0 ? (p.work.blocked) + ' blocker(s)' : 'no declared blocker') + '</div></div>'
           + '<div class="directory-eta"><b>' + (D.etaReadings(p).conditional ? D.etaReadings(p).conditional.range : 'ETA unobserved') + '</b><div class="meta">conditional ≠ forecast</div></div>' + C.arrow,
           { project: p.id });
@@ -381,8 +408,8 @@
       + '<div class="workspace-links">' + C.route('projectgit', 'button small', 'Git & GitHub ↗', { project: p.id })
       + C.route('coordination', 'button small', 'Coordination & Routing ↗', { project: p.id })
       + '<span class="meta">Read-only workspace · ' + esc(p.state) + ' ' + C.freshnessChip(p.freshness) + '</span></div>'
-      + '<div class="grid ratio"><section class="panel metric-summary"><div><div class="eyebrow">' + esc(p.name) + ' / ' + esc(p.tier) + ' TIER' + demoLabel(ctx) + '</div>'
-      + '<h2>' + esc(p.capability || 'capability unobserved') + '</h2>'
+      + '<div class="grid ratio"><section class="panel metric-summary"><div><div class="eyebrow">' + esc(p.tier) + ' TIER' + demoLabel(ctx) + '</div>'
+      + '<h2>' + esc(p.name) + '</h2><p class="capability-secondary" title="' + esc(p.capability || 'capability unobserved') + '">' + esc(p.capability || 'capability unobserved') + '</p>'
       + '<p>' + esc(p.stateReason || 'state derived from the owning continuation') + '</p></div>'
       + (pm.known ? C.ring(pm.accepted, pm.declared, 'lg', pm.accepted + '/' + pm.declared) : C.ring(null, null, 'lg')) + '</section>'
       + '<section class="panel"><div class="stat-grid">'
@@ -469,7 +496,7 @@
     const etas = D.etaReadings(p);
     return header
       + '<section class="panel"><div class="row spread"><div><div class="eyebrow">' + esc(p.name) + ' / ' + esc(pm.scope) + demoLabel(ctx) + '</div>'
-      + '<div class="row spacer-top"><h2>' + esc(pm.counts.verified + pm.counts.completed) + ' accepted · ' + pm.declared + ' declared</h2>' + C.chip(pm.capabilities.filter((c) => c.accepted === c.declared).length + '/' + pm.capabilities.length + ' capabilities complete') + '</div></div>'
+      + '<div><h2>' + esc(p.name) + '</h2><p class="capability-secondary" title="' + esc(p.capability || pm.scope || 'capability unobserved') + '">' + esc(p.capability || pm.scope || 'capability unobserved') + '</p><div class="row spacer-top"><b>' + esc(pm.counts.verified + pm.counts.completed) + ' accepted · ' + pm.declared + ' declared</b>' + C.chip(pm.capabilities.filter((c) => c.accepted === c.declared).length + '/' + pm.capabilities.length + ' capabilities complete') + '</div></div></div>'
       + (pm.known ? C.ring(pm.accepted, pm.declared, null, pm.percent + '%') : C.ring(null, null)) + '</div>'
       + '<div class="stat-grid spacer-top">'
       + C.stat('Mission acceptance', pm.accepted + '/' + pm.declared, 'population ' + pm.populationId)
@@ -610,7 +637,7 @@
       + (list.flatMap((p) => p.verification.map((v) => verificationCard(p.name, v, ctx.prefs.tz))).join('') || '<div class="scope-note">No verification evidence is declared by the selected source(s).</div>')
       + '</section>'
       + '<section class="panel">' + C.head('Declared blockers & reviews')
-      + (list.flatMap((p) => p.blockers.map((b) => '<div class="review-lane"><span><b>' + esc(p.name) + ' · ' + esc(b.kind || 'blocker') + '</b><small>' + esc(b.detail) + '</small></span>' + C.button('Inspect', 'decision-dialog', 'data-project="' + esc(p.id) + '"', 'small') + '</div>')).join('') || '<div class="scope-note">No blockers are declared by the selected source(s).</div>')
+      + (list.flatMap((p) => p.blockers.map((b) => '<div class="review-lane"><span><b>' + esc(conciseBlockerTitle(b.detail)) + '</b><small>' + esc(p.name) + ' · ' + esc(blockerKindLabel(b.kind)) + '</small></span>' + C.button('Inspect', 'decision-dialog', 'data-project="' + esc(p.id) + '"', 'small') + '</div>')).join('') || '<div class="scope-note">No blockers are declared by the selected source(s).</div>')
       + recordSummary + '</section></div>'
       + '<section class="panel">' + C.head('Boundaries') + C.properties([
           ['Structured check counts', 'unavailable in this contract'],
@@ -636,7 +663,7 @@
         + d.projects.map((p) => '<option value="' + esc(p.id) + '"' + (projectFilter === p.id ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('') + '</select>'
         + '<select data-action="activity-type" aria-label="Activity event type">' + [['all', 'All events'], ['check', 'Checks'], ['review', 'Reviews'], ['worker', 'Workers'], ['decision', 'Decisions']].map(([id, t]) => '<option value="' + id + '"' + (typeFilter === id ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></div></div>'
         + '<div class="grid wide-left fill"><section class="panel">' + C.head('Activity timeline', C.chip(events.length + ' selected events'))
-        + '<div class="timeline-list">' + (events.map((e) => '<div class="timeline-entry">' + compactEventTime(e.time, ctx.prefs.tz) + C.glyph(e.type === 'decision' ? '!' : e.type === 'review' ? '◇' : '•') + '<span><b>' + esc(e.title) + '</b><small>' + esc(d.projects.find((x) => x.id === e.project).name) + ' · ' + esc(e.detail) + '</small></span>' + C.chip(e.type) + '</div>').join('') || '<div class="empty-state">No matching synthetic events.</div>') + '</div></section>'
+        + '<div class="timeline-list">' + (events.map((e) => '<div class="timeline-entry">' + compactEventTime(e.time, ctx.prefs.tz) + C.glyph(e.type === 'decision' ? '!' : e.type === 'review' ? '◇' : '•') + '<span><b tabindex="0" title="' + esc(e.title) + '">' + esc(e.title) + '</b><small>' + esc(d.projects.find((x) => x.id === e.project).name) + ' · ' + esc(e.detail) + '</small></span>' + C.chip(e.type) + '</div>').join('') || '<div class="empty-state">No matching synthetic events.</div>') + '</div></section>'
         + '<div class="page-stack"><section class="panel">' + C.head('Accepted-task throughput', '<span class="meta">Global demo · 10-minute bins</span>')
         + '<div class="number">18 <small>accepted tasks</small></div><div class="spacer-top">' + C.histogram(d.throughput, d.historyTimes) + '</div>'
         + '<div class="scope-note">Six bins from 13:32–14:32; counts reconcile to declared acceptance timestamps in the fixture.</div></section>'
@@ -653,11 +680,9 @@
       + '<div class="subhead"><span class="small">Only events a durable record can date · newest first</span>'
       + '<div class="filter-row"><select data-action="activity-project" aria-label="Activity project"><option value="all">All projects</option>'
       + (ctx.snapshot ? ctx.snapshot.projects : []).map((p) => '<option value="' + esc(p.id) + '"' + (projectFilter === p.id ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('') + '</select></div></div>'
-      + '<div class="grid wide-left"><section class="panel">' + C.head('Observed checkpoint sequence', C.chip(events.length + ' events'))
-      + '<div class="timeline-list">' + (events.map((e) => '<div class="timeline-entry">' + compactEventTime(e.at, ctx.prefs.tz) + C.glyph('□') + '<span><b title="' + esc(e.text) + '">' + esc(D.clampText(e.text, 90)) + '</b><small>' + esc(e.project) + ' · ' + esc(e.kind) + '</small></span></div>').join('') || '<div class="empty-state">No timestamped events are declared.</div>') + '</div></section>'
-      + '<section class="panel">' + C.head('What this timeline is')
-      + C.properties([['Source', 'each record\'s own dated fields'], ['Sorting', 'newest first, bounded'], ['Invented events', 'none — state changes are not events'], ['Throughput history', 'not part of this contract · unavailable'], ['Display timezone', ctx.prefs.tz + ' (presentation only)']])
-      + '<div class="scope-note">A record\'s timestamps are its own; the UI never retimestamps or extrapolates them.</div></section></div></div>';
+      + '<section class="panel activity-timeline">' + C.head('Observed checkpoint sequence', C.chip(events.length + ' events'))
+      + '<div class="timeline-list">' + (events.map((e) => '<div class="timeline-entry">' + compactEventTime(e.at, ctx.prefs.tz) + C.glyph('□') + '<span><b tabindex="0" title="' + esc(e.text) + '">' + esc(e.text) + '</b><small>' + esc(e.project) + ' · ' + esc(e.kind) + '</small></span></div>').join('') || '<div class="empty-state">No timestamped events are declared.</div>') + '</div></section>'
+      + '<details class="timeline-method"><summary>How this timeline is built</summary><span>Each record supplies its own dated fields; events are sorted newest first. State changes are not events. Throughput history is unavailable in this contract. Times use ' + esc(ctx.prefs.tz) + ' for display; source timestamps are unchanged.</span></details></div>';
   }
 
   /* --- capacity ---------------------------------------------------------------------- */
@@ -742,12 +767,17 @@
       + C.stat('Approvals in this UI', '0', 'no approval action exists')
       + C.stat('Decision ledger', 'owned by continuations', 'not edited by this UI')
       + '</div></section>'
-      + (gated.length ? '<div class="grid g2">' + gated.map((p) => '<section class="panel decision-card"><div class="row spread"><div class="eyebrow">' + esc(p.name) + ' / ' + esc(p.state) + '</div>' + C.freshnessChip(p.freshness) + '</div>'
-        + '<h2>' + esc(D.clampText(p.blockers[0] ? p.blockers[0].detail : p.stateReason || 'blocked on human', 70)) + '</h2>'
-        + (p.blockers[0] && p.blockers[0].blocks.length ? '<div class="dependency"><b>' + esc(p.blockers[0].blocks.join(', ')) + '</b><span>→</span><b>Owning record</b><span>→</span><b>Founder decision</b></div>' : '')
-        + C.fact('Blocks', p.blockers.map((b) => b.kind || 'blocker').join(', '))
-        + C.fact('Next declared action', p.nextAction || 'none declared')
-        + C.button('Inspect declared gate ↗', 'decision-dialog', 'data-project="' + esc(p.id) + '"', 'button spacer-top') + '</section>').join('') + '</div>' : '')
+      + (gated.length ? '<div class="grid g2">' + gated.flatMap((p) => (p.blockers.length ? p.blockers : [{ kind: 'blocker', detail: p.stateReason || 'blocked on human', blocks: [] }]).map((b) => {
+        const fullText = String(b.detail || p.stateReason || 'blocked on human');
+        const title = conciseBlockerTitle(fullText);
+        return '<section class="panel decision-card"><div class="row spread"><div><div class="eyebrow">' + esc(p.name) + '</div><div class="small secondary">' + esc(blockerKindLabel(b.kind)) + '</div></div>' + C.freshnessChip(p.freshness) + '</div>'
+        + '<h2>' + esc(title) + '</h2>'
+        + (fullText === title ? '' : '<details class="blocker-detail"' + (fullText.length <= 160 ? ' open' : '') + '><summary>Full declared blocker</summary><p>' + esc(fullText) + '</p></details>')
+        + (b.blocks && b.blocks.length ? '<div class="dependency"><b>' + esc(b.blocks.join(', ')) + '</b><span>→</span><b>Owning record</b><span>→</span><b>Human decision</b></div>' : '')
+        + C.fact('Blocks', blockerKindLabel(b.kind))
+        + C.fact('Next declared action', p.nextAction || 'No authorized next action is declared')
+        + C.button('Inspect declared gate ↗', 'decision-dialog', 'data-project="' + esc(p.id) + '"', 'button spacer-top') + '</section>';
+      })) .join('') + '</div>' : '<section class="panel"><b>No authorized next action is declared</b></section>')
       + '</div>';
   }
 
