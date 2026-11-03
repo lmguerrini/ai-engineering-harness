@@ -32,7 +32,7 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   supplied file: it never probes an endpoint, downloads or installs. `routing.eligibility_report` and
   `routing.py --eligibility --runtime-states` refuse a configuration the inventory reports absent or
   refusing, for every purpose; the plain `routing.py --runtime-states` view displays the state. A missing
-  or malformed inventory is refused on stderr and every row reads UNKNOWN (exit status unchanged). An
+  or malformed inventory is refused on stderr with exit 2 and no report rows. An
   inventory never establishes dispatch availability, and a rediscovered model enters as `unprobed`, never
   qualified by its family. `projection.project(runtime_states=)` shows the live state beside the
   historical grade; no console or browser path supplies an inventory yet.
@@ -72,7 +72,13 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   stay null until verified; it routes nothing.
 - `tools/projection.py` — a unit that already ends in "remaining" is not given a second one.
 - `tools/capacity.py` — every non-dispatching `Decision` names a closed `RefusalClass`; dispatching
-  decisions carry none, and a refusal renders one extra line.
+  decisions carry none, and a refusal renders one extra line. Code that constructs a non-dispatching
+  `Decision` directly must now pass `refusal_class` (a value of `RefusalClass`); results returned by
+  `gate` and `wait_or_spend` already carry it.
+- `tools/capacity.py`, `tools/routing.py` and `tools/projection.py` — a route whose pool,
+  manifest or fingerprint states metered billing refuses capacity dispatch without a cost policy;
+  an unreadable supplied runtime inventory stops the routing
+  report with exit 2, and non-finite observed percentages render UNKNOWN.
 - The configuration ownership regression resolves relative origins in Git’s actual working
   directory and rejects sibling-prefix paths. Core Git execution and isolation are unchanged.
 

@@ -286,6 +286,44 @@ def test_a_legacy_requests_unit_keeps_its_pool_line_byte_identical(tmp_path):
             "resets 2026-09-07T00:00:00Z, observed 2026-09-03T00:00:00Z") in rendered
 
 
+def test_nonfinite_legacy_pool_times_render_unknown(tmp_path):
+    path = tmp_path / "CAPACITY.json"
+    path.write_text(json.dumps({"pools": [{
+        "pool_id": "independent", "kind": "independent", "window": "weekly",
+        "remaining": "UNKNOWN", "resets_at": float("nan"),
+        "observed_at": float("inf"),
+    }]}), encoding="utf-8")
+    assert '"resets_at": NaN' in path.read_text(encoding="utf-8")
+    panel = projection._capacity_panel(path)
+    assert ("  independent [independent/weekly]: UNKNOWN units remaining, 0 active, "
+            "resets UNKNOWN, observed UNKNOWN") in panel.render()
+    cell = next(c for c in panel.cells if c.label == "capacity independent")
+    assert cell.fields["resets"] == "UNKNOWN"
+    assert cell.fields["observed"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("resets_at, observed_at", [
+    (10 ** 309, -(10 ** 309)), ("nan", "inf"), ("-Infinity", "NaN"),
+    ([float("nan")], {"epoch": float("inf")}), (True, False)],
+    ids=["integers too large for a float", "spelled lowercase", "spelled as JSON literals",
+         "a list and a mapping", "booleans"])
+def test_legacy_pool_times_that_name_no_finite_instant_render_unknown(tmp_path, resets_at, observed_at):
+    """A number too large for a float, or text that spells a non-finite
+    number, names no instant: the line and the cell read UNKNOWN, and the panel
+    is rendered rather than lost to an exception."""
+    path = tmp_path / "CAPACITY.json"
+    path.write_text(json.dumps({"pools": [{
+        "pool_id": "independent", "kind": "independent", "window": "weekly",
+        "remaining": "UNKNOWN", "resets_at": resets_at, "observed_at": observed_at,
+    }]}), encoding="utf-8")
+    panel = projection._capacity_panel(path)
+    assert ("  independent [independent/weekly]: UNKNOWN units remaining, 0 active, "
+            "resets UNKNOWN, observed UNKNOWN") in panel.render()
+    cell = next(c for c in panel.cells if c.label == "capacity independent")
+    assert cell.fields["resets"] == "UNKNOWN"
+    assert cell.fields["observed"] == "UNKNOWN"
+
+
 def _observed_capacity(tmp_path, observed_at, *, windows=None):
     """A CAPACITY.json holding one observation-bearing pool, written through the
     model that owns the shape rather than hand-typed JSON a test would drift
@@ -394,6 +432,56 @@ def test_an_observation_bearing_pool_renders_its_windows_and_freshness(tmp_path)
     assert cell.fields["billing_mode"] == "subscription"
     assert cell.fields["provider_id"] == "provider-a"
     assert cell.note == "0 active · FRESH"
+
+
+@pytest.mark.parametrize("used", [float("nan"), float("inf"), float("-inf")],
+                         ids=["NaN", "Infinity", "negative Infinity"])
+def test_a_nonfinite_observed_percentage_renders_unknown(tmp_path, used):
+    """The JSON reader accepts non-finite literals, but a rendered percentage
+    must name a finite measurement rather than display NaN or infinity."""
+    import time as _time
+
+    path = _observed_capacity(tmp_path, _time.time() - 60)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["pools"][0]["observation"]["windows"][0]["used_percentage"] = used
+    path.write_text(json.dumps(record), encoding="utf-8")
+    if used != used:
+        assert '"used_percentage": NaN' in path.read_text(encoding="utf-8")
+    rendered = projection._capacity_panel(path).render()
+    assert "rolling_5h: UNKNOWN used / 37.5% left" in rendered
+
+
+@pytest.mark.parametrize("instant", [float("nan"), float("inf"), float("-inf")],
+                         ids=["NaN", "Infinity", "negative Infinity"])
+def test_a_nonfinite_observation_instant_renders_an_unknown_age(tmp_path, instant):
+    """An observation instant that is not finite names no moment: its age is
+    UNKNOWN, never an overflow that stops the panel and never a zero age that
+    reads as a fresh reading."""
+    import time as _time
+
+    path = _observed_capacity(tmp_path, _time.time() - 60)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["pools"][0]["observation"]["observed_at"] = instant
+    path.write_text(json.dumps(record), encoding="utf-8")
+    rendered = projection._capacity_panel(path).render()
+    assert "(age UNKNOWN)" in rendered
+    assert "(age 0m)" not in rendered
+
+
+def test_observation_figures_too_large_for_a_float_render_unknown(tmp_path):
+    """JSON integers have no size limit, and one too large for a float makes
+    even a finiteness test raise. The window figures and the age read UNKNOWN
+    and the panel is still rendered."""
+    import time as _time
+
+    path = _observed_capacity(tmp_path, _time.time() - 60)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["pools"][0]["observation"]["windows"][0]["used_percentage"] = 10 ** 309
+    record["pools"][0]["observation"]["observed_at"] = 10 ** 309
+    path.write_text(json.dumps(record), encoding="utf-8")
+    rendered = projection._capacity_panel(path).render()
+    assert "rolling_5h: UNKNOWN used / 37.5% left" in rendered
+    assert "(age UNKNOWN)" in rendered
 
 
 def test_a_stale_observation_is_rendered_as_stale_never_as_live(tmp_path):

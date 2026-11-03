@@ -4681,6 +4681,41 @@ def test_missing_runtime_cli_inventory_is_named_refusal_and_unknown(tmp_path, ca
     exit_code = routing._cli([str(log), "--eligibility", "--task-class", "T",
                               "--runtime-states", str(tmp_path / "missing.json")])
     captured = capsys.readouterr()
-    assert exit_code == 0
+    assert exit_code == 2
     assert "REFUSED MISSING_INVENTORY: missing_inventory" in captured.err
-    assert "runtime state: UNKNOWN" in captured.out
+    assert captured.out == ""
+
+
+def test_malformed_runtime_inventory_refuses_before_an_eligible_row_is_reported(
+        tmp_path, capsys, monkeypatch):
+    import os
+
+    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin:/bin"})
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    capacity_path = tmp_path / "capacity.json"
+    capacity_path.write_text(json.dumps({"pools": [
+        {"pool_id": "vendor-a-membership", "remaining": 100, "unit": "req",
+         "observed_at": "2026-09-20T02:00:00+00:00",
+         "billing_mode": "subscription", "provider_id": "vendor-a-plan"},
+    ]}), encoding="utf-8")
+    inventory_path = tmp_path / "inventory.json"
+    inventory_path.write_text("{malformed", encoding="utf-8")
+
+    argv = [
+        str(log), "--eligibility", "--task-class", "T", "--purpose", ROUTINE,
+        "--manifest", str(manifest_path), "--authorised-pool", "vendor-a-membership",
+        "--capacity", str(capacity_path), "--environment-from-current-process",
+        "--now", "1789870000",
+    ]
+    assert routing._cli(argv) == 0
+    baseline_lines = capsys.readouterr().out.splitlines()
+    assert "    ELIGIBLE (availability supposed)" in baseline_lines
+    assert "    NOT ELIGIBLE" not in baseline_lines
+
+    exit_code = routing._cli([*argv, "--runtime-states", str(inventory_path)])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert captured.err.startswith("REFUSED ")
+    assert captured.out == ""

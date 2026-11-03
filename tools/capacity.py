@@ -65,10 +65,11 @@ differently, is refused the same way. A pool contradicted by the fingerprint
 established for the route is the one exception: that is a caller defect and is
 RAISED as an `IntegrityError`, as it always was, after the policy's own
 refusals. A caller that supplies no policy keeps the earlier capacity
-arithmetic behaviour for ordinary routes, but those disagreements are still
-refused or raised and a
-pool that states `local` with neither a manifest nor a fingerprint still
-refuses unless a cost policy declares that exact mode for its pool id; the
+arithmetic behaviour for ordinary routes except a route any of whose records
+states `metered_api`, which is refused before arithmetic; those disagreements
+are still refused or raised and a pool that states `local` with neither a
+manifest nor a fingerprint still refuses unless a cost policy declares that
+exact mode for its pool id; the
 earlier interface had no place to establish that exemption safely.
 
 The fingerprint a billed route must carry is `provider_manifest`'s — computed
@@ -1071,8 +1072,8 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy | No
     The route's mode is the bound manifest's, else the pool's own statement;
     a pool whose mode is `UNKNOWN` is hard denied under a policy unless a
     manifest establishes the mode, whatever fingerprint it carries. With no
-    policy only the consistency check and the `local` rule above apply, and
-    the capacity arithmetic runs as it always did.
+    policy the consistency check, the metered refusal and the `local` rule
+    above apply; other routes reach capacity arithmetic as they always did.
 
     This function never reads `reserve` and never touches `pool.remaining`:
     that is not an implementation detail but the property itself, and the
@@ -1105,6 +1106,12 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy | No
     established = manifest is not None or fingerprint is not None
     if policy is None:
         _raise_proof_for_another_route(dispatch, pool, mismatch)
+        if mode == "metered_api" or (fingerprint is not None
+                                     and fingerprint.billing_mode == "metered_api"):
+            return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
+                f"pool {pool.pool_id} bills as 'metered_api', and a metered target is refused "
+                f"whatever the window holds: no route may name a metered pool (D29/D32). "
+                f"{_NO_ARITHMETIC}"))
         if mode in _FINGERPRINT_EXEMPT_MODES and not established:
             return _unverifiable_local(pool, mode, common)
         return None
@@ -1181,9 +1188,10 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
     either is refused before arithmetic (`billing_mismatch`); a pool the
     fingerprint contradicts is raised as an `IntegrityError` rather than
     refused, as it always was. Without a policy, capacity keeps its earlier
-    arithmetic posture, but those disagreements are still refused or raised
-    and a pool that states `local` with neither
-    a manifest nor a fingerprint is refused too: only a policy's `pool_modes`
+    arithmetic posture, but those disagreements are still refused or raised,
+    any route with a record stating `metered_api` is refused, and a pool that
+    states `local` with neither a manifest nor a fingerprint is refused too:
+    only a policy's `pool_modes`
     can say it is local.
     """
     now = _caller_clock(now)

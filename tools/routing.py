@@ -2446,7 +2446,7 @@ def _cli(argv: list[str]) -> int:
                 args.runtime_states, now=args.now if args.now is not None else time.time())
         except provider_state.InventoryError as exc:
             print(f"REFUSED {exc.code}: {exc.cause}", file=sys.stderr)
-            args.runtime_state_rows = ()
+            return 2
 
     if args.project is not None and not args.eligibility:
         # Stated, never silently ignored: the routing-state path above reads no

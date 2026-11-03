@@ -915,20 +915,17 @@ def test_an_authorised_route_still_meets_the_capacity_gates_after_the_policy_pas
 
 
 def test_a_metered_target_is_refused_before_the_arithmetic_on_a_window_that_could_hold_it():
-    """The flip that proves ordering: the SAME dispatch, pool and reserve
-    produce the arithmetic's DISPATCH when no policy is supplied — the 2.5
-    semantics, kept verbatim — and the policy's REFUSE, stating no arithmetic
-    was performed, when one is. Were the precondition after the arithmetic,
-    this verdict could not exist."""
+    """The same ample window refuses a metered target with or without a cost
+    policy, before the capacity arithmetic can give a favourable verdict."""
     pool = _pool(pool_id="pool-metered", remaining=10_000, kind=PoolKind.INDEPENDENT,
                  billing_mode="metered_api")
     dispatch = _cheap_dispatch(pool_id="pool-metered")
     reserve = Reserve(**_FULL_RESERVE)
 
     legacy = capacity.gate(dispatch, pool, reserve)
-    assert legacy.verdict == Verdict.DISPATCH, (
-        "without a policy this gate judges capacity, never billing — the documented 2.5 "
-        "behaviour, which this precondition must not change")
+    assert legacy.verdict == Verdict.REFUSE
+    assert legacy.refusal_class == RefusalClass.BILLING_POLICY
+    assert _NO_ARITHMETIC in legacy.why
 
     refused = capacity.gate(dispatch, pool, reserve,
                             cost_policy=_policy(authorised_pools=["pool-a", "pool-metered"]))
@@ -938,6 +935,22 @@ def test_a_metered_target_is_refused_before_the_arithmetic_on_a_window_that_coul
     assert "metered_api" in refused.why
     assert _NO_ARITHMETIC in refused.why
     assert "would remain" not in refused.why
+
+
+def test_a_dated_metered_pool_without_cost_policy_refuses_before_capacity_arithmetic():
+    """A stated metered mode refuses even when the dated window, zero reserve
+    and both unit costs would leave ample capacity for a dispatch."""
+    pool = _pool(pool_id="pool-metered", kind=PoolKind.INDEPENDENT,
+                 billing_mode="metered_api", remaining=100)
+    dispatch = _cheap_dispatch(pool_id="pool-metered")
+    reserve = Reserve(coordinator=0, result_consumption=0, repair_and_audit=0)
+
+    decision = capacity.gate(dispatch, pool, reserve, cost_policy=None)
+    assert decision.verdict == Verdict.REFUSE
+    assert decision.refusal_class == RefusalClass.BILLING_POLICY
+    assert "metered target is refused whatever the window holds" in decision.why
+    assert "D29/D32" in decision.why
+    assert decision.why.endswith(capacity._NO_ARITHMETIC)
 
 
 def test_an_unestablished_billing_mode_is_refused_before_the_arithmetic():
@@ -1129,6 +1142,17 @@ def _grid_gate(stated, fp_mode, policy, *, manifest_mode=None, identity="agree",
                          cost_policy=policy, **extra)
 
 
+def test_a_metered_fingerprint_without_a_policy_refuses_an_unknown_mode_pool():
+    """The route proof alone can establish metered billing before any capacity is read."""
+    decision = _grid_gate(
+        UNKNOWN, "metered_api", None,
+        reserve=_ExplodingReserve(**_FULL_RESERVE))
+    assert decision.verdict == Verdict.REFUSE
+    assert decision.refusal_class == RefusalClass.BILLING_POLICY
+    assert "metered target is refused whatever the window holds" in decision.why
+    assert decision.why.endswith(capacity._NO_ARITHMETIC)
+
+
 def _grid_outcome(run):
     try:
         decision = run()
@@ -1138,7 +1162,10 @@ def _grid_outcome(run):
 
 
 def _legacy_verdicts():
-    """The eb49177 verdict of every (governing mode, fingerprint mode, policy)."""
+    """The eb49177 verdict of every (governing mode, fingerprint mode, policy).
+
+    Cells with a metered record and no policy now refuse.
+    """
     return {
         (mode, fp_mode, kind): _grid_outcome(
             lambda: _grid_gate(mode, fp_mode, _grid_policy(kind)))[0]
@@ -1174,27 +1201,27 @@ _EB49177_VERDICTS = {
     ("subscription", "subscription", "allow_routable"): "DISPATCH",
     ("UNKNOWN", None, "none"): "DISPATCH",
     ("UNKNOWN", "local", "none"): "DISPATCH",
-    ("UNKNOWN", "metered_api", "none"): "DISPATCH",
+    ("UNKNOWN", "metered_api", "none"): "REFUSE",
     ("UNKNOWN", "prepaid_existing", "none"): "DISPATCH",
     ("UNKNOWN", "subscription", "none"): "DISPATCH",
     ("local", None, "none"): "DISPATCH",
     ("local", "local", "none"): "DISPATCH",
-    ("local", "metered_api", "none"): "DISPATCH",
+    ("local", "metered_api", "none"): "REFUSE",
     ("local", "prepaid_existing", "none"): "DISPATCH",
     ("local", "subscription", "none"): "DISPATCH",
-    ("metered_api", None, "none"): "DISPATCH",
-    ("metered_api", "local", "none"): "DISPATCH",
-    ("metered_api", "metered_api", "none"): "DISPATCH",
-    ("metered_api", "prepaid_existing", "none"): "DISPATCH",
-    ("metered_api", "subscription", "none"): "DISPATCH",
+    ("metered_api", None, "none"): "REFUSE",
+    ("metered_api", "local", "none"): "REFUSE",
+    ("metered_api", "metered_api", "none"): "REFUSE",
+    ("metered_api", "prepaid_existing", "none"): "REFUSE",
+    ("metered_api", "subscription", "none"): "REFUSE",
     ("prepaid_existing", None, "none"): "DISPATCH",
     ("prepaid_existing", "local", "none"): "DISPATCH",
-    ("prepaid_existing", "metered_api", "none"): "DISPATCH",
+    ("prepaid_existing", "metered_api", "none"): "REFUSE",
     ("prepaid_existing", "prepaid_existing", "none"): "DISPATCH",
     ("prepaid_existing", "subscription", "none"): "DISPATCH",
     ("subscription", None, "none"): "DISPATCH",
     ("subscription", "local", "none"): "DISPATCH",
-    ("subscription", "metered_api", "none"): "DISPATCH",
+    ("subscription", "metered_api", "none"): "REFUSE",
     ("subscription", "prepaid_existing", "none"): "DISPATCH",
     ("subscription", "subscription", "none"): "DISPATCH",
     ("UNKNOWN", None, "restrictive"): "REFUSE",

@@ -40,6 +40,7 @@ than deriving anything of its own.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1141,15 +1142,44 @@ def _capacity_panel(path: Path) -> Panel:
     import capacity
     import resource_observation
 
-    def _percent(value: object) -> str:
-        # An observation record's windows carry whatever the reader wrote, and
-        # `from_record` validates the SHAPE of a record rather than every value
-        # in it — so anything that is not a number renders as UNKNOWN rather
-        # than raising, because this view may not raise on the record it exists
-        # to display.
+    def _finite(value: object) -> float | None:
+        # The one test every displayed figure passes. A record's values are
+        # whatever the reader wrote: JSON accepts NaN and the infinities, and an
+        # integer too large for a float (10**309) makes even `math.isfinite`
+        # raise. Anything that is not a finite number is None, never an
+        # exception, because this view may not raise on the record it displays.
         if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        return number if math.isfinite(number) else None
+
+    def _percent(value: object) -> str:
+        # `from_record` validates the SHAPE of a record rather than every value
+        # in it, so a figure that is not a finite number renders as UNKNOWN
+        # rather than raising or displaying a percentage with no numeric meaning.
+        number = _finite(value)
+        return UNKNOWN if number is None else f"{number:g}%"
+
+    def _pool_time(value: object) -> object:
+        # Legacy pool timestamps are numbers or text, and only those two shapes
+        # are displayed. A number that is not finite, text that spells one
+        # ("nan", "inf"), and any other shape (a list, a mapping, a bool) carry
+        # no printable time and read UNKNOWN; finite numbers and other text keep
+        # their old rendering.
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return UNKNOWN if _finite(value) is None else value
+        if not isinstance(value, str):
             return UNKNOWN
-        return f"{float(value):g}%"
+        try:
+            spelled = float(value)
+        except ValueError:
+            spelled = 0.0
+        if not math.isfinite(spelled):
+            return UNKNOWN
+        return value or UNKNOWN
 
     def _iso(epoch: object) -> str:
         if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
@@ -1193,10 +1223,12 @@ def _capacity_panel(path: Path) -> Panel:
         # Whether to append the suffix depends on the unit, not on whether the
         # pool is observed.
         remaining_suffix = "" if re.search(r"\bremaining$", pool.unit.rstrip()) else " remaining"
+        resets_at = _pool_time(pool.resets_at)
+        observed_at = _pool_time(pool.observed_at)
         panel.lines.append(
             f"{pool.pool_id} [{pool.kind}/{pool.window}]: {remaining} {pool.unit}{remaining_suffix}, "
-            f"{liveness}, resets {pool.resets_at or UNKNOWN}, "
-            f"observed {pool.observed_at or UNKNOWN}"
+            f"{liveness}, resets {resets_at}, "
+            f"observed {observed_at}"
         )
         if observed is not None:
             for window in observed.windows:
@@ -1205,12 +1237,14 @@ def _capacity_panel(path: Path) -> Panel:
                         f"{window.name}: UNAVAILABLE (not exposed by the source)")
                     continue
                 age = UNKNOWN
-                if not isinstance(observed.observed_at, bool) and isinstance(
-                        observed.observed_at, (int, float)):
+                instant = _finite(observed.observed_at)
+                if instant is not None:
                     # Clamped at zero because a reading from the future already
                     # reads UNKNOWN; rendering a negative age would imply a
-                    # precision this reading does not have.
-                    age = f"{int(max(0.0, now - float(observed.observed_at)) // 60)}m"
+                    # precision this reading does not have. A non-finite instant
+                    # names no moment, so its age stays UNKNOWN rather than
+                    # overflowing or reading as zero.
+                    age = f"{int(max(0.0, now - instant) // 60)}m"
                 panel.lines.append(
                     f"{window.name}: {_percent(window.used_percentage)} used / "
                     f"{_percent(window.remaining_percentage)} left · "
@@ -1224,7 +1258,7 @@ def _capacity_panel(path: Path) -> Panel:
                      Tone.PLAIN if pool.known else Tone.UNKNOWN,
                      note=liveness, band="situation", kind="capacity",
                      pool=pool.pool_id, provider=pool.kind, window=pool.window,
-                     resets=pool.resets_at or UNKNOWN, observed=pool.observed_at or UNKNOWN,
+                     resets=resets_at, observed=observed_at,
                      **extra)
     reserve = raw.get("reserve") or {}
     if reserve:
