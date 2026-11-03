@@ -77,6 +77,9 @@ TOUCHED_TOOLS = (
     "qualification.py",
     "projection.py",
     "console.py",
+    "capacity_record.py",
+    "workspace_report.py",
+    "backend_contract.py",
     "project_contract.py",
     "gitread.py",
 )
@@ -117,6 +120,9 @@ FIXTURE_ARGV = {
     "qualification.py": ("observations.jsonl",),
     "projection.py": (".",),
     "console.py": (".",),
+    "capacity_record.py": ("check", "CAPACITY.json"),
+    "workspace_report.py": ("repo",),
+    "backend_contract.py": ("observations.jsonl",),
     "gitread.py": ("repo", "whitespace-damage"),
 }
 

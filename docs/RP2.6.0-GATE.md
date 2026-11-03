@@ -23,7 +23,7 @@ superseded history). Decisions: `DECISIONS.md` D29–D37.
 | Closure / requalification cycles per capability | 4 — raisable to 8 only by a further recorded founder decision |
 
 Environmental and transient retries are classified first and never charged; three consecutive failures on
-one root-cause hypothesis end that hypothesis. Consumption is recorded below as it happens.
+one root-cause hypothesis end that hypothesis. Consumption was not recorded as it happened; see below.
 
 ## What has been measured
 
@@ -54,6 +54,10 @@ tier names a real machine account. Nothing in this release rewrites that history
 
 ## Mechanical gates (run at every canonical commit; results recorded raw at the freeze)
 
+Every gate below except the full suite reads git through the local backend, so it needs `RP_TEMP_ROOT`
+and `RP_TEMP_LEDGER` declared (see the CHANGELOG notice); without them it refuses. The suite declares
+its own scope for every test.
+
 | Gate | Command |
 |---|---|
 | release identity | `python3 tools/pack_pin.py . --version 2.6.0 --sha <HEAD> --digest <manifest digest> --state IN_PROGRESS` |
@@ -75,10 +79,47 @@ as history.
 
 ## Budget consumption
 
-repair attempts 0 / 12 · repair rounds 0 / 8 · closure cycles 0 / 4.
+The consumed repair budget is not recorded here; the repository does not establish a verifiable total.
 
-## Not yet done
+## Landed capability evidence
 
-Everything the design promises; each item is recorded here as it lands, with the command that measured it.
-Publication, tagging, a remote and consumer migration are not authorised (row 2). The mandatory
-cross-vendor certification of the frozen candidate waits for the cross-vendor pool to be available again.
+Each line names the suite that measures it; none is a result typed here.
+
+- Provider declarations and project cost policy: `tools/tests/test_project_contract.py` and
+  `tools/tests/test_capacity.py -k cost_policy`.
+- Billing consistency and refusal classes: `tools/tests/test_capacity.py -k 'billing or refusal_class'`.
+- Project-bound eligibility and vendor-level independence: `tools/tests/test_routing.py -k 'vendor or project'`.
+- Provider runtime state and routing without any local provider: `tools/tests/test_provider_state.py` and
+  `tools/tests/test_routing.py -k runtime`.
+- Capacity observations, freshness and record writing: `tools/tests/test_resource_observation.py`,
+  `tools/tests/test_capacity_record.py` and `tools/tests/test_projection.py`.
+- Qualification and backend observation readers: `tools/tests/test_qualification.py` and
+  `tools/tests/test_backend_contract.py`.
+- Workspace closure: `tools/tests/test_workspace_report.py`.
+- Machine admission: `tools/tests/test_machine_admission.py`.
+- Owned temporary scopes and sterile copies without inherited flags: `tools/tests/test_temp_scope.py`,
+  `tools/tests/test_sterile_flags.py` and `tools/tests/test_gitread.py`.
+- Artifact lifecycle reporting and the path-free contracts: `tools/tests/test_artifact_lifecycle.py`,
+  `tools/tests/test_storage_contract.py` and `tools/tests/test_artifact_contract.py`.
+- Read-only CLI oracle: `tools/tests/test_readonly_modes.py`.
+- Release disclosure completeness: `tools/release_delta.py . --baseline aa55575b614df3ed4454df87f33c8796dc602258`.
+
+## Open items
+
+- Obtain or cite an independent reading of the post-audit routing and capacity changes at the final
+  candidate revision.
+- The doubled-remaining capacity line is fixed by this line's projection change and its tests; confirm it
+  at final qualification.
+- Record an explicit disposition for the remaining review-loop labels and design-round references in
+  shipped code and tests (routing, capacity, machine admission, artifact contract), either cleanup or
+  waiver.
+- Extend the read-only oracle to the tools it does not yet run (artifact_lifecycle, machine_admission,
+  evidence_put, live_dashboard, mission_control_server), or narrow its stated scope.
+- Decide how a consumer obtains an owned temporary scope: a default per-user scope, or declare-or-refuse.
+- Adjudicate outgoing-scan findings, including synthetic credential-shaped test values, in the authorised
+  closure process.
+- Complete the mandatory cross-vendor certification when an eligible vendor-distinct configuration is
+  available; it is not established by this record.
+
+Publication, tagging, a remote, consumer migration, qualification and freeze are not authorised. No
+certification, qualification or freeze is claimed here.
