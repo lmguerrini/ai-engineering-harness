@@ -18,6 +18,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/capacity.py` — every non-dispatching `Decision` names a closed `RefusalClass`; dispatching
+  decisions carry none, and a refusal renders one extra line.
 - The configuration ownership regression resolves relative origins in Git’s actual working
   directory and rejects sibling-prefix paths. Core Git execution and isolation are unchanged.
 

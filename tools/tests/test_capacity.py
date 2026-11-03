@@ -20,6 +20,7 @@ from capacity import (
     Pool,
     PoolKind,
     Reserve,
+    RefusalClass,
     Verdict,
     WindowKind,
 )
@@ -243,7 +244,7 @@ def test_this_module_has_no_dispatch_verb_and_no_queue():
     for forbidden in ("dispatch_now", "enqueue", "queue", "run", "submit", "schedule",
                       "pending", "drain"):
         assert forbidden not in names, f"capacity gained {forbidden!r}"
-    assert set(capacity.__all__) >= {"gate", "Decision", "Verdict"}
+    assert set(capacity.__all__) >= {"gate", "Decision", "Verdict", "RefusalClass"}
 
 
 def test_a_dispatch_measured_against_the_wrong_pool_is_refused_loudly():
@@ -1247,6 +1248,153 @@ def test_metered_api_can_never_be_allowed_by_a_policy():
         capacity.CostPolicy(authorised_pools=(), mode_dispositions={
             **{mode: capacity.REFUSE_MODE for mode in pm.BILLING_MODES},
             "metered_api": capacity.ALLOW})
+
+
+def test_refusal_classes_cover_authority_and_preserve_why():
+    cases = [
+        (_dispatch(authority_class=AuthorityClass.CARRIES_AUTHORITY,
+                   allowed_executor_class="a", reroute_to="b"), "Authority attaches to the TASK"),
+        (_dispatch(allowed_executor_class="a", reroute_to="b"), "nobody recorded"),
+    ]
+    for dispatch, phrase in cases:
+        decision = capacity.gate(dispatch, _pool(remaining=100),
+                                 Reserve(coordinator=1, result_consumption=1, repair_and_audit=1))
+        assert decision.verdict == Verdict.REFUSE
+        assert decision.refusal_class == RefusalClass.AUTHORITY
+        assert phrase in decision.why
+
+
+def test_refusal_class_billing_policy_preserves_why():
+    decision = capacity.gate(_dispatch(), _pool(billing_mode="metered_api", remaining=100),
+                             Reserve(), cost_policy=_policy())
+    assert decision.verdict == Verdict.REFUSE
+    assert decision.refusal_class == RefusalClass.BILLING_POLICY
+    assert "metered target is refused" in decision.why
+
+
+@pytest.mark.parametrize("cause", [
+    "unknown mode", "metered", "mode not allowed", "pool not authorised",
+    "missing fingerprint", "unroutable fingerprint",
+])
+def test_each_cost_policy_refusal_site_is_billing_policy_through_gate(cause):
+    fingerprint = None
+    policy = _policy()
+    pool_id = "pool-a"
+    mode = "subscription"
+    if cause == "unknown mode":
+        mode = UNKNOWN
+    elif cause == "metered":
+        pool_id, mode = "pool-metered", "metered_api"
+        policy = _policy(authorised_pools=["pool-a", "pool-metered"])
+    elif cause == "mode not allowed":
+        mode = "prepaid_existing"
+    elif cause == "pool not authorised":
+        pool_id = "pool-other"
+    elif cause == "unroutable fingerprint":
+        fingerprint = pm.fingerprint(
+            _route_manifest(metered_fallback_enabled=True),
+            environment={"VENDOR_A_API_KEY": "present"})
+    dispatch = _cheap_dispatch(pool_id=pool_id, route_fingerprint=fingerprint)
+    decision = capacity.gate(
+        dispatch, _pool(pool_id=pool_id, billing_mode=mode, remaining=10_000),
+        Reserve(**_FULL_RESERVE), cost_policy=policy)
+    assert decision.verdict == Verdict.REFUSE
+    assert decision.refusal_class == RefusalClass.BILLING_POLICY
+    assert _NO_ARITHMETIC in decision.why
+
+
+def test_refusal_class_provider_exhausted_preserves_why():
+    decision = capacity.gate(_dispatch(estimated_cost=2), _pool(remaining=1),
+                             Reserve(coordinator=0, result_consumption=0, repair_and_audit=0))
+    assert decision.verdict == Verdict.REFUSE_UNTIL_RESET
+    assert decision.refusal_class == RefusalClass.PROVIDER_EXHAUSTED
+    assert "issuing it is how three of eight workers came back with nothing" in decision.why
+    assert decision.render().endswith("  refusal class: PROVIDER_EXHAUSTED")
+
+
+def test_refusal_class_declared_reserve_preserves_why():
+    decision = capacity.gate(_dispatch(estimated_cost=8), _pool(remaining=10),
+                             Reserve(coordinator=1, result_consumption=1, repair_and_audit=1))
+    assert decision.verdict == Verdict.REFUSE
+    assert decision.refusal_class == RefusalClass.DECLARED_RESERVE
+    assert "would remain against a declared reserve" in decision.why
+
+
+def test_refusal_class_result_unaffordable_preserves_why():
+    decision = capacity.gate(_dispatch(estimated_cost=1, result_consumption_cost=8),
+                             _pool(remaining=10),
+                             Reserve(coordinator=2, result_consumption=1, repair_and_audit=1))
+    assert decision.verdict == Verdict.REFUSE
+    assert decision.refusal_class == RefusalClass.RESULT_UNAFFORDABLE
+    assert "the result could not be read and verified" in decision.why
+
+
+def test_refusal_class_admission_preserves_why():
+    decision = capacity.gate(_dispatch(), _pool(remaining=UNKNOWN, active_workers=1), Reserve())
+    assert decision.verdict == Verdict.REFUSE
+    assert decision.refusal_class == RefusalClass.ADMISSION
+    assert "Fanning out on a window nobody can measure" in decision.why
+
+
+def test_refusal_class_escalation_preserves_why():
+    decision = capacity.wait_or_spend(_dispatch(), _pool())
+    assert decision.verdict == Verdict.ESCALATE_ROW_15
+    assert decision.refusal_class == RefusalClass.ESCALATION
+    assert "is row 15 and is not automated here" in decision.why
+
+
+def test_decision_refusal_class_invariant_and_render_compatibility():
+    from capacity import Decision
+    dispatch = Decision("t1", Verdict.DISPATCH, "1 units would remain, above the declared reserve of 0",
+                        pool_id="p1")
+    assert dispatch.render() == (
+        "dispatch t1 on pool p1: DISPATCH\n"
+        "  1 units would remain, above the declared reserve of 0\n"
+        "  outcome so far: IN_FLIGHT")
+    refused = Decision("t1", Verdict.REFUSE, "no", pool_id="p1",
+                       refusal_class=RefusalClass.AUTHORITY)
+    assert refused.render().endswith("  refusal class: AUTHORITY")
+    for args in [("t", Verdict.REFUSE, "no"),
+                 ("t", Verdict.DISPATCH, "yes", "", (), None, RefusalClass.AUTHORITY),
+                 ("t", Verdict.REFUSE, "no", "", (), None, "OTHER")]:
+        with pytest.raises(IntegrityError):
+            Decision(*args)
+
+
+def test_refusal_class_grid_invariant():
+    from itertools import product
+    policies = (None, _policy(), _policy(modes={}))
+    for authority, reroute, policy, known, declared, cost, active, kind in product(
+            AuthorityClass.ALL, (False, True), policies, (False, True), (False, True),
+            (UNKNOWN, 1), (0, 1), PoolKind.ALL):
+        dispatch = _dispatch(authority_class=authority,
+                             allowed_executor_class="worker",
+                             allowed_fallback_routes=(),
+                             reroute_to="other" if reroute else None,
+                             estimated_cost=cost)
+        pool = _pool(remaining=10 if known else UNKNOWN, active_workers=active, kind=kind)
+        reserve = (Reserve(coordinator=1, result_consumption=1, repair_and_audit=1)
+                   if declared else Reserve())
+        decision = capacity.gate(dispatch, pool, reserve, cost_policy=policy)
+        assert decision.may_dispatch == (decision.refusal_class is None)
+        if not decision.may_dispatch:
+            if decision.verdict in (Verdict.DISPATCH, Verdict.DISPATCH_SERIALLY):
+                expected_class = None
+            elif "Authority attaches to the TASK" in decision.why or "nobody recorded" in decision.why:
+                expected_class = RefusalClass.AUTHORITY
+            elif _NO_ARITHMETIC in decision.why:
+                expected_class = RefusalClass.BILLING_POLICY
+            elif "the pool holds" in decision.why:
+                expected_class = RefusalClass.PROVIDER_EXHAUSTED
+            elif "would remain against a declared reserve" in decision.why:
+                expected_class = RefusalClass.DECLARED_RESERVE
+            elif "the result could not be read and verified" in decision.why:
+                expected_class = RefusalClass.RESULT_UNAFFORDABLE
+            elif "Fanning out on a window nobody can measure" in decision.why:
+                expected_class = RefusalClass.ADMISSION
+            else:
+                raise AssertionError(f"unmapped refusal scenario: {decision.why}")
+            assert decision.refusal_class == expected_class
 
 
 def test_an_omitted_mode_is_materialised_as_refused_and_readable():

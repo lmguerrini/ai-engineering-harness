@@ -94,6 +94,7 @@ __all__ = [
     "AuthorityClass",
     "Dispatch",
     "Verdict",
+    "RefusalClass",
     "Decision",
     "DispatchOutcome",
     "CostPolicy",
@@ -232,6 +233,27 @@ class Verdict:
     ESCALATE_ROW_15 = "ESCALATE_ROW_15"
 
     ALL = (DISPATCH, DISPATCH_SERIALLY, REFUSE, REFUSE_UNTIL_RESET, ESCALATE_ROW_15)
+
+
+class RefusalClass:
+    """Names why a decision refuses dispatch so callers need not parse prose."""
+    #: The task's authority or its declared fallback routes forbid this reroute.
+    AUTHORITY = "AUTHORITY"
+    #: The billing route fails a positive project policy requirement.
+    BILLING_POLICY = "BILLING_POLICY"
+    #: Before reset, the pool cannot cover this dispatch's estimated cost.
+    PROVIDER_EXHAUSTED = "PROVIDER_EXHAUSTED"
+    #: The dispatch would consume capacity reserved for declared work.
+    DECLARED_RESERVE = "DECLARED_RESERVE"
+    #: Capacity remains, but not enough to read and verify this result.
+    RESULT_UNAFFORDABLE = "RESULT_UNAFFORDABLE"
+    #: Unknown capacity cannot safely admit another active dispatch.
+    ADMISSION = "ADMISSION"
+    #: A human decision is required under escalation policy.
+    ESCALATION = "ESCALATION"
+
+    ALL = (AUTHORITY, BILLING_POLICY, PROVIDER_EXHAUSTED, DECLARED_RESERVE,
+           RESULT_UNAFFORDABLE, ADMISSION, ESCALATION)
 
 
 class DispatchOutcome:
@@ -745,6 +767,15 @@ class Decision:
     #: which parts of the arithmetic were done and which were skipped.
     unknowns: tuple[str, ...] = ()
     resets_at: str | None = None
+    refusal_class: str | None = None
+
+    def __post_init__(self) -> None:
+        dispatching = self.verdict in (Verdict.DISPATCH, Verdict.DISPATCH_SERIALLY)
+        if dispatching and self.refusal_class is not None:
+            raise IntegrityError("a dispatching decision has no refusal class")
+        if not dispatching and self.refusal_class not in RefusalClass.ALL:
+            raise IntegrityError("a non-dispatching decision has a known refusal class",
+                                 verdict=self.verdict, found=repr(self.refusal_class))
 
     @property
     def may_dispatch(self) -> bool:
@@ -769,6 +800,8 @@ class Decision:
             lines.append(f"  not established: {', '.join(self.unknowns)}")
         if self.verdict == Verdict.REFUSE_UNTIL_RESET:
             lines.append(f"  the window resets at: {self.resets_at or UNKNOWN}")
+        if not self.may_dispatch:
+            lines.append(f"  refusal class: {self.refusal_class}")
         return "\n".join(lines)
 
 
@@ -806,20 +839,20 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
     """
     mode = pool.billing_mode
     if mode == UNKNOWN:
-        return Decision(**common, verdict=Verdict.REFUSE, why=(
+        return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
             f"the billing mode of pool {pool.pool_id} is not established, and an unestablished "
             f"billing mode is hard deny (D29). {_NO_ARITHMETIC}"))
     if mode == "metered_api":
-        return Decision(**common, verdict=Verdict.REFUSE, why=(
+        return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
             f"pool {pool.pool_id} bills as 'metered_api', and a metered target is refused "
             f"whatever the window holds: no route may name a metered pool (D29/D32). "
             f"{_NO_ARITHMETIC}"))
     if not policy.allows_mode(mode):
-        return Decision(**common, verdict=Verdict.REFUSE, why=(
+        return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
             f"the project's cost policy does not allow billing mode {mode!r}; a mode it does "
             f"not positively name 'allow' is refused, never presumed (D29). {_NO_ARITHMETIC}"))
     if not policy.authorises_pool(pool.pool_id):
-        return Decision(**common, verdict=Verdict.REFUSE, why=(
+        return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
             f"pool {pool.pool_id!r} is not among the pools the project's cost policy authorises "
             f"({', '.join(policy.authorised_pools) or 'none'}); an unauthorised pool reaches no "
             f"arithmetic whatever window stands behind it. {_NO_ARITHMETIC}"))
@@ -839,7 +872,7 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
         )
     if fingerprint is None:
         if mode in ("subscription", "prepaid_existing"):
-            return Decision(**common, verdict=Verdict.REFUSE, why=(
+            return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
                 f"the route this dispatch would take carries no established fingerprint, and a "
                 f"{mode} route is routable only when every field of its fingerprint is positively "
                 f"established — provider, gateway, client, credential reference, pool, mode and "
@@ -857,7 +890,7 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
     verdict = provider_manifest.routability(
         fingerprint, authorised_pools=policy.authorised_pools)
     if verdict.disposition != provider_manifest.ROUTABLE:
-        return Decision(**common, verdict=Verdict.REFUSE, why=(
+        return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
             "billing safety refuses this exact route: "
             + "; ".join(verdict.reasons)
             + f". {_NO_ARITHMETIC}"))
@@ -905,12 +938,12 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
     # --- authority, before anything about capacity ---------------------------
     if dispatch.reroute_to and dispatch.reroute_to != dispatch.allowed_executor_class:
         if dispatch.authority_class == AuthorityClass.CARRIES_AUTHORITY:
-            return Decision(**common, verdict=Verdict.REFUSE, why=(
+            return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.AUTHORITY, why=(
                 f"this task carries a semantic or product decision, so it goes to "
                 f"{dispatch.allowed_executor_class!r} and nowhere else. Authority attaches to the "
                 f"TASK, not to the route, and resource pressure does not move it"))
         if dispatch.reroute_to not in dispatch.allowed_fallback_routes:
-            return Decision(**common, verdict=Verdict.REFUSE, why=(
+            return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.AUTHORITY, why=(
                 f"{dispatch.reroute_to!r} is not among the fallback routes this task declared "
                 f"({', '.join(dispatch.allowed_fallback_routes) or 'none'}); a reroute to an "
                 "undeclared executor is a routing decision nobody recorded"))
@@ -976,12 +1009,12 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
     if pool.known and reserve.declared and dispatch.estimated_cost != UNKNOWN:
         after_production = pool.remaining - dispatch.estimated_cost
         if after_production < 0:
-            return Decision(**common, verdict=Verdict.REFUSE_UNTIL_RESET, why=(
+            return Decision(**common, verdict=Verdict.REFUSE_UNTIL_RESET, refusal_class=RefusalClass.PROVIDER_EXHAUSTED, why=(
                 f"the pool holds {pool.remaining:g} {pool.unit} and this dispatch is estimated at "
                 f"{dispatch.estimated_cost:g}; issuing it is how three of eight workers came back "
                 "with nothing"))
         if after_production < reserve.total:
-            return Decision(**common, verdict=Verdict.REFUSE, why=(
+            return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.DECLARED_RESERVE, why=(
                 f"{after_production:g} {pool.unit} would remain against a declared reserve of "
                 f"{reserve.total:g}. Continuation safety outranks utilisation: a window spent to "
                 "the floor leaves nothing to repair, audit or read a result with"))
@@ -989,7 +1022,7 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
         if dispatch.result_consumption_cost != UNKNOWN:
             after_consumption = after_production - dispatch.result_consumption_cost
             if after_consumption < reserve.coordinator:
-                return Decision(**common, verdict=Verdict.REFUSE, why=(
+                return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.RESULT_UNAFFORDABLE, why=(
                     "the result could not be read and verified before this pool is exhausted, so "
                     "this dispatch scores negative return however cheap it is to produce: work "
                     "nobody can consume is work nobody did"))
@@ -1019,7 +1052,7 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
 
     # --- conservative, because something is not known ------------------------
     if pool.active_workers >= 1:
-        return Decision(**common, verdict=Verdict.REFUSE, why=(
+        return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.ADMISSION, why=(
             f"{len(unknowns)} thing(s) about this pool are not established and {pool.active_workers} "
             "dispatch(es) are already running on it. Fanning out on a window nobody can measure is "
             "the exact shape of the measured loss"))
@@ -1049,6 +1082,7 @@ def wait_or_spend(dispatch: Dispatch, pool: Pool) -> Decision:
     """
     return Decision(
         task_id=dispatch.task_id, pool_id=pool.pool_id, verdict=Verdict.ESCALATE_ROW_15,
+        refusal_class=RefusalClass.ESCALATION,
         resets_at=pool.resets_at,
         why=("waiting for a reset against spending scarce capacity now is row 15 and is not "
              "automated here; state the options, what each costs, and a recommendation"),
