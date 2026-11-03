@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+import qualification
+
 __all__ = ["Day", "Event", "RepositoryActivity", "Remote", "repository_activity",
            "pack_events", "TIMEZONE"]
 
@@ -491,7 +493,7 @@ def pack_events(project_root, *, name: str = "", limit: int = 4000) -> list:
 
     for log in sorted(root.glob("**/observations.jsonl")):
         try:
-            for number, line in enumerate(log.read_text(encoding="utf-8").splitlines(), 1):
+            for number, line in qualification._physical_lines(log.read_text(encoding="utf-8")):
                 if not line.strip() or len(events) >= limit:
                     continue
                 try:

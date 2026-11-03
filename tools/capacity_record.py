@@ -186,6 +186,11 @@ def _load(path: str | Path, *, max_bytes: int | None = None) -> object:
         raise IntegrityError(
             "the capacity record is not UTF-8 JSON", path=str(path), error=type(exc).__name__
         ) from exc
+    except RecursionError as exc:
+        raise IntegrityError(
+            "the capacity record is nested beyond what this reader will follow",
+            path=str(path), error=type(exc).__name__
+        ) from exc
 
 
 def _pools_from(document: object) -> tuple[list[capacity.Pool], list[str]]:
@@ -212,6 +217,19 @@ def _pools_from(document: object) -> tuple[list[capacity.Pool], list[str]]:
             # still load.
             quarantined.append(f"pool entry {index}{named} could not be read: {_sentence(exc)}")
     return pools, quarantined
+
+
+def _entry(pool: capacity.Pool) -> dict:
+    """One pool as the record stores it.
+
+    `window_name` is written only where the pool states one, so a pool built
+    without an observation serializes exactly the keys it always did and a
+    reader that predates the field still reads it.
+    """
+    entry = asdict(pool)
+    if entry["window_name"] is None:
+        del entry["window_name"]
+    return entry
 
 
 def _document(
@@ -249,7 +267,7 @@ def _document(
         "schema": SCHEMA,
         "written_at": _iso_utc(now),
         "written_by": written_by,
-        "pools": [asdict(pool) for pool in entries],
+        "pools": [_entry(pool) for pool in entries],
         "reserve": None if reserve is None else asdict(reserve),
     }
 

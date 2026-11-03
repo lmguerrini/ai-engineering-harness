@@ -3042,7 +3042,10 @@ def test_project_mode_a_policy_refused_mode_outranks_a_routable_route(
     captured = capsys.readouterr()
     assert status == 0
     row = json.loads(captured.out)["rows"][0]
-    assert row["routability"] == provider_manifest.ROUTABLE, (
+    assert row["routability"] == routing.NOT_ROUTABLE_BILLING, (
+        "a mode the project's policy refuses is not ROUTABLE, whatever the route's own proof says"
+    )
+    assert _AUTHORIZED in row["reasons"], (
         "fixture is inert unless the route itself is established: the policy, not the route, "
         "must be the thing that refuses"
     )
@@ -3220,7 +3223,10 @@ def test_the_report_applies_the_cost_policy_before_a_favourable_conclusion(tmp_p
         log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[pool],
         environment={}, now=_PINNED_NOW, cost_policy=_policy(allowed=("local",)))
     row = refused.rows[0]
-    assert row.routability == provider_manifest.ROUTABLE, (
+    assert row.routability == routing.NOT_ROUTABLE_BILLING, (
+        "a mode the project's policy refuses is not ROUTABLE, whatever the route's own proof says"
+    )
+    assert _AUTHORIZED in row.reasons, (
         "fixture is inert: the route itself must be established so the POLICY refuses it"
     )
     assert row.eligible is False
@@ -3846,12 +3852,13 @@ def test_the_billing_line_of_an_ambiguous_match_carries_the_ambiguity(tmp_path):
     assert "not established by a dispatch" not in line
 
 
-def test_the_billing_line_keeps_the_owners_sentence_and_the_policy_refusal_still_renders(
+def test_a_policy_refused_route_states_the_refusal_first_and_keeps_the_owners_sentence_after_it(
         tmp_path):
-    """A project policy denial (D32): the route itself is established, so the
-    line keeps the owner's authorized sentence beside the ROUTABLE disposition,
-    while the policy's refusal — billing evidence of its own — rides the row's
-    reasons, the render and the machine's `billing_reasons`."""
+    """A project policy denial (D32): the route itself is established, but the
+    project refuses its mode, so the line states the refusal first beside
+    NOT_ROUTABLE_BILLING — never the owner's authorized sentence beside a
+    ROUTABLE word — while the owner's sentence stays in the row's reasons and
+    in the machine's `billing_reasons`, after the refusal."""
     log = _confirmed_log(tmp_path)
     manifest = _provider_manifest()
     pool = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
@@ -3860,7 +3867,8 @@ def test_the_billing_line_keeps_the_owners_sentence_and_the_policy_refusal_still
         log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[pool],
         environment={}, now=_PINNED_NOW, cost_policy=_policy(allowed=("local",)))
     row = report.rows[0]
-    assert row.routability == provider_manifest.ROUTABLE and row.eligible is False, (
+    assert row.routability == routing.NOT_ROUTABLE_BILLING and row.eligible is False
+    assert _AUTHORIZED in row.reasons, (
         "fixture is inert: the route must be established so the POLICY refuses it"
     )
     refusal = ("the project's cost policy does not allow billing mode 'subscription'; a mode it "
@@ -3868,10 +3876,10 @@ def test_the_billing_line_keeps_the_owners_sentence_and_the_policy_refusal_still
     assert refusal in row.reasons
     assert refusal in row.billing_reasons, "the policy refusal is billing evidence of the row"
     line = _billing_line(report.render())
-    assert line == f"    billing: {provider_manifest.ROUTABLE} — {_AUTHORIZED}"
+    assert line == f"    billing: {routing.NOT_ROUTABLE_BILLING} — {refusal}"
     assert any(rendered_line.lstrip().startswith("reason:") and refusal in rendered_line
                for rendered_line in report.render().splitlines())
-    assert report.as_dict()["rows"][0]["billing_reasons"] == [_AUTHORIZED, refusal]
+    assert report.as_dict()["rows"][0]["billing_reasons"] == [refusal, _AUTHORIZED]
 
 
 # =============================================================================
@@ -4232,3 +4240,214 @@ def test_crlf_and_blank_lines_are_accepted_by_the_preread(tmp_path):
     assert report.rows[0].observations == 2, (
         "a CRLF or blank line was counted as a record, or a real one was lost"
     )
+
+
+# =============================================================================
+# A FRESH reading that establishes no quantity is capacity UNKNOWN (D33)
+#
+# A source can expose a pool's window and still state no figure the pool can be
+# measured by — a native count with no limit, a limit with no count, nothing at
+# all — or mark the pool's own window UNAVAILABLE beside a sibling that reads.
+# The observation is FRESH in each case, and the row read ELIGIBLE with no
+# "dispatch serially" caution, where a legacy pool with the same unestablished
+# `remaining` has always carried it and `capacity.gate` answers DISPATCH_SERIALLY.
+# =============================================================================
+
+
+def _status_line_pool(window_name, *, payload_windows):
+    """A pool measured on `window_name` of a status-line observation that
+    exposes only `payload_windows`."""
+    import resource_observation
+
+    payload = {"version": "2.1.0", "model": {"id": "model-a"}, "rate_limits": {
+        name: {"used_percentage": 30, "resets_at": _PINNED_NOW + 3600}
+        for name in payload_windows}}
+    observation = resource_observation.from_status_line(
+        json.dumps(payload), observed_at=_PINNED_NOW - 10)
+    return capacity.pool_from_observation(
+        observation, pool_id="vendor-a-membership", kind="shared_with_coordinator",
+        window="rolling", window_name=window_name, billing_mode="subscription",
+        provider_id="vendor-a-plan")
+
+
+def _unestablished_quantity_pools():
+    """The five inputs, each a pool built the way the pack's own writer builds
+    one, paired with the freshness its row must report and whether the row is
+    then capacity UNKNOWN (cautioned) or UNAVAILABLE (refused)."""
+    return {
+        "native remaining only": (_native_pool(windows=[
+            {"name": "rolling_5h", "native_remaining": 0, "native_unit": "prompts"}]),
+            "FRESH"),
+        "no figures": (_native_pool(windows=[{"name": "rolling_5h"}]), "FRESH"),
+        "native limit only": (_native_pool(windows=[
+            {"name": "rolling_5h", "native_limit": 100, "native_unit": "prompts"}]), "FRESH"),
+        "own window unavailable": (_native_pool(windows=[
+            {"name": "rolling_5h", "availability": "UNAVAILABLE"},
+            {"name": "weekly", "used_percentage": 20}]), "UNAVAILABLE"),
+        "status line without the pool's window": (
+            _status_line_pool("five_hour", payload_windows=["seven_day"]), "UNAVAILABLE"),
+    }
+
+
+_UNESTABLISHED = _unestablished_quantity_pools()
+
+
+def _assert_unestablished_row(row, expected_freshness):
+    assert row["pool"]["remaining"] == UNKNOWN
+    assert row["pool"]["freshness"] == expected_freshness
+    cautioned = any("capacity UNKNOWN: dispatch serially" in reason for reason in row["reasons"])
+    if expected_freshness == "FRESH":
+        assert cautioned, "a reading that states no quantity read as ordinary capacity"
+        assert row["eligible"] is True, "the caution advises serial dispatch; it does not refuse"
+    else:
+        assert row["eligible"] is False, "the pool's own window is unavailable: nothing was read"
+        assert any("capacity reading is UNAVAILABLE" in reason for reason in row["reasons"])
+        assert not cautioned, "serial dispatch is not advice on a refused row"
+
+
+@pytest.mark.parametrize("case", list(_UNESTABLISHED), ids=list(_UNESTABLISHED))
+def test_a_reading_that_states_no_quantity_is_capacity_unknown_in_the_report(tmp_path, case):
+    pool, expected = _UNESTABLISHED[case]
+    assert pool.freshness(_PINNED_NOW) == expected, "fixture is inert: the pool must read as expected"
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[pool],
+        authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW)
+    _assert_unestablished_row(report.as_dict()["rows"][0], expected)
+
+
+@pytest.mark.parametrize("case", list(_UNESTABLISHED), ids=list(_UNESTABLISHED))
+def test_a_reading_that_states_no_quantity_is_capacity_unknown_through_the_cli(
+        tmp_path, capsys, case):
+    pool, expected = _UNESTABLISHED[case]
+    payload = _eligibility_json(tmp_path, capsys, _written_capacity(tmp_path, [pool]))
+    assert payload["quarantined"] == []
+    _assert_unestablished_row(payload["rows"][0], expected)
+
+
+def test_a_pool_is_unavailable_only_for_its_own_window(tmp_path):
+    """The bound on the window rule: the same observation measured on the window
+    it DOES expose stays an ordinary FRESH reading with no caution."""
+    sibling = _status_line_pool("seven_day", payload_windows=["seven_day"])
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[sibling],
+        authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW)
+    row = report.rows[0]
+    assert row.pool.freshness == "FRESH" and row.pool.remaining == 70.0
+    assert row.eligible is True
+    assert not any("dispatch serially" in reason for reason in row.reasons)
+
+
+def test_a_stale_reading_with_no_quantity_is_refused_not_cautioned(tmp_path):
+    """STALE keeps its own refusal; the new caution rides only a reading that is
+    otherwise usable."""
+    pool = _native_pool(windows=[{"name": "rolling_5h"}], age_s=7200.0)
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[pool],
+        authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW)
+    row = report.rows[0]
+    assert row.pool.freshness == "STALE" and row.eligible is False
+    assert not any("dispatch serially" in reason for reason in row.reasons)
+
+
+# =============================================================================
+# A clock no calendar holds is the named clock refusal
+# =============================================================================
+
+
+@pytest.mark.parametrize("clock", [10 ** 400, -(10 ** 400), 1e20, -1e20],
+                         ids=["huge int", "huge negative int", "1e20", "-1e20"])
+def test_a_clock_past_every_calendar_is_the_named_refusal_in_the_report(tmp_path, clock):
+    legacy = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
+                           observed_at=_pinned_iso(_PINNED_NOW - 60))
+    for pool in (legacy, _native_pool()):
+        with pytest.raises(routing.RoutingError) as caught:
+            routing.eligibility_report(
+                _confirmed_log(tmp_path), task_class="T", manifests=[_provider_manifest()],
+                capacity_pools=[pool], authorised_pools=["vendor-a-membership"],
+                environment={}, now=clock)
+        assert "not an epoch second this report can use" in str(caught.value)
+        assert len(str(caught.value)) < 500, "the refusal echoed the number it refused"
+
+
+def test_a_clock_past_every_calendar_is_refused_by_the_cli(tmp_path, capsys):
+    log = _confirmed_log(tmp_path)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    status = routing._cli(["--eligibility", "--observations", str(log), "--task-class", "T",
+                           "--manifest", str(manifest_path), "--now", "1e20", "--json"])
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "not an epoch second this report can use" in captured.err
+    assert "Traceback" not in captured.err
+
+
+# =============================================================================
+# A mode the project's policy refuses is stated first, and is not ROUTABLE
+# =============================================================================
+
+
+def test_a_policy_refused_mode_leads_the_billing_line_and_is_not_routable(tmp_path):
+    pool = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
+                         observed_at=_pinned_iso(_PINNED_NOW - 60))
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[pool], environment={},
+        now=_PINNED_NOW, cost_policy=_policy(allowed=("local",)))
+    row = report.as_dict()["rows"][0]
+    assert row["routability"] == routing.NOT_ROUTABLE_BILLING
+    assert row["billing_reasons"][0].startswith("the project's cost policy does not allow billing mode")
+    line = _billing_line(report.render())
+    assert line.startswith(f"    billing: {routing.NOT_ROUTABLE_BILLING} — the project's cost policy "
+                           "does not allow billing mode 'subscription'")
+    assert _AUTHORIZED not in line
+
+
+def test_a_policy_refused_mode_keeps_a_more_specific_not_routable_word(tmp_path):
+    """The policy overrides only a route that would otherwise read ROUTABLE: a
+    pool the policy does not authorise is already NOT_ROUTABLE_UNAUTHORISED, and
+    keeps that word, with the policy's refusal still first on the line."""
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], environment={}, now=_PINNED_NOW,
+        cost_policy=_policy(pools=(), allowed=("local",)))
+    row = report.rows[0]
+    assert row.routability == routing.NOT_ROUTABLE_UNAUTHORISED
+    assert row.billing_reasons[0].startswith("the project's cost policy does not allow billing mode")
+    assert _billing_line(report.render()).startswith(
+        f"    billing: {routing.NOT_ROUTABLE_UNAUTHORISED} — the project's cost policy")
+
+
+def test_an_allowed_mode_is_still_routable_with_the_route_s_own_sentence(tmp_path):
+    pool = capacity.Pool(pool_id="vendor-a-membership", remaining=100, unit="req",
+                         observed_at=_pinned_iso(_PINNED_NOW - 60))
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[pool], environment={},
+        now=_PINNED_NOW, cost_policy=_policy())
+    assert report.rows[0].routability == provider_manifest.ROUTABLE
+    assert _billing_line(report.render()) == f"    billing: ROUTABLE — {_AUTHORIZED}"
+
+
+def test_an_unavailable_own_window_says_which_window_is_not_exposed(tmp_path):
+    """The source exposes `weekly`, so "the pool's own observation exposes no
+    window" would be false of it; the reason names the window the pool is
+    measured against. A source that exposes nothing keeps the original sentence."""
+    own, _ = _UNESTABLISHED["own window unavailable"]
+    status_line, _ = _UNESTABLISHED["status line without the pool's window"]
+    nothing = _native_pool(windows=[{"name": "rolling_5h", "availability": "UNAVAILABLE"}])
+    sentences = {}
+    for label, pool in (("own", own), ("status", status_line), ("nothing", nothing)):
+        report = routing.eligibility_report(
+            _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+            manifests=[_provider_manifest()], capacity_pools=[pool],
+            authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW)
+        sentences[label] = [reason for reason in report.rows[0].reasons
+                            if reason.startswith("capacity reading is UNAVAILABLE")]
+        assert len(sentences[label]) == 1
+    assert "window this pool is measured against (rolling_5h) is not exposed" in sentences["own"][0]
+    assert "window this pool is measured against (five_hour) is not exposed" in sentences["status"][0]
+    assert "exposes no window" not in sentences["own"][0] + sentences["status"][0]
+    assert "exposes no window" in sentences["nothing"][0]

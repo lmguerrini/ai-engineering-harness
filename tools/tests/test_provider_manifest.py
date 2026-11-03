@@ -158,6 +158,34 @@ def test_the_dormant_claude_template_is_prepaid_uncredentialled_and_not_routable
     assert verdict.disposition == pm.NOT_ROUTABLE_UNAUTHORISED
 
 
+def test_load_with_digest_parses_and_hashes_the_same_bytes(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(_manifest()), encoding="utf-8")
+    manifest, digest = pm.load_with_digest(path)
+    assert manifest == pm.load(path)
+    assert digest == pm.manifest_digest(path)
+
+
+@pytest.mark.parametrize("payload", [
+    b"\xff\xfe not text at all",
+    b"{not json",
+    b'{"schema": "runtime-pack-provider-1", "schema": "runtime-pack-provider-1"}',
+], ids=["non-utf8", "not-json", "repeated-key"])
+def test_load_with_digest_refuses_what_load_refuses(tmp_path, payload):
+    path = tmp_path / "manifest.json"
+    path.write_bytes(payload)
+    with pytest.raises(pm.IntegrityError):
+        pm.load(path)
+    with pytest.raises(pm.IntegrityError):
+        pm.load_with_digest(path)
+
+
+def test_load_with_digest_refuses_a_missing_file_by_name(tmp_path):
+    with pytest.raises(pm.IntegrityError) as caught:
+        pm.load_with_digest(tmp_path / "absent.json")
+    assert "cannot be read" in caught.value.cause
+
+
 # --- O2 / -k refuse ------------------------------------------------------------
 
 

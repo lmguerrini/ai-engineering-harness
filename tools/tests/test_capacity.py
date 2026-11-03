@@ -1402,3 +1402,129 @@ def test_an_omitted_mode_is_materialised_as_refused_and_readable():
     assert policy.mode_dispositions["local"] == capacity.REFUSE_MODE
     assert policy.mode_dispositions["prepaid_existing"] == capacity.REFUSE_MODE
     assert policy.allows_mode("subscription") and not policy.allows_mode("local")
+
+
+# --- a clock no calendar holds, and the pool's own window ----------------------
+#
+# `math.isfinite` raises `OverflowError` on an integer of 400 digits and
+# `datetime.fromtimestamp` raises it on `1e20`: both were finite numbers to the
+# clock guard and interpreter errors one line later.
+
+
+@pytest.mark.parametrize("clock", [10 ** 400, -(10 ** 400), 1e20, -1e20, 253402300800],
+                         ids=["huge int", "huge negative int", "1e20", "-1e20", "year 10000"])
+def test_a_clock_past_every_calendar_is_a_named_refusal_not_an_overflow(clock):
+    legacy = _pool(remaining=100, kind=PoolKind.INDEPENDENT,
+                   observed_at=capacity._iso_utc(_NOW - 60))
+    observed = capacity.pool_from_observation(
+        _quota_observation(_NOW - 60), pool_id="p1", kind=PoolKind.INDEPENDENT,
+        window=WindowKind.ROLLING, window_name="rolling_5h")
+    for pool in (legacy, observed):
+        with pytest.raises(IntegrityError) as caught:
+            capacity.gate(_dispatch(estimated_cost=1, result_consumption_cost=1), pool,
+                          Reserve(coordinator=1, result_consumption=1, repair_and_audit=1),
+                          now=clock)
+        rendered = caught.value.render()
+        assert "finite number of epoch seconds" in rendered
+        assert len(rendered) < 1000, "the refusal echoed the number it refused"
+
+
+def test_a_pool_whose_own_window_is_unavailable_is_unavailable_however_fresh_its_sibling():
+    observation = _quota_observation(_NOW - 60, windows=[
+        {"name": "rolling_5h", "availability": "UNAVAILABLE"},
+        {"name": "weekly", "used_percentage": 20}])
+    own = capacity.pool_from_observation(
+        observation, pool_id="p1", kind=PoolKind.INDEPENDENT, window=WindowKind.ROLLING,
+        window_name="rolling_5h")
+    sibling = capacity.pool_from_observation(
+        observation, pool_id="p1", kind=PoolKind.INDEPENDENT, window=WindowKind.WEEKLY,
+        window_name="weekly")
+    assert own.window_name == "rolling_5h"
+    assert own.freshness(_NOW) == "UNAVAILABLE"
+    assert sibling.freshness(_NOW) == "FRESH"
+    # Stale does not outrank it: the source's statement about the window is
+    # the first thing the verdict reports, as it is for a wholly unexposed source.
+    assert own.freshness(_NOW + 10 ** 6) == "UNAVAILABLE"
+    assert sibling.freshness(_NOW + 10 ** 6) == "STALE"
+
+
+def test_a_pool_without_a_window_name_is_judged_by_its_observation_as_a_whole():
+    observation = _quota_observation(_NOW - 60, windows=[
+        {"name": "rolling_5h", "availability": "UNAVAILABLE"},
+        {"name": "weekly", "used_percentage": 20}])
+    unnamed = Pool(pool_id="p1", observation=observation.as_record())
+    assert unnamed.window_name is None
+    assert unnamed.freshness(_NOW) == "FRESH"
+
+
+def test_a_window_name_the_observation_does_not_carry_reads_unavailable():
+    carried = _quota_observation(_NOW - 60)
+    elsewhere = Pool(pool_id="p1", observation=carried.as_record(), window_name="monthly")
+    assert elsewhere.freshness(_NOW) == "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("bad", ["", "   ", 5, ["rolling_5h"]], ids=["empty", "blank", "int", "list"])
+def test_a_window_name_is_a_non_blank_string_or_absent(bad):
+    with pytest.raises(IntegrityError):
+        Pool(pool_id="p1", window_name=bad)
+
+
+def test_a_window_name_survives_the_round_trip_a_writer_and_a_reader_perform():
+    pool = capacity.pool_from_observation(
+        _quota_observation(_NOW - 60), pool_id="p1", kind=PoolKind.INDEPENDENT,
+        window=WindowKind.ROLLING, window_name="rolling_5h")
+    assert Pool(**dataclasses.asdict(pool)) == pool
+
+
+def test_gate_treats_an_observation_moment_no_float_holds_as_unknown_not_a_traceback():
+    record = _quota_observation(_NOW - 60).as_record()
+    record["observed_at"] = int("1" + "0" * 400)
+    pool = Pool(pool_id="p1", kind=PoolKind.INDEPENDENT, window=WindowKind.ROLLING,
+                remaining=37.5, observed_at="2026-09-10T00:25:40Z", observation=record)
+    assert pool.freshness(_NOW) == "UNKNOWN"
+    decision = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), pool,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert decision.verdict == Verdict.DISPATCH_SERIALLY
+    assert any("UNKNOWN" in unknown for unknown in decision.unknowns)
+
+
+def test_gate_and_pool_agree_on_an_unavailable_own_window():
+    """The gate judged the observation as a whole, so for a pool whose own
+    window is UNAVAILABLE it named nothing about that window while the report
+    and `check` said UNAVAILABLE."""
+    observation = _quota_observation(_NOW - 60, windows=[
+        {"name": "rolling_5h", "availability": "UNAVAILABLE"},
+        {"name": "weekly", "used_percentage": 20}])
+    pool = capacity.pool_from_observation(
+        observation, pool_id="p1", kind=PoolKind.INDEPENDENT, window=WindowKind.ROLLING,
+        window_name="rolling_5h")
+    decision = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), pool,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    stated = [unknown for unknown in decision.unknowns if "observation is" in unknown]
+    assert len(stated) == 1
+    assert "is UNAVAILABLE at its source's horizon" in stated[0]
+    assert "rolling_5h" in stated[0] and "is not exposed by this source" in stated[0]
+    assert "no window is exposed" not in stated[0]
+    # The sibling window of the same observation is an ordinary reading.
+    sibling = capacity.pool_from_observation(
+        observation, pool_id="p1", kind=PoolKind.INDEPENDENT, window=WindowKind.WEEKLY,
+        window_name="weekly")
+    clean = capacity.gate(
+        _dispatch(estimated_cost=1, result_consumption_cost=1), sibling,
+        Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
+    assert not any("observation is" in unknown for unknown in clean.unknowns)
+
+
+@pytest.mark.parametrize("clock", [10 ** 5000, -(10 ** 5000)], ids=["huge int", "huge negative int"])
+def test_a_clock_beyond_the_integer_text_limit_is_still_a_named_refusal(clock):
+    """`repr` of an integer past 4300 digits raises `ValueError`, so the refusal
+    that echoes a bounded `found` must not take a `repr` of the number."""
+    pool = _pool(remaining=100, kind=PoolKind.INDEPENDENT,
+                 observed_at=capacity._iso_utc(_NOW - 60))
+    with pytest.raises(IntegrityError) as caught:
+        capacity.gate(_dispatch(estimated_cost=1, result_consumption_cost=1), pool,
+                      Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=clock)
+    rendered = caught.value.render()
+    assert "finite number of epoch seconds" in rendered and len(rendered) < 1000

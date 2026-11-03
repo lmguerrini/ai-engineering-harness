@@ -362,6 +362,33 @@ def test_a_malformed_observation_row_is_reported_and_not_dropped(tmp_path):
     assert any(e.kind == "observation recorded" for e in events)
 
 
+def test_a_line_separator_inside_a_record_is_content_not_a_record_boundary(tmp_path):
+    """A literal U+2028 or U+2029 inside a JSON string does not end the record:
+    `str.splitlines` cut one valid row into two fragments and reported two
+    unreadable rows where there was one observation recorded."""
+    root = _project(tmp_path)
+    log = root / "observations.jsonl"
+    rows = [json.dumps({"recorded_at": "2026-05-01", "subject": f"first{separator}half"},
+                       ensure_ascii=False) for separator in ("\u2028", "\u2029")]
+    log.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    events = activity.pack_events(root)
+    assert [e.kind for e in events if e.kind == "unreadable"] == []
+    recorded = [e for e in events if e.kind == "observation recorded"]
+    assert [e.source for e in recorded] == ["observations.jsonl:1", "observations.jsonl:2"]
+    assert [e.subject for e in recorded] == ["first\u2028half", "first\u2029half"]
+
+
+def test_crlf_and_blank_lines_still_number_the_physical_lines(tmp_path):
+    root = _project(tmp_path)
+    log = root / "observations.jsonl"
+    log.write_text('{"recorded_at": "2026-05-01", "subject": "a"}\r\n\r\n'
+                   '{ not json\r\n', encoding="utf-8")
+    events = activity.pack_events(root)
+    assert [e.source for e in events if e.kind == "observation recorded"] == [
+        "observations.jsonl:1"]
+    assert [e.subject for e in events if e.kind == "unreadable"] == ["observations.jsonl:3"]
+
+
 def test_an_unreadable_record_is_an_event_and_not_a_silence(tmp_path):
     root = tmp_path / "broken"
     root.mkdir()

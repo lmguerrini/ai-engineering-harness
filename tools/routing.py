@@ -49,7 +49,7 @@ import re
 import time
 import unicodedata
 from dataclasses import replace, dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Iterable, Mapping
 
 import capacity
@@ -1496,7 +1496,9 @@ def _clock_refusal(now: object) -> "str | None":
     into one: `None` stays the real clock, and any finite int or float —
     pinned, zero or negative, as the arithmetic already understood — stays an
     epoch second. Only a float can be NaN or infinity, so only a float is
-    tested for it.
+    tested for it. A finite number past the years a calendar holds (`1e20`, an
+    integer of 400 digits) is no moment either: it died as an `OverflowError`
+    in the subtraction, and is refused here by the same sentence.
     """
     if now is None:
         return None
@@ -1509,6 +1511,13 @@ def _clock_refusal(now: object) -> "str | None":
         return (
             f"a clock of {now!r} is not a finite instant; no capacity reading can be aged "
             f"against a moment that never occurs"
+        )
+    try:
+        datetime.fromtimestamp(now, tz=timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        return (
+            f"a clock of {type(now).__name__} past the years a calendar holds is not an epoch "
+            f"second this report can use; no capacity reading can be aged against it"
         )
     return None
 
@@ -1710,10 +1719,18 @@ def eligibility_report(
                 )
                 row_reasons.extend(policy_refusal)
                 # The policy's refusal is billing evidence of the row too — the
-                # join this report owns — and rides `billing_reasons` beside the
-                # owner `routability`'s own verdict, never as a second spelling
-                # of either.
-                billing_reasons.extend(policy_refusal)
+                # join this report owns — and it LEADS `billing_reasons`: the
+                # `billing:` line explains the verdict with the first of them,
+                # and the route's own "authorised, credentialed" sentence
+                # printed there beside a refusal read as a route that is fine.
+                billing_reasons[:0] = policy_refusal
+                # A route the project's policy refuses is not ROUTABLE: the
+                # route's own proof holds, the project's decision overrides it,
+                # and the existing word for a billing verdict that refuses is
+                # NOT_ROUTABLE_BILLING. A route that is already not routable
+                # keeps its own, more specific word.
+                if route.disposition == provider_manifest.ROUTABLE:
+                    route = provider_manifest.Routability(NOT_ROUTABLE_BILLING, route.reasons)
 
         pool_state = None
         # A DUPLICATE POOL ID IS AN AMBIGUOUS READING, never a list-order
@@ -1815,11 +1832,22 @@ def eligibility_report(
                 # through to eligible; a reading that establishes nothing
                 # about quota must not become ELIGIBLE by arriving intact.
                 eligible = False
-                reasons.append(
-                    "capacity reading is UNAVAILABLE: the pool's own observation exposes no "
-                    "window, so nothing was read — a statement about the reading, not the "
-                    "provider"
-                )
+                own_window = carried[0].window_name if carried[0].own_window_unavailable else None
+                if own_window is not None and any(
+                        window.availability != "UNAVAILABLE" for window in
+                        resource_observation.from_record(carried[0].observation).windows):
+                    reasons.append(
+                        f"capacity reading is UNAVAILABLE: the window this pool is measured "
+                        f"against ({_bounded(own_window, 40)}) is not exposed by the source, so "
+                        f"nothing was read for it — a statement about the reading, not the "
+                        f"provider"
+                    )
+                else:
+                    reasons.append(
+                        "capacity reading is UNAVAILABLE: the pool's own observation exposes no "
+                        "window, so nothing was read — a statement about the reading, not the "
+                        "provider"
+                    )
             elif pool_state.freshness == UNKNOWN:
                 capacity_unknown = True
                 if pool_state.age_seconds is not None and pool_state.age_seconds < 0:
@@ -1827,6 +1855,14 @@ def eligibility_report(
                         f"observed in the future by {int(-pool_state.age_seconds)} s; the reading "
                         f"cannot be aged"
                     )
+            elif pool_state.remaining == UNKNOWN:
+                # A FRESH reading that never established how much is left
+                # (D33): a source that exposed the window with no denominator
+                # or no figure at all is a reading of the moment, not of the
+                # quantity — the same capacity UNKNOWN a legacy pool with an
+                # UNKNOWN `remaining` has always carried, whatever the
+                # observation's own freshness says.
+                capacity_unknown = True
         # The caution a coordinator gets for capacity this report could not
         # establish — quarantined, absent, or unageable. NEVER on a CRITICAL
         # row: nothing below sets `eligible` for CRITICAL, because the verdict
@@ -1894,7 +1930,8 @@ def eligibility_report(
 #: The only keys this capacity reader implements: exactly the fields the
 #: current `capacity.Pool` declares — which is what the pack's own writer
 #: serializes, `dataclasses.asdict(pool)` putting `billing_mode`, `provider_id`
-#: and the whole `observation` on every element it writes. An element carrying
+#: and the whole `observation` on every element it writes, and `window_name`
+#: where the pool was built from an observation. An element carrying
 #: more than these is QUARANTINED, never silently trimmed (D36: nothing is
 #: silently dropped): a project's own extension is a declaration to report, and
 #: the reader that filtered it out reported a pool while having read less than
@@ -1902,7 +1939,7 @@ def eligibility_report(
 #: for the same reason.
 _POOL_KEYS = frozenset({
     "pool_id", "kind", "window", "remaining", "unit", "resets_at", "observed_at",
-    "active_workers", "billing_mode", "provider_id", "observation",
+    "active_workers", "billing_mode", "provider_id", "observation", "window_name",
 })
 
 
@@ -1964,7 +2001,7 @@ def _read_capacity_pool_entry(entry: object) -> "tuple[object, str | None]":
             )
         return None, "a pool element declares no pool_id"
     for key in ("kind", "window", "unit", "resets_at", "observed_at",
-                "billing_mode", "provider_id"):
+                "billing_mode", "provider_id", "window_name"):
         value = entry.get(key)
         if value is not None and not isinstance(value, str):
             return None, (

@@ -18,6 +18,11 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/routing.py` eligibility cautions a fresh reading that states no quantity to serial dispatch.
+  `tools/capacity.py`: a pool whose own window is not exposed reads unavailable, and unrepresentable
+  numbers and clocks are refused by name. `Pool` gains `window_name`, `freshness_reason()` and
+  the `own_window_unavailable` property; a CAPACITY.json pool may carry `window_name`; the billing line leads with a
+  policy refusal. `tools/provider_manifest.py` adds `load_with_digest()`.
 - `tools/machine_admission.py` — a pre-dispatch admission gate over observed CPU, memory, swap, GPU,
   thermal and power: GREEN/YELLOW/RED/CRITICAL with hysteresis, and ADMIT/DEFER/REFUSE per task
   (authorization, then date policy, then capacity). It holds no queue and runs no daemon.

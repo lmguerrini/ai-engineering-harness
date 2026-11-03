@@ -1021,11 +1021,12 @@ def provider_bindings(contract: "ProjectContract") -> tuple[ProviderBinding, ...
 
     For each declaration: the locator is resolved against the contract's own
     directory (never the process's — the rule `repository()` already states),
-    the manifest is read by `provider_manifest.load`, its `provider_id` must
-    equal the declared id, and the digest of its bytes must equal the declared
-    digest. A mismatch is a refusal naming both halves, never an update: a
-    checker that refreshed its own expectation on mismatch is a checker that
-    always passes.
+    the manifest is read ONCE by `provider_manifest.load_with_digest`, so the
+    content parsed and the digest proved are those of the same bytes, its
+    `provider_id` must equal the declared id, and the digest must equal the
+    declared digest. A mismatch is a refusal naming both halves, never an
+    update: a checker that refreshed its own expectation on mismatch is a
+    checker that always passes.
 
     `required: false` governs absence only, as for adapters: a locator that is
     not installed is skipped, while one that is installed and is not the pinned
@@ -1053,7 +1054,7 @@ def provider_bindings(contract: "ProjectContract") -> tuple[ProviderBinding, ...
                 "installed there"
             )
         try:
-            manifest = provider_manifest.load(path)
+            manifest, actual = provider_manifest.load_with_digest(path)
         except IntegrityError as exc:
             raise ContractError(
                 f"the provider manifest declared for {declaration.id!r} could not be read: "
@@ -1064,7 +1065,6 @@ def provider_bindings(contract: "ProjectContract") -> tuple[ProviderBinding, ...
                 f"the manifest at {declaration.locator} declares provider "
                 f"{manifest.provider_id!r}, not {declaration.id!r}; a locator is not an identity"
             )
-        actual = provider_manifest.manifest_digest(path)
         if actual != declaration.digest:
             raise ContractError(
                 f"the manifest for provider {declaration.id!r} does not match the declared "

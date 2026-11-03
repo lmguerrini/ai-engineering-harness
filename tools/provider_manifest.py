@@ -73,6 +73,7 @@ what it claims to be?
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -106,6 +107,7 @@ __all__ = [
     "RouteFingerprint",
     "Routability",
     "load",
+    "load_with_digest",
     "manifest_digest",
     "fingerprint",
     "routability",
@@ -582,6 +584,26 @@ def load(path: str | Path) -> ProviderManifest:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise IntegrityError("provider manifest cannot be read", path=str(path), error=str(exc)) from exc
+    return _from_text(text, path)
+
+
+def load_with_digest(path: str | Path) -> tuple[ProviderManifest, str]:
+    """A validated manifest and the digest of the very bytes it was parsed from.
+
+    `load` and `manifest_digest` each read the file, so a caller that pinned a
+    manifest by calling both proved a digest about one read and trusted the
+    content of another. One read here, parsed and hashed alike; the digest is
+    `manifest_digest`'s, computed on the same bytes.
+    """
+    try:
+        raw = Path(path).read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IntegrityError("provider manifest cannot be read", path=str(path), error=str(exc)) from exc
+    return _from_text(text, path), hashlib.sha256(raw).hexdigest()
+
+
+def _from_text(text: str, path: str | Path) -> ProviderManifest:
     try:
         payload = json.loads(text, object_pairs_hook=_refuse_repeated_keys)
     except ValueError as exc:

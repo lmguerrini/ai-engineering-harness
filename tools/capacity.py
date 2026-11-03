@@ -131,14 +131,32 @@ def _caller_clock(now: object) -> "float | None":
     """
     if now is None:
         return None
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not _is_moment(now):
         raise IntegrityError(
             "`now` is a finite number of epoch seconds, or None for the clock; a moment nobody "
             "can compare cannot age a reading, and every comparison against a non-finite one "
             "is false — so it would pass every freshness guard rather than fail one",
-            found=(type(now).__name__ if not isinstance(now, (int, float)) else repr(now)),
+            found=(repr(now) if isinstance(now, float)
+                   or (isinstance(now, int) and now.bit_length() <= 64)
+                   else type(now).__name__),
         )
     return now
+
+
+def _is_moment(value: "int | float") -> bool:
+    """Whether a number is an epoch second a calendar date can be made from.
+
+    NaN and the infinities are no moment, and neither is a number no float can
+    hold or one past the years `datetime` represents: `math.isfinite` raises
+    `OverflowError` on an integer of 400 digits and `datetime.fromtimestamp`
+    raises it on `1e20`, interpreter errors where this pack has a word for a
+    refusal.
+    """
+    try:
+        datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        return False
+    return True
 
 
 def _age_seconds(observed_at, now: "float | None" = None) -> "float | None":
@@ -343,6 +361,13 @@ class Pool:
     #: horizon rather than by this module's reporting ceiling; a pool without one
     #: is a 2.5.0-shaped declaration and behaves exactly as before.
     observation: dict | None = None
+    #: Which of the observation's windows this pool is measured against, when
+    #: the pool was built from one (`pool_from_observation`). The observation
+    #: carries every window its source exposed and the pool's figures come from
+    #: one of them, so a pool whose OWN window the source marked UNAVAILABLE is
+    #: UNAVAILABLE however fresh a sibling window is. Absent, the pool is judged
+    #: by the observation as a whole, exactly as before.
+    window_name: str | None = None
 
     def __post_init__(self) -> None:
         if not (self.pool_id or "").strip():
@@ -379,6 +404,13 @@ class Pool:
                 "nobody declared is how a metered route reads as a subscription one",
                 pool_id=self.pool_id, found=repr(self.billing_mode),
                 known=", ".join(provider_manifest.BILLING_MODES),
+            )
+        if self.window_name is not None and (
+                not isinstance(self.window_name, str) or not self.window_name.strip()):
+            raise IntegrityError(
+                "a pool's window_name is the non-blank name of the observation window it is "
+                "measured against, or absent",
+                pool_id=self.pool_id, found=type(self.window_name).__name__,
             )
         if self.observation is not None:
             # VALIDATED THROUGH THE READER THAT OWNS THE SHAPE, then stored as
@@ -421,6 +453,28 @@ class Pool:
     def known(self) -> bool:
         return self.remaining != UNKNOWN
 
+    @property
+    def own_window_unavailable(self) -> bool:
+        """Whether the window this pool is measured against is one its own
+        observation marks UNAVAILABLE (or does not carry at all)."""
+        if self.observation is None or self.window_name is None:
+            return False
+        observed = resource_observation.from_record(self.observation)
+        return observed.window(self.window_name).availability == "UNAVAILABLE"
+
+    def freshness_reason(self, now: float) -> str:
+        """One sentence saying why `freshness` reached the verdict it did.
+
+        The observation's own sentence, except where only this pool's window is
+        unexposed: the source exposes others, so "no window is exposed" would
+        be false of it.
+        """
+        observed = resource_observation.from_record(self.observation)
+        if self.own_window_unavailable and observed.freshness(now) != "UNAVAILABLE":
+            return (f"the window this pool is measured against ({self.window_name}) is not "
+                    "exposed by this source")
+        return observed.freshness_reason(now)
+
     def freshness(self, now: float) -> str:
         """FRESH, STALE, UNKNOWN or UNAVAILABLE — computed now, never stored.
 
@@ -432,6 +486,8 @@ class Pool:
         age — which is the same disclosure-by-age the gate has always made.
         """
         if self.observation is not None:
+            if self.own_window_unavailable:
+                return "UNAVAILABLE"
             return resource_observation.from_record(self.observation).freshness(now)
         if self.remaining == UNKNOWN:
             return UNKNOWN
@@ -475,7 +531,7 @@ def pool_from_observation(
         pool_id=pool_id, kind=kind, window=window, remaining=remaining, unit=unit,
         resets_at=_iso_utc(reading.resets_at), observed_at=_iso_utc(observation.observed_at),
         active_workers=active_workers, billing_mode=billing_mode, provider_id=provider_id,
-        observation=observation.as_record(),
+        observation=observation.as_record(), window_name=window_name,
     )
 
 
@@ -967,9 +1023,8 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
     # observation speaks, the age line is not also added.
     unknowns = []
     if pool.observation is not None:
-        observed = resource_observation.from_record(pool.observation)
         moment = (datetime.now(timezone.utc).timestamp() if now is None else now)
-        verdict = observed.freshness(moment)
+        verdict = pool.freshness(moment)
         # NOT ONLY STALE. The owning reader has four verdicts and the other
         # three — UNKNOWN, UNAVAILABLE, and a reading dated in the future as
         # UNKNOWN's cause — establish nothing about this moment, so none of
@@ -979,7 +1034,7 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
         if verdict != "FRESH":
             unknowns.append(
                 f"the pool's own observation is {verdict} at its source's horizon "
-                f"({observed.freshness_reason(moment)})")
+                f"({pool.freshness_reason(moment)})")
     else:
         age = _age_seconds(pool.observed_at, now=now)
         if age is not None and age > _STALE_READING_SECONDS:

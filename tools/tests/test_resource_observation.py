@@ -788,3 +788,50 @@ def test_the_cli_refuses_a_human_reading_window_stated_twice():
     assert "Traceback" not in result.stderr
     assert "REFUSED" in result.stdout
     assert "rolling_5h" in result.stdout and "once" in result.stdout
+
+
+# --- an integer no float can hold is not a finite number ---------------------------
+
+_HUGE = "1" + "0" * 400
+
+
+def test_an_integer_no_float_holds_is_not_a_finite_number():
+    """`math.isfinite` raises `OverflowError` on a 400-digit integer, so the
+    guard that exists to refuse unusable numbers crashed on the most unusable
+    one instead of answering."""
+    assert ro._finite_number(int(_HUGE)) is False
+    assert ro._finite_number(-int(_HUGE)) is False
+    assert ro._finite_number(10 ** 300) is True
+    assert ro._finite_number(1.5) is True
+    assert ro._finite_number(True) is False
+    assert ro._finite_number(float("nan")) is False
+    assert ro._finite_number("1") is False
+
+
+@pytest.mark.parametrize("field", ["observed_at", "used_percentage"])
+def test_a_quota_figure_no_float_holds_is_a_named_refusal(field):
+    document = _quota()
+    if field == "observed_at":
+        document["observed_at"] = int(_HUGE)
+    else:
+        document["windows"] = [{"name": "rolling_5h", "used_percentage": int(_HUGE)}]
+    with pytest.raises(IntegrityError) as caught:
+        from_provider_quota(document)
+    assert "finite number" in caught.value.render()
+    assert len(caught.value.render()) < 1000, "the refusal echoed the number it refused"
+
+
+def test_the_cli_refuses_a_quota_document_whose_moment_no_float_holds(tmp_path):
+    document = tmp_path / "quota.json"
+    document.write_text(json.dumps(dict(_quota(), observed_at=int(_HUGE))), encoding="utf-8")
+    result = _run_tool(["--provider-quota", str(document)])
+    assert result.returncode == 2
+    assert "Traceback" not in result.stderr
+    assert result.stdout.splitlines()[0].startswith("REFUSED HX_INTEGRITY: ")
+    assert "finite number" in result.stdout
+
+
+def test_a_recorded_observation_whose_moment_no_float_holds_reads_unknown_not_a_traceback():
+    record = from_provider_quota(_quota()).as_record()
+    record["observed_at"] = int(_HUGE)
+    assert from_record(record).freshness(NOW) == "UNKNOWN"

@@ -2040,3 +2040,47 @@ def test_a_good_state_is_never_the_same_green_as_the_type_beside_it():
             f"{lens or 'monochrome'}: --good {tokens['good']} and --dim {tokens['dim']} are "
             f"{apart:.0f}° apart at {ratio:.2f}:1 — a good state and ordinary secondary type "
             f"are the same colour")
+
+
+def _two_window_capacity(tmp_path, observed_at, window_names):
+    """A CAPACITY.json with one pool per named window of one observation whose
+    `rolling_5h` window is UNAVAILABLE beside an exposed `weekly` at 20%."""
+    import capacity
+    import resource_observation
+
+    observation = resource_observation.from_provider_quota({
+        "schema": "runtime-pack-quota-1",
+        "provider_id": "provider-a", "billing_pool_id": "pool-a",
+        "observed_at": observed_at,
+        "windows": [{"name": "rolling_5h", "availability": "UNAVAILABLE"},
+                    {"name": "weekly", "used_percentage": 20}],
+    })
+    pools = [capacity.pool_from_observation(
+        observation, pool_id=f"pool-{name}", kind="independent",
+        window="weekly" if name == "weekly" else "rolling", window_name=name,
+        billing_mode="subscription", provider_id="provider-a") for name in window_names]
+    (tmp_path / "CAPACITY.json").write_text(json.dumps({
+        "pools": [dataclasses.asdict(pool) for pool in pools], "reserve": {"coordinator": 10}}))
+    return tmp_path / "CAPACITY.json"
+
+
+@pytest.mark.parametrize("age_s,verdict", [(60, "FRESH"), (7200, "STALE")])
+def test_an_exposed_window_is_labelled_with_its_own_freshness_not_its_pools(
+        tmp_path, age_s, verdict):
+    """A pool measured on an UNAVAILABLE window reads UNAVAILABLE on its own
+    line; the exposed window beside it still carries the observation's verdict,
+    and a second pool measured on that window renders the same line."""
+    import time as _time
+
+    path = _two_window_capacity(tmp_path, _time.time() - age_s, ["rolling_5h", "weekly"])
+    rendered = projection._capacity_panel(path).render()
+    lines = rendered.splitlines()
+    assert any(line.lstrip().startswith("pool-rolling_5h ") and "0 active · UNAVAILABLE" in line
+               for line in lines)
+    assert any(line.lstrip().startswith("pool-weekly ") and f"0 active · {verdict}" in line
+               for line in lines)
+    weekly = [line for line in lines if line.lstrip().startswith("weekly: ")]
+    assert len(weekly) == 2, "each pool renders the observation's windows"
+    assert weekly[0] == weekly[1]
+    assert f"· {verdict} (age " in weekly[0] and "UNAVAILABLE" not in weekly[0]
+    assert "rolling_5h: UNAVAILABLE (not exposed by the source)" in rendered

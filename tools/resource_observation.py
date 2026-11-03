@@ -224,13 +224,17 @@ def _finite_number(value: object) -> bool:
 
     `bool` is an `int` in Python and JSON parses `NaN`/`Infinity` into floats,
     so both shapes a document can smuggle in are refused here rather than
-    downstream, where an age or a percentage would silently misbehave.
+    downstream, where an age or a percentage would silently misbehave. An
+    integer no float can hold is the third shape: `math.isfinite` raises
+    `OverflowError` on it, and a number nothing can compute with is not finite
+    for this purpose either.
     """
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _quota_number(value: object, where: str) -> float:

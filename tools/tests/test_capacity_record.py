@@ -528,3 +528,55 @@ def test_a_fifo_record_is_refused_without_blocking(tmp_path):
     assert not thread.is_alive(), "read_pools(max_bytes=...) blocked on a FIFO"
     assert isinstance(box["error"], IntegrityError)
     assert "not a regular file" in box["error"].render()
+
+
+# --- numbers no float holds, nesting no parser follows -------------------------
+
+
+def test_an_observation_moment_no_float_holds_reads_unknown_and_hides_no_other_pool(tmp_path):
+    """A 400-digit integer parses, is stored without conversion, and used to die
+    as an `OverflowError` inside the freshness verdict: `check` exited 1 with a
+    traceback and the good pool beside it was never reported (D36)."""
+    record = _two_pool_record(tmp_path)
+    document = json.loads(record.read_text(encoding="utf-8"))
+    document["pools"][0]["observation"]["observed_at"] = int("1" + "0" * 400)
+    record.write_text(json.dumps(document), encoding="utf-8")
+
+    result = _run("check", str(record), "--now", str(_NOW))
+    assert "Traceback" not in result.stderr, result.stderr[-400:]
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pool-a: UNKNOWN" in result.stdout
+    assert "pool-b: STALE" in result.stdout
+
+    report = capacity_record.check(record, now=_NOW)
+    assert report.freshness == {"pool-a": "UNKNOWN", "pool-b": "STALE"}
+
+
+def test_a_record_nested_beyond_what_the_parser_follows_is_a_named_refusal(tmp_path):
+    record = tmp_path / "CAPACITY.json"
+    record.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+
+    with pytest.raises(IntegrityError) as caught:
+        capacity_record.check(record, now=_NOW)
+    assert "nested beyond what this reader will follow" in caught.value.render()
+
+    result = _run("check", str(record), "--now", str(_NOW))
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "Traceback" not in result.stderr, result.stderr[-400:]
+    assert "nested beyond what this reader will follow" in result.stdout + result.stderr
+
+
+def test_a_window_name_is_written_only_for_a_pool_that_states_one(tmp_path):
+    """A pool built without an observation serializes exactly the keys it
+    always did, so a reader that predates the field still reads it; one built
+    from an observation names the window it is measured against, and reading
+    the record back loses nothing."""
+    record = _two_pool_record(tmp_path)
+    entries = {entry["pool_id"]: entry
+               for entry in json.loads(record.read_text(encoding="utf-8"))["pools"]}
+    assert entries["pool-a"]["window_name"] == "rolling_5h"
+    assert "window_name" not in entries["pool-b"]
+    pools, quarantined = capacity_record.read_pools(record, now=_NOW)
+    assert not quarantined
+    assert {pool.pool_id: pool.window_name for pool in pools} == {
+        "pool-a": "rolling_5h", "pool-b": None}

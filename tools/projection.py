@@ -1208,7 +1208,7 @@ def _capacity_panel(path: Path) -> Panel:
                 panel.lines.append(
                     f"{window.name}: {_percent(window.used_percentage)} used / "
                     f"{_percent(window.remaining_percentage)} left · "
-                    f"resets {_iso(window.resets_at)} · {extra['freshness']} (age {age})"
+                    f"resets {_iso(window.resets_at)} · {observed.freshness(now)} (age {age})"
                 )
             panel.lines.append(
                 f"billing {pool.billing_mode} · provider {pool.provider_id} "

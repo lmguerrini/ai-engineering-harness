@@ -713,6 +713,43 @@ def test_provider_bindings_refuse_a_drifted_manifest(tmp_path):
     assert "d" * 12 in message and "will not update" in message
 
 
+def test_provider_bindings_parse_and_hash_the_same_single_read(tmp_path, monkeypatch):
+    """The manifest was read once to parse and again to hash, so a file replaced
+    between the two reads was proven against bytes it was not parsed from. Here
+    the file on disk holds a manifest that differs from the pinned one when it
+    is first opened and the pinned bytes ever after: two reads would parse the
+    first and hash the second, and bind a manifest nobody pinned."""
+    import os
+
+    pinned = _write_manifest(tmp_path)
+    digest = provider_manifest.manifest_digest(pinned)
+    original = pinned.read_bytes()
+    swapped = _manifest_document()
+    swapped["gateway"] = "gateway-b.example"
+    _write_manifest(tmp_path, swapped)
+    assert provider_manifest.manifest_digest(pinned) != digest, "fixture is inert"
+    restore = tmp_path / "restore.json"
+    restore.write_bytes(original)
+    contract, pack = _write_contract(tmp_path, _providers_block(digest))
+    loaded = ProjectContract.load(contract, pack_root=pack)
+
+    real_open = Path.open
+    opened = []
+
+    def spy(self, *args, **kwargs):
+        handle = real_open(self, *args, **kwargs)
+        if self == pinned:
+            opened.append(self)
+            if len(opened) == 1:
+                os.replace(restore, pinned)
+        return handle
+
+    monkeypatch.setattr(Path, "open", spy)
+    with pytest.raises(ContractError, match="does not match the declared digest"):
+        provider_bindings(loaded)
+    assert len(opened) == 1, "the manifest was opened more than once"
+
+
 def test_provider_bindings_refuse_an_identity_mismatch(tmp_path):
     """A locator is not an identity: the manifest at the pinned bytes declares
     another provider, and the join refuses rather than read generously."""
