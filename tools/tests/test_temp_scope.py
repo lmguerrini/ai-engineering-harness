@@ -6,6 +6,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -75,6 +76,17 @@ def _records(ledger):
     return [json.loads(line) for line in ledger.read_text().splitlines()]
 
 
+def _default_env(monkeypatch, tmp_path):
+    """Keep undeclared-scope tests inside pytest's isolated temporary tree."""
+    monkeypatch.delenv("RP_TEMP_ROOT")
+    monkeypatch.delenv("RP_TEMP_LEDGER")
+    monkeypatch.delenv("RP_TEMP_DEFAULT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    base = tmp_path / "xdg-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(base))
+    return base / "runtime-pack" / "temp"
+
+
 def _refused(scope, ledger):
     with pytest.raises(TempScopeRefused):
         scope.close()
@@ -89,6 +101,7 @@ def test_create_and_close_append_durable_lifecycle_events(tmp_path):
     scope.close()
     events = _records(Path(os.environ["RP_TEMP_LEDGER"]))
     assert [event["event"] for event in events] == ["create", "removing", "remove"]
+    assert events[0]["scope_source"] == "declared"
     assert events[-1]["bytes"] == expected_bytes
     assert events[-1]["outcome"] == "removed"
     assert not scope.path.exists()
@@ -790,15 +803,544 @@ def test_invalid_root_is_refused_and_ledgered(tmp_path, root_kind):
 
 def test_no_declared_root_is_refused_and_ledgered(monkeypatch):
     monkeypatch.delenv("RP_TEMP_ROOT")
-    with pytest.raises(TempScopeRefused, match="no temporary root"):
+    with pytest.raises(TempScopeRefused, match="RP_TEMP_ROOT.*declare both"):
         OwnedTempScope()
     assert _records(Path(os.environ["RP_TEMP_LEDGER"]))[-1]["event"] == "refused"
 
 
 def test_no_declared_ledger_is_refused(monkeypatch):
     monkeypatch.delenv("RP_TEMP_LEDGER")
-    with pytest.raises(TempScopeRefused, match="no temporary ledger"):
+    with pytest.raises(TempScopeRefused, match="RP_TEMP_LEDGER.*declare both"):
         OwnedTempScope()
+
+
+def test_default_scope_is_private_ledgered_and_closes_only_its_scope(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: pytest.fail("system temp fallback"))
+    scope = OwnedTempScope()
+    root = directory / "scopes"
+    ledger = directory / "ledger.jsonl"
+    assert scope.root == root
+    assert scope.ledger == ledger
+    assert scope.path.parent.resolve() == root.resolve()
+    assert all(stat.S_IMODE(path.lstat().st_mode) == 0o700
+               for path in (directory.parent, directory, root))
+    assert stat.S_IMODE(ledger.lstat().st_mode) == 0o600
+    assert _records(ledger)[0]["scope_source"] == "default"
+    other = root / "unrelated"
+    other.mkdir(mode=0o700)
+    scope.close()
+    assert not scope.path.exists()
+    assert other.is_dir()
+    assert [row["event"] for row in _records(ledger)] == ["create", "removing", "remove"]
+
+
+def test_default_uses_home_when_xdg_state_is_unset(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("XDG_STATE_HOME")
+    scope = OwnedTempScope()
+    assert scope.root == tmp_path / "home" / ".local" / "state" / "runtime-pack" / "temp" / "scopes"
+    scope.close()
+
+
+def test_default_uses_home_when_xdg_state_is_empty(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("XDG_STATE_HOME", "")
+    scope = OwnedTempScope()
+    assert scope.root == tmp_path / "home" / ".local" / "state" / "runtime-pack" / "temp" / "scopes"
+    scope.close()
+
+
+def test_empty_declared_pair_refuses_without_default(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RP_TEMP_ROOT", "")
+    monkeypatch.setenv("RP_TEMP_LEDGER", "")
+    with pytest.raises(TempScopeRefused, match="no temporary root was declared"):
+        OwnedTempScope()
+    assert not directory.exists()
+
+
+def test_empty_declared_root_records_refusal_in_declared_ledger(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    ledger = tmp_path / "declared-ledger.jsonl"
+    monkeypatch.setenv("RP_TEMP_ROOT", "")
+    monkeypatch.setenv("RP_TEMP_LEDGER", str(ledger))
+    with pytest.raises(TempScopeRefused, match="no temporary root was declared"):
+        OwnedTempScope()
+    assert _records(ledger)[-1]["reason"] == "no temporary root was declared"
+
+
+def test_empty_declared_ledger_preserves_root_first_order(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RP_TEMP_ROOT", str(tmp_path / "missing-root"))
+    monkeypatch.setenv("RP_TEMP_LEDGER", "")
+    with pytest.raises(TempScopeRefused, match="temporary root cannot be inspected"):
+        OwnedTempScope()
+    root = tmp_path / "declared-root"
+    root.mkdir()
+    monkeypatch.setenv("RP_TEMP_ROOT", str(root))
+    with pytest.raises(TempScopeRefused, match="no temporary ledger was declared"):
+        OwnedTempScope()
+
+
+@pytest.mark.parametrize("present,missing", [("RP_TEMP_ROOT", "RP_TEMP_LEDGER"),
+                                             ("RP_TEMP_LEDGER", "RP_TEMP_ROOT")])
+def test_one_empty_declaration_refuses_as_half_pair(tmp_path, monkeypatch, present, missing):
+    _default_env(monkeypatch, tmp_path)
+    monkeypatch.setenv(present, "")
+    with pytest.raises(TempScopeRefused, match=missing):
+        OwnedTempScope()
+
+
+def test_empty_constructor_arguments_are_declared(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    with pytest.raises(TempScopeRefused, match="no temporary root was declared"):
+        OwnedTempScope(root="", ledger="")
+    with pytest.raises(TempScopeRefused, match="RP_TEMP_LEDGER"):
+        OwnedTempScope(root="")
+    with pytest.raises(TempScopeRefused, match="RP_TEMP_ROOT"):
+        OwnedTempScope(ledger="")
+
+
+def test_relative_home_refuses_when_xdg_state_is_unset(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("XDG_STATE_HOME")
+    monkeypatch.setattr(Path, "home", lambda: Path("relative-home"))
+    with pytest.raises(TempScopeRefused, match="home directory must be absolute"):
+        OwnedTempScope()
+
+
+def test_relative_xdg_state_refuses_without_creating_scope(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("XDG_STATE_HOME", "relative-state")
+    with pytest.raises(TempScopeRefused, match="XDG_STATE_HOME must be absolute"):
+        OwnedTempScope()
+    assert not (tmp_path / "home" / ".local" / "state").exists()
+
+
+def test_default_opt_out_restores_no_root_refusal(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RP_TEMP_DEFAULT", "0")
+    with pytest.raises(TempScopeRefused, match="no temporary root was declared"):
+        OwnedTempScope()
+    assert not directory.exists()
+
+
+def test_other_default_flag_values_allow_default(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("RP_TEMP_DEFAULT", "false")
+    scope = OwnedTempScope()
+    assert scope.scope_source == "default"
+    scope.close()
+
+
+def test_declared_pair_wins_over_default_opt_out(monkeypatch):
+    monkeypatch.setenv("RP_TEMP_DEFAULT", "0")
+    scope = OwnedTempScope()
+    assert scope.scope_source == "declared"
+    scope.close()
+
+
+@pytest.mark.parametrize("provided,missing", [("root", "RP_TEMP_LEDGER"),
+                                               ("ledger", "RP_TEMP_ROOT")])
+def test_constructor_half_pair_refuses(tmp_path, monkeypatch, provided, missing):
+    _default_env(monkeypatch, tmp_path)
+    value = tmp_path / provided
+    if provided == "root":
+        value.mkdir()
+    with pytest.raises(TempScopeRefused, match=missing):
+        OwnedTempScope(**{provided: value})
+
+
+def test_constructor_pair_overrides_declared_environment(tmp_path):
+    root = tmp_path / "override-root"
+    root.mkdir(mode=0o700)
+    ledger = tmp_path / "override-ledger.jsonl"
+    scope = OwnedTempScope(root=root, ledger=ledger)
+    assert scope.root == root
+    assert scope.ledger == ledger
+    assert _records(ledger)[0]["scope_source"] == "declared"
+    scope.close()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "group-writable", "group-readable"])
+def test_unsafe_existing_default_scopes_refuses_without_chmod(tmp_path, monkeypatch, kind):
+    directory = _default_env(monkeypatch, tmp_path)
+    root = directory / "scopes"
+    directory.mkdir(parents=True, mode=0o700)
+    directory.parent.chmod(0o700)
+    if kind == "symlink":
+        root.symlink_to(tmp_path, target_is_directory=True)
+    else:
+        root.mkdir(mode=0o700)
+        root.chmod(0o770 if kind == "group-writable" else 0o750)
+    before = root.lstat().st_mode
+    with pytest.raises(TempScopeRefused, match="scopes"):
+        OwnedTempScope()
+    assert root.lstat().st_mode == before
+    assert not (directory / "ledger.jsonl").exists()
+
+
+@pytest.mark.parametrize("name", ["runtime-pack", "temp"])
+def test_unsafe_default_parent_refuses_without_chmod(tmp_path, monkeypatch, name):
+    directory = _default_env(monkeypatch, tmp_path)
+    base = directory.parent.parent
+    base.mkdir(mode=0o700)
+    parent = directory.parent
+    parent.mkdir(mode=0o700)
+    unsafe = parent if name == "runtime-pack" else directory
+    if unsafe == directory:
+        unsafe.mkdir(mode=0o700)
+    unsafe.chmod(0o755)
+    with pytest.raises(TempScopeRefused, match=name):
+        OwnedTempScope()
+    assert stat.S_IMODE(unsafe.lstat().st_mode) == 0o755
+    assert not (directory / "ledger.jsonl").exists()
+
+
+def test_default_ledger_symlink_refuses_without_writing_target(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    directory.mkdir(parents=True, mode=0o700)
+    directory.parent.chmod(0o700)
+    target = tmp_path / "target"
+    target.write_text("untouched")
+    (directory / "ledger.jsonl").symlink_to(target)
+    with pytest.raises(TempScopeRefused, match="ledger.*regular file"):
+        OwnedTempScope()
+    assert target.read_text() == "untouched"
+    assert list((directory / "scopes").iterdir()) == []
+
+
+def test_default_existing_ledger_permissions_refuse_without_chmod(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    directory.mkdir(parents=True, mode=0o700)
+    directory.parent.chmod(0o700)
+    ledger = directory / "ledger.jsonl"
+    ledger.write_text("untouched")
+    ledger.chmod(0o640)
+    with pytest.raises(TempScopeRefused, match="ledger.*group or other"):
+        OwnedTempScope()
+    assert ledger.read_text() == "untouched"
+    assert stat.S_IMODE(ledger.lstat().st_mode) == 0o640
+
+
+def test_default_existing_ledger_foreign_owner_refuses(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    directory.mkdir(parents=True, mode=0o700)
+    directory.parent.chmod(0o700)
+    ledger = directory / "ledger.jsonl"
+    ledger.write_text("untouched")
+    ledger.chmod(0o600)
+    original = Path.lstat
+
+    def foreign_owner(path):
+        info = original(path)
+        if path == ledger:
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=os.getuid() + 1)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", foreign_owner)
+    with pytest.raises(TempScopeRefused, match="ledger.*not owned"):
+        OwnedTempScope()
+    assert ledger.read_text() == "untouched"
+
+
+def test_default_directory_creation_tolerates_concurrent_mkdir(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    original = os.mkdir
+    raced = []
+
+    def mkdir(path, *args, **kwargs):
+        if path == "temp" and kwargs.get("dir_fd") is not None and not raced:
+            raced.append(True)
+            original(path, *args, **kwargs)
+            raise FileExistsError(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(temp_scope.os, "mkdir", mkdir)
+    scope = OwnedTempScope()
+    assert raced
+    assert scope.root == directory / "scopes"
+    scope.close()
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707])
+def test_writable_default_state_base_refuses(tmp_path, monkeypatch, mode):
+    directory = _default_env(monkeypatch, tmp_path)
+    base = directory.parent.parent
+    base.mkdir()
+    base.chmod(mode)
+    with pytest.raises(TempScopeRefused, match="state base.*writable"):
+        OwnedTempScope()
+    assert not directory.exists()
+
+
+def test_foreign_owned_default_state_base_refuses(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    base = directory.parent.parent
+    base.mkdir()
+    original = Path.lstat
+
+    def foreign(path):
+        info = original(path)
+        if path == base:
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=os.getuid() + 1)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", foreign)
+    with pytest.raises(TempScopeRefused, match="state base.*not owned"):
+        OwnedTempScope()
+
+
+@pytest.mark.parametrize("sticky", [False, True])
+def test_writable_default_ancestor_requires_sticky_bit(tmp_path, monkeypatch, sticky):
+    _default_env(monkeypatch, tmp_path)
+    ancestor = tmp_path / "writable-ancestor"
+    ancestor.mkdir()
+    ancestor.chmod(0o1777 if sticky else 0o777)
+    monkeypatch.setenv("XDG_STATE_HOME", str(ancestor / "state"))
+    if sticky:
+        scope = OwnedTempScope()
+        assert scope.root == ancestor / "state" / "runtime-pack" / "temp" / "scopes"
+        scope.close()
+    else:
+        with pytest.raises(TempScopeRefused, match="writable-ancestor.*sticky bit"):
+            OwnedTempScope()
+
+
+def test_foreign_owned_default_ancestor_refuses(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    ancestor = tmp_path / "foreign-ancestor"
+    ancestor.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(ancestor / "state"))
+    original = os.lstat
+
+    def foreign(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        if os.fspath(path) == str(ancestor):
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=os.getuid() + 1)
+        return info
+
+    monkeypatch.setattr(os, "lstat", foreign)
+    with pytest.raises(TempScopeRefused, match="foreign-ancestor.*root or the current uid"):
+        OwnedTempScope()
+    assert not (ancestor / "state" / "runtime-pack").exists()
+
+
+def test_root_owned_sticky_world_writable_ancestor_passes(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    ancestor = tmp_path / "root-sticky"
+    ancestor.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_STATE_HOME", str(ancestor / "state"))
+    original = os.lstat
+
+    def root_sticky(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        if os.fspath(path) == str(ancestor):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o1777, st_uid=0,
+                                   st_dev=info.st_dev, st_ino=info.st_ino)
+        return info
+
+    monkeypatch.setattr(os, "lstat", root_sticky)
+    scope = OwnedTempScope()
+    assert scope.root == ancestor / "state" / "runtime-pack" / "temp" / "scopes"
+    scope.close()
+
+
+def test_symlinked_state_ancestor_is_resolved_before_ownership_walk(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    monkeypatch.setenv("XDG_STATE_HOME", str(alias / "state"))
+    scope = OwnedTempScope()
+    assert scope.root == actual / "state" / "runtime-pack" / "temp" / "scopes"
+    scope.close()
+
+
+def test_ancestor_swap_after_resolution_is_refused(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    ancestor = tmp_path / "swap-ancestor"
+    (ancestor / "state").mkdir(parents=True)
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(ancestor / "state"))
+    original = temp_scope.resolve_scope_location
+
+    def swap(*args, **kwargs):
+        location = original(*args, **kwargs)
+        ancestor.rename(tmp_path / "displaced-ancestor")
+        ancestor.symlink_to(alternate, target_is_directory=True)
+        return location
+
+    monkeypatch.setattr(temp_scope, "resolve_scope_location", swap)
+    with pytest.raises(TempScopeRefused, match="swap-ancestor.*real directory"):
+        OwnedTempScope()
+    assert not (alternate / "state").exists()
+
+
+@pytest.mark.parametrize("name", ["runtime-pack", "temp"])
+def test_foreign_owned_default_intermediate_refuses(tmp_path, monkeypatch, name):
+    directory = _default_env(monkeypatch, tmp_path)
+    directory.mkdir(parents=True, mode=0o700)
+    directory.parent.chmod(0o700)
+    target = directory.parent if name == "runtime-pack" else directory
+    inode = target.stat().st_ino
+    _fstat_override(monkeypatch, inode, st_uid=os.getuid() + 1)
+    with pytest.raises(TempScopeRefused, match=name + ".*not owned"):
+        OwnedTempScope()
+    assert not (directory / "ledger.jsonl").exists()
+
+
+@pytest.mark.parametrize("change", ["mode", "owner"])
+def test_default_ledger_rechecked_after_open_before_write(tmp_path, monkeypatch, change):
+    directory = _default_env(monkeypatch, tmp_path)
+    directory.mkdir(parents=True, mode=0o700)
+    directory.parent.chmod(0o700)
+    ledger = directory / "ledger.jsonl"
+    ledger.write_text("untouched")
+    ledger.chmod(0o600)
+    inode = ledger.stat().st_ino
+    altered = {"st_mode": stat.S_IFREG | 0o660} if change == "mode" else {"st_uid": os.getuid() + 1}
+    _fstat_override(monkeypatch, inode, **altered)
+    with pytest.raises(TempScopeRefused, match="creation failed"):
+        OwnedTempScope()
+    assert ledger.read_text() == "untouched"
+
+
+def test_default_ancestor_swap_cannot_redirect_scope_creation(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    (outside / "temp" / "scopes").mkdir(parents=True)
+    original = os.mkdir
+    swapped = []
+
+    def swap(path, *args, **kwargs):
+        if str(path).startswith("rp-temp-") and kwargs.get("dir_fd") is not None and not swapped:
+            swapped.append(True)
+            (directory.parent).rename(directory.parent.parent / "displaced-runtime-pack")
+            directory.parent.symlink_to(outside, target_is_directory=True)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(temp_scope.os, "mkdir", swap)
+    with pytest.raises(TempScopeRefused, match="default temporary root changed"):
+        OwnedTempScope()
+    assert swapped
+    assert list((outside / "temp" / "scopes").iterdir()) == []
+    assert any((directory.parent.parent / "displaced-runtime-pack" / "temp" / "scopes").iterdir())
+
+
+def _insert_symlink_at_first_creation(monkeypatch, link, target, *, nth=1):
+    """Plant ``link`` -> ``target`` just before the ``nth`` creation step."""
+    original = os.mkdir
+    calls = []
+
+    def mkdir(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == nth:
+            link.symlink_to(target, target_is_directory=True)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(temp_scope.os, "mkdir", mkdir)
+    return calls
+
+
+def test_symlink_inserted_at_missing_state_ancestor_is_refused_without_following(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    slot = tmp_path / "slot"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(slot / "state"))
+    calls = _insert_symlink_at_first_creation(monkeypatch, slot, outside)
+    with pytest.raises(TempScopeRefused):
+        OwnedTempScope()
+    assert calls and slot.is_symlink()
+    assert list(outside.iterdir()) == []
+
+
+def test_symlink_inserted_below_a_created_state_ancestor_is_refused_without_following(tmp_path, monkeypatch):
+    _default_env(monkeypatch, tmp_path)
+    slot = tmp_path / "slot"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("XDG_STATE_HOME", str(slot / "mid" / "state"))
+    calls = _insert_symlink_at_first_creation(monkeypatch, slot / "mid", outside, nth=2)
+    with pytest.raises(TempScopeRefused):
+        OwnedTempScope()
+    assert len(calls) >= 2 and (slot / "mid").is_symlink()
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("change", ["owner", "mode"])
+def test_default_scope_leaf_owner_and_mode_are_checked_on_the_opened_descriptor(tmp_path, monkeypatch, change):
+    directory = _default_env(monkeypatch, tmp_path)
+    real_open = os.open
+    real_fstat = os.fstat
+    leaves = []
+
+    def tracking_open(path, *args, **kwargs):
+        descriptor = real_open(path, *args, **kwargs)
+        if str(path).startswith("rp-temp-") and kwargs.get("dir_fd") is not None:
+            leaves.append(descriptor)
+        return descriptor
+
+    def fake_fstat(descriptor):
+        info = real_fstat(descriptor)
+        if descriptor not in leaves:
+            return info
+        values = {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+        if change == "owner":
+            values["st_uid"] = os.getuid() + 1
+        else:
+            values["st_mode"] = stat.S_IFDIR | 0o770
+        return SimpleNamespace(**values)
+
+    monkeypatch.setattr(temp_scope.os, "open", tracking_open)
+    monkeypatch.setattr(temp_scope.os, "fstat", fake_fstat)
+    with pytest.raises(TempScopeRefused, match="default temporary scope .* is unsafe"):
+        OwnedTempScope()
+    assert leaves
+    assert not any((directory / "scopes").glob("*/" + temp_scope.MARKER))
+
+
+def test_default_scope_leaf_swap_before_marker_is_refused(tmp_path, monkeypatch):
+    directory = _default_env(monkeypatch, tmp_path)
+    original = OwnedTempScope._identity
+    displaced = []
+
+    def swap(path):
+        if not displaced:
+            old = directory / "scopes" / "displaced-leaf"
+            path.rename(old)
+            path.mkdir(mode=0o700)
+            displaced.append(old)
+        return original(path)
+
+    monkeypatch.setattr(OwnedTempScope, "_identity", staticmethod(swap))
+    with pytest.raises(TempScopeRefused, match="identity changed before marker"):
+        OwnedTempScope()
+    assert displaced and not (displaced[0] / temp_scope.MARKER).exists()
+    assert not any(path.name == temp_scope.MARKER for path in (directory / "scopes").rglob(temp_scope.MARKER))
+    assert any(row.get("outcome") == "creation-incomplete" for row in _records(directory / "ledger.jsonl"))
+
+
+def test_default_removed_scope_reports_unrecorded_terminal_event(tmp_path, monkeypatch, real_remover):
+    directory = _default_env(monkeypatch, tmp_path)
+    scope = OwnedTempScope()
+    original = OwnedTempScope._purge
+
+    def purge_then_refuse(self, *args):
+        original(self, *args)
+        monkeypatch.setattr(temp_scope, "_open_default_chain",
+                            lambda root: (_ for _ in ()).throw(TempScopeRefused("chain changed")))
+
+    monkeypatch.setattr(OwnedTempScope, "_purge", purge_then_refuse)
+    with pytest.raises(TempScopeRefused, match="removed but its terminal ledger record") as caught:
+        scope.close()
+    assert str(scope.path) in str(caught.value)
+    assert not scope.path.exists()
+    assert _records(directory / "ledger.jsonl")[-1]["event"] == "removing"
 
 
 def test_creation_ledger_failure_records_orphan_scope(monkeypatch):

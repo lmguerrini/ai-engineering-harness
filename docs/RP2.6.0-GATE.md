@@ -54,9 +54,10 @@ tier names a real machine account. Nothing in this release rewrites that history
 
 ## Mechanical gates (run at every canonical commit; results recorded raw at the freeze)
 
-Every gate below except the full suite reads git through the local backend, so it needs `RP_TEMP_ROOT`
-and `RP_TEMP_LEDGER` declared (see the CHANGELOG notice); without them it refuses. The suite declares
-its own scope for every test.
+Every gate below except the full suite reads git through the local backend and works without a
+temporary scope declaration when the state base is the user's own private directory under trusted
+parents (owned by the user or root), using the
+per-user default (see the CHANGELOG notice). The suite declares a per-test scope.
 
 | Gate | Command |
 |---|---|
@@ -115,7 +116,6 @@ Each line names the suite that measures it; none is a result typed here.
   waiver.
 - Extend the read-only oracle to the tools it does not yet run (artifact_lifecycle, machine_admission,
   evidence_put, live_dashboard, mission_control_server), or narrow its stated scope.
-- Decide how a consumer obtains an owned temporary scope: a default per-user scope, or declare-or-refuse.
 - Adjudicate outgoing-scan findings, including synthetic credential-shaped test values, in the authorised
   closure process.
 - Complete the mandatory cross-vendor certification when an eligible vendor-distinct configuration is

@@ -226,14 +226,18 @@ each lands:
   `local` pool that no manifest, fingerprint or `cost_policy.pool_modes` declaration establishes is now
   refused before arithmetic, and the refusal names the declaration that admits it.
 - `tools/gitread.py` (local backend), `tools/sterile.py`, `tools/evidence_put.py` and
-  `tools/capacity_record.py` create temporary work only in a declared owned scope: set `RP_TEMP_ROOT`
-  (an absolute, owner-only directory) and `RP_TEMP_LEDGER` (an absolute ledger path). There is no
-  fallback to the system temporary directory, by design; every cleanup outcome is recorded in the ledger.
-  **Every tool that reads git through the local backend needs the declaration**, including
+  `tools/capacity_record.py` create owned temporary scopes by default under
+  `$XDG_STATE_HOME/runtime-pack/temp` (or `~/.local/state/runtime-pack/temp` when unset). Set both
+  `RP_TEMP_ROOT` and `RP_TEMP_LEDGER` to override this location; a half-declaration refuses.
+  `RP_TEMP_DEFAULT=0` restores declare-or-refuse behavior. There is no system temporary directory
+  fallback. The state base must be owned by the user and not writable by others, and every directory
+  above it must be owned by the user or root (a world-writable one only if sticky); otherwise the default
+  is refused. Outcomes are ledgered; a refusal is recorded only when a safe ledger is available, and a
+  scope removed whose final record could not be written is reported as removed but unrecorded. These
+  tools also create scopes when reached through
   `pack_pin.py` (pin verification), `design_record.py`, `release_delta.py`, `surface_diff.py`,
   `commit_gate.py`, `outgoing_scan.py`, `workspace_report.py`, `artifact_lifecycle.py`, `activity.py` and
-  the Mission Control Git reader. Without it they refuse; `pack_pin.py` then reports an unestablished
-  identity and `design_record.py` an unresolvable base revision rather than naming the missing scope.
+  the Mission Control Git reader.
 - `tools/sterile.py`: `SterileRead.discard()` keeps its 2.5.0 signature; `discard_outcome()` is new and
   returns the recorded cleanup refusal, or None when the scratch was removed.
 - `tools/routing.py`: an observation's `derivation` may now carry `vendor` and `gateway`; a leg declared

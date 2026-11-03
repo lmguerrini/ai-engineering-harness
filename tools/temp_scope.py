@@ -35,6 +35,9 @@ scope, or a verified sub-directory after the walk has entered it, out of the
 root, the verified entries are removed at their new location, and the close is
 then recorded as ``partial``. Only entries matching the inventory's
 ``(dev, ino, type)`` are removed, and residual 1 applies there too.
+The default state base is owned by this uid and not writable by others; a
+swap inside its verified private chain therefore requires the same uid and
+belongs to this residual class.
 
 1. Single-name swap. Between the final ``stat`` of one name and the ``unlink``
    or ``rmdir`` of that name, that name can be swapped. POSIX has no
@@ -238,11 +241,223 @@ def _removal_flag_reason(scope: Path, reason: str, relative: str | None = None) 
     return reason
 
 
-def _root_path(root):
-    value = root if root is not None else os.environ.get("RP_TEMP_ROOT")
-    if not value:
+def resolve_scope_location(root=None, ledger=None):
+    """Choose the declared pair or a per-user default; never join half-pairs.
+
+    ``RP_TEMP_DEFAULT=0`` restores the former declare-or-refuse behavior. The
+    default never uses the system temporary directory or removes old scopes.
+    """
+    root_value = root if root is not None else os.environ.get("RP_TEMP_ROOT")
+    ledger_value = ledger if ledger is not None else os.environ.get("RP_TEMP_LEDGER")
+    if (root_value is None) != (ledger_value is None):
+        missing = "RP_TEMP_LEDGER" if root_value is not None else "RP_TEMP_ROOT"
+        refusal = TempScopeRefused(
+            f"{missing} is missing; declare both RP_TEMP_ROOT and RP_TEMP_LEDGER, or neither")
+        refusal.ledger = ledger_value
+        raise refusal
+    if root_value is not None:
+        return root_value, ledger_value, "declared"
+    if os.environ.get("RP_TEMP_DEFAULT") == "0":
         raise TempScopeRefused("no temporary root was declared")
-    path = Path(value)
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    if xdg_state:
+        base = Path(xdg_state)
+        if not base.is_absolute():
+            raise TempScopeRefused("XDG_STATE_HOME must be absolute")
+    else:
+        try:
+            base = Path.home() / ".local" / "state"
+        except (OSError, RuntimeError) as exc:
+            raise TempScopeRefused(f"home directory cannot be resolved: {exc}") from exc
+        if not base.is_absolute():
+            raise TempScopeRefused("home directory must be absolute")
+    directory = Path(os.path.realpath(base)) / "runtime-pack" / "temp"
+    return directory / "scopes", directory / "ledger.jsonl", "default"
+
+
+def _check_state_base(base):
+    """Return a descriptor for an owned base; create missing parts only by descriptor."""
+    def check_base(info):
+        if not stat.S_ISDIR(info.st_mode):
+            raise TempScopeRefused(f"default state base {base} is not a real directory")
+        if info.st_uid != os.getuid():
+            raise TempScopeRefused(f"default state base {base} is not owned by the current uid")
+        if info.st_mode & 0o022:
+            raise TempScopeRefused(f"default state base {base} is group- or other-writable")
+
+    def check_ancestor(ancestor, info):
+        if not stat.S_ISDIR(info.st_mode):
+            raise TempScopeRefused(f"default state ancestor {ancestor} is not a real directory")
+        if info.st_uid not in (0, os.getuid()):
+            raise TempScopeRefused(f"default state ancestor {ancestor} is not owned by root or the current uid")
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise TempScopeRefused(f"default state ancestor {ancestor} is writable without sticky bit")
+
+    def check_existing(path, info):
+        if path == base:
+            check_base(info)
+        else:
+            check_ancestor(path, info)
+
+    def inspect(path, *, allow_missing=False):
+        kind = "base" if path == base else "ancestor"
+        try:
+            return path.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                return None
+            raise TempScopeRefused(f"default state {kind} {path} does not exist") from None
+        except OSError as exc:
+            raise TempScopeRefused(f"default state {kind} {path} cannot be inspected: {exc}") from exc
+
+    missing = []
+    anchor = base
+    while (anchor_info := inspect(anchor, allow_missing=True)) is None:
+        missing.append(anchor.name)
+        anchor = anchor.parent
+    check_existing(anchor, anchor_info)
+    for ancestor in anchor.parents:
+        check_ancestor(ancestor, inspect(ancestor))
+    try:
+        descriptor = os.open(anchor, DIRECTORY_FLAGS)
+    except OSError as exc:
+        raise TempScopeRefused(f"default state directory {anchor} cannot be opened: {exc}") from exc
+    try:
+        info = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino) != (anchor_info.st_dev, anchor_info.st_ino):
+            raise TempScopeRefused(f"default state directory {anchor} changed while it was opened")
+        check_existing(anchor, info)
+        path = anchor
+        for name in reversed(missing):
+            path = path / name
+            try:
+                os.mkdir(name, 0o700, dir_fd=descriptor)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise TempScopeRefused(f"default state directory {path} cannot be created: {exc}") from exc
+            try:
+                child = os.open(name, DIRECTORY_FLAGS, dir_fd=descriptor)
+            except OSError as exc:
+                raise TempScopeRefused(f"default state directory {path} is not a real directory: {exc}") from exc
+            parent = descriptor
+            descriptor = child
+            os.close(parent)
+            info = os.fstat(descriptor)
+            if not stat.S_ISDIR(info.st_mode):
+                raise TempScopeRefused(f"default state directory {path} is not a real directory")
+            if info.st_uid != os.getuid():
+                raise TempScopeRefused(f"default state directory {path} is not owned by the current uid")
+            if info.st_mode & 0o022:
+                raise TempScopeRefused(f"default state directory {path} is group- or other-writable")
+        check_base(info)
+        base_info = inspect(base)
+        check_base(base_info)
+        if (base_info.st_dev, base_info.st_ino) != (info.st_dev, info.st_ino):
+            raise TempScopeRefused(f"default state base {base} changed after it was opened")
+        for ancestor in base.parents:
+            check_ancestor(ancestor, inspect(ancestor))
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _open_default_chain(root):
+    """Open the base and private components without following component links."""
+    base = root.parent.parent.parent
+    descriptor = _check_state_base(base)
+    try:
+        path = base
+        for name in ("runtime-pack", "temp", "scopes"):
+            path = path / name
+            try:
+                os.mkdir(name, 0o700, dir_fd=descriptor)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise TempScopeRefused(f"default temporary directory {path} cannot be created: {exc}") from exc
+            try:
+                child = os.open(name, DIRECTORY_FLAGS, dir_fd=descriptor)
+            except OSError as exc:
+                raise TempScopeRefused(f"default temporary directory {path} is not a real directory: {exc}") from exc
+            parent = descriptor
+            descriptor = child
+            os.close(parent)
+            info = os.fstat(descriptor)
+            if not stat.S_ISDIR(info.st_mode):
+                raise TempScopeRefused(f"default temporary directory {path} is not a real directory")
+            if info.st_uid != os.getuid():
+                raise TempScopeRefused(f"default temporary directory {path} is not owned by the current uid")
+            if info.st_mode & 0o077:
+                raise TempScopeRefused(f"default temporary directory {path} has group or other permissions")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _prepare_default_root(root):
+    os.close(_open_default_chain(root))
+
+
+def _create_default_scope(root, prefix):
+    """Create under the verified root descriptor and pin the new leaf identity."""
+    if os.sep in prefix or (os.altsep and os.altsep in prefix):
+        raise TempScopeRefused("temporary scope prefix must be a single name")
+    descriptor = _open_default_chain(root)
+    try:
+        identity = os.fstat(descriptor)
+        for _ in range(100):
+            name = prefix + uuid.uuid4().hex
+            try:
+                os.mkdir(name, 0o700, dir_fd=descriptor)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise TempScopeRefused("could not choose an unused temporary scope name")
+        try:
+            leaf_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=descriptor)
+        except OSError as exc:
+            raise TempScopeRefused(f"default temporary scope {root / name} cannot be opened: {exc}") from exc
+        try:
+            leaf = os.fstat(leaf_fd)
+            if (not stat.S_ISDIR(leaf.st_mode) or leaf.st_uid != os.getuid()
+                    or leaf.st_mode & 0o077):
+                raise TempScopeRefused(f"default temporary scope {root / name} is unsafe")
+            leaf_identity = (leaf.st_dev, leaf.st_ino)
+        finally:
+            os.close(leaf_fd)
+    finally:
+        os.close(descriptor)
+    path = root / name
+    _, current = _root_path(root)
+    if current != (identity.st_dev, identity.st_ino):
+        raise TempScopeRefused("default temporary root changed during scope creation")
+    return path, leaf_identity
+
+
+def _check_default_ledger(ledger):
+    """Reject unsafe existing ledgers before creating a scope or writing a record."""
+    try:
+        info = ledger.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise TempScopeRefused(f"default temporary ledger {ledger} cannot be inspected: {exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise TempScopeRefused(f"default temporary ledger {ledger} is not a regular file")
+    if info.st_uid != os.getuid():
+        raise TempScopeRefused(f"default temporary ledger {ledger} is not owned by the current uid")
+    if info.st_mode & 0o077:
+        raise TempScopeRefused(f"default temporary ledger {ledger} has group or other permissions")
+
+
+def _root_path(root):
+    if not root:
+        raise TempScopeRefused("no temporary root was declared")
+    path = Path(root)
     if not path.is_absolute():
         raise TempScopeRefused("temporary root path must be absolute")
     try:
@@ -269,12 +484,20 @@ def _sync(fd):
     os.fsync(fd)
 
 
-def _append(ledger: Path, record: dict) -> None:
+def _append(ledger: Path, record: dict, *, private=False) -> None:
     line = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     existed = ledger.exists()
     fd = os.open(ledger, flags, 0o600)
     try:
+        if private:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise TempScopeRefused(f"default temporary ledger {ledger} is not a regular file")
+            if info.st_uid != os.getuid():
+                raise TempScopeRefused(f"default temporary ledger {ledger} is not owned by the current uid")
+            if info.st_mode & 0o077:
+                raise TempScopeRefused(f"default temporary ledger {ledger} has group or other permissions")
         if os.write(fd, line) != len(line):
             raise OSError("short append to temporary ledger")
         _sync(fd)
@@ -292,26 +515,44 @@ class OwnedTempScope:
     """A verified temporary scope; ``close`` records intent before fd-relative removal."""
 
     def __init__(self, root=None, ledger=None, *, prefix="rp-temp-"):
-        ledger_value = ledger if ledger is not None else os.environ.get("RP_TEMP_LEDGER")
+        ledger_value = None
+        source = "declared"
         try:
-            self.root, self.root_identity = _root_path(root)
+            root_value, ledger_value, source = resolve_scope_location(root, ledger)
+            if source == "default":
+                _prepare_default_root(root_value)
+                _check_default_ledger(ledger_value)
+            self.root, self.root_identity = _root_path(root_value)
         except TempScopeRefused as exc:
+            if ledger_value is None:
+                ledger_value = getattr(exc, "ledger", None)
             if ledger_value and Path(ledger_value).is_absolute():
                 try:
-                    _append(Path(ledger_value), {"event": "refused", "time": time.time(),
-                                                 "outcome": "scope-not-created", "reason": str(exc)})
-                except OSError:
+                    if source == "default":
+                        _prepare_default_root(Path(ledger_value).parent / "scopes")
+                        _check_default_ledger(Path(ledger_value))
+                    record = {"event": "refused", "time": time.time(),
+                              "outcome": "scope-not-created", "reason": str(exc)}
+                    if source == "default":
+                        _append(Path(ledger_value), record, private=True)
+                    else:
+                        _append(Path(ledger_value), record)
+                except (OSError, TempScopeRefused):
                     log.exception("could not record temporary scope refusal")
             raise
+        self.ledger = Path(ledger_value)
         if not ledger_value:
             raise TempScopeRefused("no temporary ledger was declared")
-        self.ledger = Path(ledger_value)
         if not self.ledger.is_absolute():
             raise TempScopeRefused("temporary ledger path must be absolute")
+        self.scope_source = source
         self.pid = os.getpid()
         self.run_id = str(uuid.uuid4())
         self.created_at = time.time()
-        self.path = Path(tempfile.mkdtemp(dir=self.root, prefix=prefix))
+        if source == "default":
+            self.path, created_identity = _create_default_scope(self.root, prefix)
+        else:
+            self.path = Path(tempfile.mkdtemp(dir=self.root, prefix=prefix))
         self.identity = self._identity(self.path)
         self.closed = False
         self.ledger_identity = None
@@ -326,9 +567,12 @@ class OwnedTempScope:
         marker = {"dev": self.identity[0], "ino": self.identity[1], "pid": self.pid,
                   "run_id": self.run_id, "created_at": self.created_at}
         try:
+            if source == "default" and self.identity != created_identity:
+                raise TempScopeRefused(f"default temporary scope identity changed before marker: {self.path}")
             (self.path / MARKER).write_text(json.dumps(marker, sort_keys=True), encoding="utf-8")
             self._event("create", path=str(self.path), pid=self.pid, run_id=self.run_id,
-                        dev=self.identity[0], ino=self.identity[1], created_at=self.created_at)
+                        dev=self.identity[0], ino=self.identity[1], created_at=self.created_at,
+                        scope_source=self.scope_source)
             ledger_info = os.stat(self.ledger)
             self.ledger_identity = (ledger_info.st_dev, ledger_info.st_ino)
         except BaseException as exc:
@@ -363,7 +607,13 @@ class OwnedTempScope:
         return info.st_dev, info.st_ino
 
     def _event(self, event, **data):
-        _append(self.ledger, {"event": event, "time": time.time(), **data})
+        record = {"event": event, "time": time.time(), **data}
+        if self.scope_source == "default":
+            _prepare_default_root(self.root)
+            _check_default_ledger(self.ledger)
+            _append(self.ledger, record, private=True)
+        else:
+            _append(self.ledger, record)
 
     def record_event(self, event, **data):
         """Append a caller-specific lifecycle event to this scope's ledger."""
@@ -715,16 +965,22 @@ class OwnedTempScope:
                     self._event("remove", path=str(self.path), pid=self.pid, run_id=self.run_id,
                                 files=inventory["files"], bytes=inventory["bytes"], inventory=inventory,
                                 outcome="removed", unchecked_files=self._unchecked)
-            except OSError as exc:
+            except (OSError, TempScopeRefused) as exc:
+                if self.scope_source != "default" and isinstance(exc, TempScopeRefused):
+                    raise
                 failure_recorded = True
                 try:
                     self._event("removed-unrecorded", path=str(self.path), pid=self.pid,
                                 run_id=self.run_id, outcome="removed-unrecorded", inventory=inventory)
-                except OSError:
+                except (OSError, TempScopeRefused):
                     log.exception("the scope was removed but its removal could not be recorded: %s", self.path)
-                raise TempScopeRefused(
-                    f"removed-unrecorded: the scope was removed but the removal could not be recorded: {exc}"
-                ) from exc
+                if self.scope_source == "default":
+                    reason = (f"removed-unrecorded: scope {self.path} was removed but its terminal "
+                              f"ledger record could not be written: {exc}")
+                else:
+                    reason = ("removed-unrecorded: the scope was removed but the removal "
+                              f"could not be recorded: {exc}")
+                raise TempScopeRefused(reason) from exc
         except TempScopeRefused as exc:
             plain_reason = str(exc)
             try:
