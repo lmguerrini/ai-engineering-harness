@@ -115,6 +115,83 @@ def test_write_then_check_roundtrips_a_record(tmp_path):
     assert quarantined == [] and pools == [pool]
 
 
+def _manifest_for_writer(mode="subscription"):
+    return {
+        "schema": "runtime-pack-provider-1", "provider_id": "provider-a", "vendor": "vendor-a",
+        "gateway": "gateway-a.example",
+        "surfaces": [{"surface": "cli-a", "client": "worker-a@gateway-a.example",
+                      "protocol": "anthropic-compatible"}],
+        "adapter": "anthropic-compatible-worker",
+        "credential": {"kind": "subscription_key", "env_file_ref": "VENDOR_A_KEY_FILE",
+                       "generic_env_forbidden": ["VENDOR_A_API_KEY"]},
+        "billing": {"billing_mode": mode, "billing_pool_id": "pool-a", "windows": ["rolling_5h"],
+                    "authorised_by": "decision-a-1", "overage_enabled": False,
+                    "auto_topup_enabled": False, "metered_fallback_enabled": False},
+        "capacity_observer": {"source": "human-reading", "freshness_horizon_s": 3600, "command": None},
+        "discovery": None, "private_terms": [],
+    }
+
+
+@pytest.mark.parametrize("override,reason", [
+    (("--billing-mode", "local"), "billing_mode mismatch"),
+    (("--provider-id", "other-provider"), "provider_id mismatch"),
+    (("--pool-id", "other-pool"), "billing_pool_id mismatch"),
+])
+def test_manifest_writer_mismatch_is_atomic_and_agreement_writes(tmp_path, override, reason):
+    record = tmp_path / "CAPACITY.json"
+    original = b'{"existing": "keep byte for byte"}\n'
+    record.write_bytes(original)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(_manifest_for_writer()), encoding="utf-8")
+    refused, _quota = _write_pool(record, extra=[*override, "--manifest", str(manifest)])
+    assert refused.returncode != 0 and reason in refused.stdout + refused.stderr
+    assert record.read_bytes() == original
+    agreed, _quota = _write_pool(record, extra=["--billing-mode", "subscription", "--manifest", str(manifest)])
+    assert agreed.returncode == 0, agreed.stderr
+    assert hashlib.sha256(manifest.read_bytes()).hexdigest() in agreed.stdout
+    assert json.loads(record.read_text(encoding="utf-8"))["pools"][0]["billing_mode"] == "subscription"
+
+
+def test_manifest_writer_asks_the_shared_billing_comparison(tmp_path, monkeypatch):
+    """The writer holds no comparison of its own: whatever `capacity.billing_mismatch`
+    reports is what it refuses, and nothing is written."""
+    record = tmp_path / "CAPACITY.json"
+    original = b'{"existing": "keep byte for byte"}\n'
+    record.write_bytes(original)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(_manifest_for_writer()), encoding="utf-8")
+    quota = tmp_path / "quota.json"
+    quota.write_text(json.dumps(_quota_document()), encoding="utf-8")
+    asked = []
+
+    def sentinel(pool=None, **kwargs):
+        asked.append((pool, kwargs))
+        return capacity.BillingMismatch("billing_mode", "sentinel-a", "capacity pool",
+                                        "sentinel-b", "manifest")
+
+    monkeypatch.setattr(capacity, "billing_mismatch", sentinel)
+    with pytest.raises(IntegrityError, match="billing_mode mismatch: capacity pool states 'sentinel-a'"):
+        capacity_record._cli(["write", str(record), "--written-by", "the coordinator",
+                              "--pool-from", str(quota), "--pool-id", "pool-a", "--kind", "independent",
+                              "--window", "rolling", "--window-name", "rolling_5h",
+                              "--now", str(_NOW), "--manifest", str(manifest)])
+    assert len(asked) == 1 and asked[0][0].pool_id == "pool-a"
+    assert record.read_bytes() == original
+
+
+def test_manifest_writer_rejects_duplicate_keys(tmp_path):
+    record = tmp_path / "CAPACITY.json"
+    original = b'{"existing": "keep byte for byte"}\n'
+    record.write_bytes(original)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"schema":"runtime-pack-provider-1","schema":"runtime-pack-provider-1"}',
+                        encoding="utf-8")
+    refused, _quota = _write_pool(record, extra=["--manifest", str(manifest)])
+    assert refused.returncode != 0
+    assert "repeats a key" in refused.stdout + refused.stderr
+    assert record.read_bytes() == original
+
+
 def test_keep_existing_roundtrips_the_other_pools(tmp_path):
     record = tmp_path / "CAPACITY.json"
     result, _quota = _write_pool(record, extra=["--reserve", "coordinator=10"])

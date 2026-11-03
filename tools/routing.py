@@ -1698,6 +1698,43 @@ def eligibility_report(
                 vendor = observed_vendor
         row_reasons.extend(route.reasons)
         billing_reasons.extend(route.reasons)
+        # A DUPLICATE POOL ID IS AN AMBIGUOUS READING, never a list-order
+        # choice (D36). Two capacity elements carrying one id — one fresh and
+        # one stale, or one quarantined with a surviving duplicate — are two
+        # answers to one question, and reading the first made the row's
+        # capacity depend on the order the document happened to list them in.
+        # The reading is refused: the row's pool is UNKNOWN with the count,
+        # whether the duplicate survived as a readable element or as a
+        # quarantine.
+        carried = [
+            candidate_pool for candidate_pool in pools
+            if candidate_pool.pool_id == billing_pool_id
+        ]
+        ambiguous_pool = len(carried) > 1 or (
+            bool(carried) and billing_pool_id in quarantined
+        )
+        pool_state = None
+        if not ambiguous_pool and len(carried) == 1:
+            pool_state = _pool_state(carried[0], now=now)
+
+        # THE RECORDS THAT DESCRIBE THIS ROUTE MUST AGREE, before any
+        # favourable conclusion: the same `capacity.billing_mismatch` the gate
+        # and the capacity record writer call, asked of the matched manifest,
+        # its freshly computed fingerprint, the cost policy's `pool_modes` and
+        # the capacity pool the row carries, where it carries exactly one. A
+        # disagreement is the row's billing blocker whatever else its proof
+        # says, and it LEADS `billing_reasons`.
+        identity_refusal: tuple[str, ...] = ()
+        if manifest is not None:
+            mismatch = capacity.billing_mismatch(
+                carried[0] if len(carried) == 1 else None, manifest=manifest, fingerprint=fp,
+                pool_modes=None if cost_policy is None else cost_policy.pool_modes)
+            if mismatch is not None:
+                identity_refusal = (f"{mismatch.reason}; the route is refused before dispatch",)
+                row_reasons.extend(identity_refusal)
+                billing_reasons[:0] = identity_refusal
+                route = provider_manifest.Routability(NOT_ROUTABLE_BILLING, route.reasons)
+
         # THE PROJECT'S COST POLICY, BEFORE ANY FAVOURABLE CONCLUSION (D32
         # invariant 6, as `capacity.gate` applies it before any arithmetic): a
         # mode the policy does not positively name 'allow' is refused, never
@@ -1710,7 +1747,7 @@ def eligibility_report(
         # this adds the policy's refusal beside it, never a second spelling of
         # either.
         policy_refusal: tuple[str, ...] = ()
-        if cost_policy is not None and manifest is not None:
+        if cost_policy is not None and manifest is not None and not identity_refusal:
             mode = manifest.billing.billing_mode
             if not cost_policy.allows_mode(mode):
                 policy_refusal = (
@@ -1732,24 +1769,6 @@ def eligibility_report(
                 if route.disposition == provider_manifest.ROUTABLE:
                     route = provider_manifest.Routability(NOT_ROUTABLE_BILLING, route.reasons)
 
-        pool_state = None
-        # A DUPLICATE POOL ID IS AN AMBIGUOUS READING, never a list-order
-        # choice (D36). Two capacity elements carrying one id — one fresh and
-        # one stale, or one quarantined with a surviving duplicate — are two
-        # answers to one question, and reading the first made the row's
-        # capacity depend on the order the document happened to list them in.
-        # The reading is refused: the row's pool is UNKNOWN with the count,
-        # whether the duplicate survived as a readable element or as a
-        # quarantine.
-        carried = [
-            candidate_pool for candidate_pool in pools
-            if candidate_pool.pool_id == billing_pool_id
-        ]
-        ambiguous_pool = len(carried) > 1 or (
-            bool(carried) and billing_pool_id in quarantined
-        )
-        if not ambiguous_pool and len(carried) == 1:
-            pool_state = _pool_state(carried[0], now=now)
         # Four ways a row's capacity is UNKNOWN, in precedence order: the id is
         # carried by more than one element (an ambiguous reading is refused),
         # the pool's element was quarantined, no pool was observed at all, or
@@ -1812,7 +1831,7 @@ def eligibility_report(
                 "observed refusal withdraws the verdict"
             )
         reasons.extend(f"not independent — {problem}" for problem in independence)
-        eligible = verdict.allowed and not independence and not policy_refusal
+        eligible = verdict.allowed and not independence and not policy_refusal and not identity_refusal
         if pool_state is not None:
             if pool_state.remaining != UNKNOWN and pool_state.remaining <= 0:
                 eligible = False

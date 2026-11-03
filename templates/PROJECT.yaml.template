@@ -206,8 +206,10 @@ providers:
   # and the cost are never compared on a route the policy denies.
   #
   # THE WHOLE BLOCK IS OPTIONAL, and this template ships it commented out for
-  # that reason: a contract that declares no cost policy keeps the 2.5 gate
-  # behaviour (capacity judged, billing never), and a block written but left
+  # that reason: a contract that declares no cost policy keeps the 2.5 capacity
+  # arithmetic, except that disagreeing billing facts are refused and a `local`
+  # pool with neither a bound manifest nor a route fingerprint is refused unless
+  # `pool_modes` below declares that exact mode. A block written but left
   # EMPTY is refused rather than read as "no policy" — a gate cannot guess
   # whether an empty key meant nothing or something that failed to get written.
   # Uncomment the `cost_policy:` line above and fill the block in as one
@@ -222,6 +224,9 @@ providers:
   #   metered_api: refuse    # `allow` here is REFUSED at validation: no route may
   #                          # name a metered pool (D32) — exhausted subscription quota goes to
   #                          # another authorised subscription or local pool, or PARK
+  #
+  # pool_modes:         # optional: the exact billing mode of an authorised pool whose
+  #   vendor-a-local: local    # mode no manifest or fingerprint establishes
   #
   # A MODE THIS BLOCK DOES NOT NAME IS REFUSED, never presumed allowed: the same
   # direction D29 gives every unestablished billing fact, applied to the

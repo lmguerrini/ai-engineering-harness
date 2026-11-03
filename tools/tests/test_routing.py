@@ -3202,7 +3202,7 @@ def test_the_legacy_manifest_and_pool_invocation_is_unchanged(tmp_path, capsys, 
 # --- the API control: `eligibility_report(cost_policy=...)` --------------------
 
 
-def _policy(pools=("vendor-a-membership",), allowed=("subscription", "local")):
+def _policy(pools=("vendor-a-membership",), allowed=("subscription", "local"), pool_modes=None):
     """A CostPolicy over the whole declared vocabulary, so a case can vary one
     disposition and be refused for that alone."""
     return capacity.CostPolicy(
@@ -3211,6 +3211,7 @@ def _policy(pools=("vendor-a-membership",), allowed=("subscription", "local")):
             mode: (capacity.ALLOW if mode in allowed else capacity.REFUSE_MODE)
             for mode in provider_manifest.BILLING_MODES
         },
+        pool_modes={} if pool_modes is None else pool_modes,
     )
 
 
@@ -3237,6 +3238,26 @@ def test_the_report_applies_the_cost_policy_before_a_favourable_conclusion(tmp_p
         log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[pool],
         environment={}, now=_PINNED_NOW, cost_policy=_policy())
     assert allowed.rows[0].eligible is True
+
+
+def test_eligibility_refuses_pool_modes_mismatch_as_billing_disposition(tmp_path):
+    log = _confirmed_log(tmp_path)
+    # Exercise the mismatch override when the underlying fingerprint already
+    # has another refusal disposition.
+    manifest = _provider_manifest(billing_overrides={"authorised_by": None})
+    pool = _native_pool()
+    policy = _policy(pool_modes={"vendor-a-membership": "local"})
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[manifest], capacity_pools=[pool],
+        environment={}, now=_PINNED_NOW, cost_policy=policy)
+    row = report.rows[0]
+    reason = next(reason for reason in row.reasons if "billing_mode mismatch" in reason)
+    assert row.routability == routing.NOT_ROUTABLE_BILLING
+    assert row.disposition == routing.NOT_ROUTABLE_BILLING
+    assert row.eligible is False
+    assert reason in row.reasons
+    assert reason in next(line for line in report.render().splitlines()
+                          if line.strip().startswith("billing:"))
 
 
 def test_the_cost_policies_pools_are_authoritative_not_merged(tmp_path):
@@ -4337,6 +4358,56 @@ def test_a_pool_is_unavailable_only_for_its_own_window(tmp_path):
     assert row.pool.freshness == "FRESH" and row.pool.remaining == 70.0
     assert row.eligible is True
     assert not any("dispatch serially" in reason for reason in row.reasons)
+
+
+@pytest.mark.parametrize("field,value", [("billing_mode", "local"), ("provider_id", "other-plan")])
+def test_eligibility_identity_mismatch_leads_billing_row_and_json_reason(tmp_path, field, value):
+    pool = _native_pool()
+    pool = replace(pool, **{field: value})
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[pool],
+        authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW)
+    row = report.as_dict()["rows"][0]
+    reason = next(reason for reason in row["reasons"] if f"{field} mismatch" in reason)
+    assert row["eligible"] is False
+    assert row["routability"] == routing.NOT_ROUTABLE_BILLING
+    assert row["disposition"] == routing.NOT_ROUTABLE_BILLING
+    assert row["reasons"].index(reason) < next(i for i, r in enumerate(row["reasons"])
+                                               if "availability supposed" in r)
+    billing_line = next(line for line in report.render().splitlines() if line.strip().startswith("billing:"))
+    assert reason in billing_line
+
+
+def test_eligibility_asks_the_shared_billing_comparison(tmp_path, monkeypatch):
+    """The report holds no comparison of its own: a mismatch reported by
+    `capacity.billing_mismatch` alone refuses the row, whatever the records say."""
+    asked = []
+
+    def sentinel(pool=None, **kwargs):
+        asked.append((pool, kwargs))
+        return capacity.BillingMismatch("billing_mode", "sentinel-a", "capacity pool",
+                                        "sentinel-b", "manifest")
+
+    monkeypatch.setattr(capacity, "billing_mismatch", sentinel)
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[_native_pool()],
+        authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW)
+    row = report.as_dict()["rows"][0]
+    assert asked and asked[0][0].pool_id == "vendor-a-membership"
+    assert row["eligible"] is False and row["routability"] == routing.NOT_ROUTABLE_BILLING
+    assert any("capacity pool states 'sentinel-a'" in reason for reason in row["reasons"])
+
+
+def test_eligibility_pool_modes_mismatch_refuses_a_row_that_carries_no_pool(tmp_path):
+    report = routing.eligibility_report(
+        _confirmed_log(tmp_path), task_class="T", purpose=ROUTINE,
+        manifests=[_provider_manifest()], capacity_pools=[], environment={}, now=_PINNED_NOW,
+        cost_policy=_policy(pool_modes={"vendor-a-membership": "local"}))
+    row = report.as_dict()["rows"][0]
+    assert row["eligible"] is False and row["routability"] == routing.NOT_ROUTABLE_BILLING
+    assert any("cost policy declares 'local'" in reason for reason in row["reasons"])
 
 
 def test_a_stale_reading_with_no_quantity_is_refused_not_cautioned(tmp_path):

@@ -6,6 +6,7 @@ caution rather than either a fabricated number or a deadlock.
 """
 
 import dataclasses
+import datetime as _dt
 import math
 
 import pytest
@@ -827,6 +828,34 @@ def _local_manifest():
     return pm.ProviderManifest.from_mapping(document)
 
 
+def test_local_relabel_is_refused_when_authoritative_manifest_is_bound():
+    """The provider's subscription declaration outranks a pool's local label."""
+    pool = _pool(pool_id="pool-a", billing_mode="local")
+    decision = capacity.gate(_dispatch(pool_id="pool-a"), pool,
+                              Reserve(**_FULL_RESERVE), cost_policy=_policy(),
+                              manifest=_route_manifest())
+    assert decision.verdict == Verdict.REFUSE
+    assert "billing_mode mismatch" in decision.why
+
+
+@pytest.mark.parametrize("field,value", [
+    ("billing_mode", "local"), ("provider_id", "other-provider"),
+    ("pool_id", "other-pool"),
+])
+def test_manifest_gate_refuses_each_capacity_identity_mismatch(field, value):
+    pool = _deep_subscription_pool()
+    if field == "pool_id":
+        pool = dataclasses.replace(pool, pool_id=value)
+    else:
+        pool = dataclasses.replace(pool, **{field: value})
+    dispatch = _cheap_dispatch(pool_id=pool.pool_id,
+                               route_fingerprint=pm.fingerprint(_route_manifest(), environment={}))
+    decision = capacity.gate(dispatch, pool, Reserve(**_FULL_RESERVE),
+                             cost_policy=_policy(), manifest=_route_manifest())
+    assert decision.verdict == Verdict.REFUSE
+    assert field in decision.why and _NO_ARITHMETIC in decision.why
+
+
 def _policy(**overrides):
     """The project's cost policy: pool-a authorised, subscription and local allowed."""
     document = {
@@ -944,18 +973,564 @@ def test_a_mode_the_policy_does_not_name_is_refused_rather_than_presumed():
     assert "'local'" in decision.why and _NO_ARITHMETIC in decision.why
 
     legacy = capacity.gate(_cheap_dispatch(), pool, Reserve(**_FULL_RESERVE))
-    assert legacy.verdict == Verdict.DISPATCH, "a local pool with no policy keeps 2.5"
+    assert legacy.verdict == Verdict.REFUSE
+    assert "unverifiable without a bound manifest or an established fingerprint" in legacy.why
 
 
 def test_a_local_route_needs_no_fingerprint_and_is_judged_on_its_pool_alone():
-    """`routability`'s own rule for local, carried into the gate: no billing
-    pool to overrun, so no proof required — the arithmetic runs."""
+    """A no-manifest local declaration is accepted only when policy binds the id."""
     decision = capacity.gate(
         _cheap_dispatch(), _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT,
                                  billing_mode="local"),
-        Reserve(**_FULL_RESERVE), cost_policy=_policy())
+        Reserve(**_FULL_RESERVE), cost_policy=_policy(pool_modes={"pool-a": "local"}))
     assert decision.verdict == Verdict.DISPATCH
     assert "would remain" in decision.why
+
+
+@pytest.mark.parametrize("pool_modes", [None, {}, {"pool-a": "subscription"}])
+def test_unbound_local_pool_requires_an_exact_policy_mode_declaration(pool_modes):
+    pool = _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT, billing_mode="local")
+    policy = _policy(**({} if pool_modes is None else {"pool_modes": pool_modes}))
+    decision = capacity.gate(_cheap_dispatch(), pool, Reserve(**_FULL_RESERVE), cost_policy=policy)
+    assert decision.verdict == Verdict.REFUSE
+    if pool_modes == {"pool-a": "subscription"}:
+        assert "billing_mode mismatch" in decision.why
+    else:
+        assert "unverifiable" in decision.why and "declare exactly this mode" in decision.why
+    assert _NO_ARITHMETIC in decision.why
+
+
+def test_cost_policy_pool_modes_is_closed_and_authorised():
+    with pytest.raises(IntegrityError, match="authorised_pools"):
+        _policy(pool_modes={"other": "local"})
+    with pytest.raises(IntegrityError, match="billing mode"):
+        _policy(pool_modes={"pool-a": "UNKNOWN"})
+    with pytest.raises(IntegrityError, match="may not declare 'metered_api'"):
+        _policy(pool_modes={"pool-a": "metered_api"})
+    with pytest.raises(IntegrityError, match="does not implement"):
+        _policy(unread=True)
+
+
+def test_bound_manifest_rejects_disagreeing_policy_pool_mode():
+    pool = _pool(pool_id="pool-a", billing_mode="subscription")
+    decision = capacity.gate(_cheap_dispatch(route_fingerprint=pm.fingerprint(_route_manifest(), environment={})),
+                             pool, Reserve(**_FULL_RESERVE),
+                             cost_policy=_policy(pool_modes={"pool-a": "local"}), manifest=_route_manifest())
+    assert decision.verdict == Verdict.REFUSE
+    assert "cost policy" in decision.why and "billing_mode mismatch" in decision.why
+    assert _NO_ARITHMETIC in decision.why
+
+
+@pytest.mark.parametrize(("stated_mode", "proof_manifest", "declared_mode"), [
+    # The local fingerprint must not hide a subscription pool_modes declaration
+    # when no manifest is bound.
+    ("local", "local", "subscription"),
+    # The subscription fingerprint must not hide a local pool_modes declaration
+    # when no manifest is bound.
+    ("subscription", "subscription", "local"),
+])
+def test_pool_modes_mismatch_refuses_fingerprint_only_route_before_arithmetic(
+        stated_mode, proof_manifest, declared_mode):
+    manifest = _local_manifest() if proof_manifest == "local" else _route_manifest()
+    fingerprint = pm.fingerprint(manifest, environment={})
+    pool = _pool(pool_id="pool-a", billing_mode=stated_mode, remaining=10_000,
+                 kind=PoolKind.INDEPENDENT)
+    decision = capacity.gate(
+        _cheap_dispatch(route_fingerprint=fingerprint), pool, Reserve(**_FULL_RESERVE),
+        cost_policy=_policy(pool_modes={"pool-a": declared_mode}))
+    assert decision.verdict == Verdict.REFUSE
+    assert "billing_mode mismatch" in decision.why and _NO_ARITHMETIC in decision.why
+    assert "would remain" not in decision.why
+
+
+def test_manifest_mismatch_gate_is_checked_even_without_a_cost_policy():
+    pool = _pool(pool_id="pool-a", billing_mode="local")
+    decision = capacity.gate(_cheap_dispatch(), pool, Reserve(**_FULL_RESERVE),
+                             manifest=_route_manifest())
+    assert decision.verdict == Verdict.REFUSE
+    assert "billing_mode mismatch" in decision.why and _NO_ARITHMETIC in decision.why
+
+
+def test_eb49177_agreeing_billing_inputs_keep_the_recorded_verdicts():
+    """Literal differential oracle for the prior capacity behavior."""
+    pool = _pool(pool_id="pool-a", billing_mode="subscription", remaining=10_000,
+                 kind=PoolKind.INDEPENDENT, observed_at="2026-09-09T22:40:00Z")
+    for cost, expected_from_eb49177 in ((1, "DISPATCH_SERIALLY"),
+                                        (20_000, "REFUSE_UNTIL_RESET")):
+        dispatch = _cheap_dispatch(estimated_cost=cost)
+        decision = capacity.gate(dispatch, pool, Reserve(**_FULL_RESERVE), now=1_789_000_000.0)
+        assert decision.verdict == expected_from_eb49177
+
+
+# --- one billing route, one description: the consistency grid ------------------
+#
+# The gate is asked about a route described by up to five records: the pool's
+# own statement, the bound manifest, the route's established fingerprint, the
+# cost policy and its `pool_modes`, and the identity the pool carries. The grid
+# crosses every combination and holds each to one of two rules. Where any two
+# records disagree the gate refuses (or raises) BEFORE arithmetic — the reserve
+# in those cells cannot be summed. Where they agree the verdict is exactly what
+# the gate gave before manifests and `pool_modes` existed, recorded below as
+# literals; the only agreement the gate now refuses is a `local` statement
+# nobody but the pool itself vouches for.
+#
+# The literals were produced by running the grid's own builder (`_grid_gate`
+# through `_legacy_verdicts`) against the gate as committed at eb49177, taken
+# with `git show eb49177:tools/<module>.py` into a scratch directory that was put
+# first on `sys.path`; `_legacy_verdicts()` prints them. An agreeing cell is
+# looked up by the mode that governs it (the manifest's, else the pool's
+# statement), the fingerprint's mode and the policy, because eb49177 had no
+# manifest and no `pool_modes` to be asked about.
+
+
+class _ExplodingReserve(Reserve):
+    """A reserve that fails if anything sums it: proof a refusal did no arithmetic."""
+
+    @property
+    def total(self):
+        raise AssertionError("the reserve was summed on a route that must refuse first")
+
+
+_GRID_MODES = (*pm.BILLING_MODES, UNKNOWN)
+_GRID_POLICIES = ("none", "allow_routable", "restrictive")
+_GRID_ALLOWED = {"allow_routable": ("subscription", "local", "prepaid_existing"),
+                 "restrictive": ("subscription",)}
+_GRID_IDENTITIES = ("agree", "provider_swap", "pool_swap")
+_GRID_DECLARATIONS = ("absent", "agreeing", "disagreeing")
+
+
+def _grid_policy(kind, declared=None):
+    if kind == "none":
+        return None
+    document = {
+        "authorised_pools": ["pool-a", "pool-b"],
+        "modes": {mode: ("allow" if mode in _GRID_ALLOWED[kind] else "refuse")
+                  for mode in pm.BILLING_MODES},
+    }
+    if declared is not None:
+        document["pool_modes"] = {"pool-a": declared}
+    return capacity.cost_policy_from(document)
+
+
+def _grid_fingerprint(mode):
+    return pm.fingerprint(_route_manifest(billing_mode=mode), environment={})
+
+
+def _grid_gate(stated, fp_mode, policy, *, manifest_mode=None, identity="agree", reserve=None):
+    """The gate, asked about one cell. `identity` is what the pool carries."""
+    pool_id = "pool-b" if identity == "pool_swap" else "pool-a"
+    pool = _pool(pool_id=pool_id, billing_mode=stated, remaining=10_000, kind=PoolKind.INDEPENDENT,
+                 provider_id="other-plan" if identity == "provider_swap" else "vendor-a-plan")
+    dispatch = _cheap_dispatch(
+        pool_id=pool_id, route_fingerprint=None if fp_mode is None else _grid_fingerprint(fp_mode))
+    extra = {} if manifest_mode is None else {
+        "manifest": _route_manifest(billing_mode=manifest_mode)}
+    return capacity.gate(dispatch, pool, reserve or Reserve(**_FULL_RESERVE),
+                         cost_policy=policy, **extra)
+
+
+def _grid_outcome(run):
+    try:
+        decision = run()
+    except IntegrityError:
+        return "RAISE", ""
+    return decision.verdict, decision.why
+
+
+def _legacy_verdicts():
+    """The eb49177 verdict of every (governing mode, fingerprint mode, policy)."""
+    return {
+        (mode, fp_mode, kind): _grid_outcome(
+            lambda: _grid_gate(mode, fp_mode, _grid_policy(kind)))[0]
+        for mode in _GRID_MODES for fp_mode in (None, *pm.BILLING_MODES) for kind in _GRID_POLICIES
+    }
+
+
+_EB49177_VERDICTS = {
+    ("UNKNOWN", None, "allow_routable"): "REFUSE",
+    ("UNKNOWN", "local", "allow_routable"): "REFUSE",
+    ("UNKNOWN", "metered_api", "allow_routable"): "REFUSE",
+    ("UNKNOWN", "prepaid_existing", "allow_routable"): "REFUSE",
+    ("UNKNOWN", "subscription", "allow_routable"): "REFUSE",
+    ("local", None, "allow_routable"): "DISPATCH",
+    ("local", "local", "allow_routable"): "DISPATCH",
+    ("local", "metered_api", "allow_routable"): "RAISE",
+    ("local", "prepaid_existing", "allow_routable"): "RAISE",
+    ("local", "subscription", "allow_routable"): "RAISE",
+    ("metered_api", None, "allow_routable"): "REFUSE",
+    ("metered_api", "local", "allow_routable"): "REFUSE",
+    ("metered_api", "metered_api", "allow_routable"): "REFUSE",
+    ("metered_api", "prepaid_existing", "allow_routable"): "REFUSE",
+    ("metered_api", "subscription", "allow_routable"): "REFUSE",
+    ("prepaid_existing", None, "allow_routable"): "REFUSE",
+    ("prepaid_existing", "local", "allow_routable"): "RAISE",
+    ("prepaid_existing", "metered_api", "allow_routable"): "RAISE",
+    ("prepaid_existing", "prepaid_existing", "allow_routable"): "DISPATCH",
+    ("prepaid_existing", "subscription", "allow_routable"): "RAISE",
+    ("subscription", None, "allow_routable"): "REFUSE",
+    ("subscription", "local", "allow_routable"): "RAISE",
+    ("subscription", "metered_api", "allow_routable"): "RAISE",
+    ("subscription", "prepaid_existing", "allow_routable"): "RAISE",
+    ("subscription", "subscription", "allow_routable"): "DISPATCH",
+    ("UNKNOWN", None, "none"): "DISPATCH",
+    ("UNKNOWN", "local", "none"): "DISPATCH",
+    ("UNKNOWN", "metered_api", "none"): "DISPATCH",
+    ("UNKNOWN", "prepaid_existing", "none"): "DISPATCH",
+    ("UNKNOWN", "subscription", "none"): "DISPATCH",
+    ("local", None, "none"): "DISPATCH",
+    ("local", "local", "none"): "DISPATCH",
+    ("local", "metered_api", "none"): "DISPATCH",
+    ("local", "prepaid_existing", "none"): "DISPATCH",
+    ("local", "subscription", "none"): "DISPATCH",
+    ("metered_api", None, "none"): "DISPATCH",
+    ("metered_api", "local", "none"): "DISPATCH",
+    ("metered_api", "metered_api", "none"): "DISPATCH",
+    ("metered_api", "prepaid_existing", "none"): "DISPATCH",
+    ("metered_api", "subscription", "none"): "DISPATCH",
+    ("prepaid_existing", None, "none"): "DISPATCH",
+    ("prepaid_existing", "local", "none"): "DISPATCH",
+    ("prepaid_existing", "metered_api", "none"): "DISPATCH",
+    ("prepaid_existing", "prepaid_existing", "none"): "DISPATCH",
+    ("prepaid_existing", "subscription", "none"): "DISPATCH",
+    ("subscription", None, "none"): "DISPATCH",
+    ("subscription", "local", "none"): "DISPATCH",
+    ("subscription", "metered_api", "none"): "DISPATCH",
+    ("subscription", "prepaid_existing", "none"): "DISPATCH",
+    ("subscription", "subscription", "none"): "DISPATCH",
+    ("UNKNOWN", None, "restrictive"): "REFUSE",
+    ("UNKNOWN", "local", "restrictive"): "REFUSE",
+    ("UNKNOWN", "metered_api", "restrictive"): "REFUSE",
+    ("UNKNOWN", "prepaid_existing", "restrictive"): "REFUSE",
+    ("UNKNOWN", "subscription", "restrictive"): "REFUSE",
+    ("local", None, "restrictive"): "REFUSE",
+    ("local", "local", "restrictive"): "REFUSE",
+    ("local", "metered_api", "restrictive"): "REFUSE",
+    ("local", "prepaid_existing", "restrictive"): "REFUSE",
+    ("local", "subscription", "restrictive"): "REFUSE",
+    ("metered_api", None, "restrictive"): "REFUSE",
+    ("metered_api", "local", "restrictive"): "REFUSE",
+    ("metered_api", "metered_api", "restrictive"): "REFUSE",
+    ("metered_api", "prepaid_existing", "restrictive"): "REFUSE",
+    ("metered_api", "subscription", "restrictive"): "REFUSE",
+    ("prepaid_existing", None, "restrictive"): "REFUSE",
+    ("prepaid_existing", "local", "restrictive"): "REFUSE",
+    ("prepaid_existing", "metered_api", "restrictive"): "REFUSE",
+    ("prepaid_existing", "prepaid_existing", "restrictive"): "REFUSE",
+    ("prepaid_existing", "subscription", "restrictive"): "REFUSE",
+    ("subscription", None, "restrictive"): "REFUSE",
+    ("subscription", "local", "restrictive"): "RAISE",
+    ("subscription", "metered_api", "restrictive"): "RAISE",
+    ("subscription", "prepaid_existing", "restrictive"): "RAISE",
+    ("subscription", "subscription", "restrictive"): "DISPATCH",
+}
+
+
+def _grid_cells():
+    """Every cell. Two combinations are impossible by construction and omitted:
+    a `pool_modes` entry with no cost policy to hold it, and an `agreeing`
+    entry where the route has no mode to agree with or its mode is
+    `metered_api`, which the closed policy schema refuses to declare."""
+    for stated in _GRID_MODES:
+        for fp_mode in (None, *pm.BILLING_MODES):
+            for manifest_mode in (None, *pm.BILLING_MODES):
+                for declaration in _GRID_DECLARATIONS:
+                    for kind in _GRID_POLICIES:
+                        for identity in _GRID_IDENTITIES:
+                            if kind == "none" and declaration != "absent":
+                                continue
+                            reference = manifest_mode or fp_mode or (
+                                None if stated == UNKNOWN else stated)
+                            if declaration == "agreeing" and reference in (None, "metered_api"):
+                                continue
+                            yield stated, fp_mode, manifest_mode, declaration, kind, identity
+
+
+def _grid_declared(declaration, stated, fp_mode, manifest_mode):
+    reference = manifest_mode or fp_mode or (None if stated == UNKNOWN else stated)
+    if declaration == "absent":
+        return None
+    if declaration == "agreeing":
+        return reference
+    return "subscription" if reference == "local" else "local"
+
+
+def _grid_expectation(cell):
+    """('disagree', None) or ('agree', the verdict eb49177 gave / the local rule)."""
+    stated, fp_mode, manifest_mode, declaration, kind, identity = cell
+    declared = _grid_declared(declaration, stated, fp_mode, manifest_mode)
+    facts = {mode for mode in (None if stated == UNKNOWN else stated, manifest_mode, fp_mode)
+             if mode is not None}
+    authority = manifest_mode is not None or fp_mode is not None
+    if (len(facts) > 1 or (authority and identity != "agree")
+            or (declared is not None and identity != "pool_swap"
+                and any(mode != declared for mode in facts))):
+        return "disagree", None
+    governing = manifest_mode or stated
+    if (manifest_mode is None and fp_mode is None and governing == "local"
+            and not (declared == "local" and identity != "pool_swap")):
+        return "agree", "REFUSE"
+    return "agree", _EB49177_VERDICTS[(governing, fp_mode, kind)]
+
+
+def test_billing_consistency_grid_refuses_disagreement_and_keeps_agreement_verdicts():
+    disagreements = agreements = dispatched = local_rule = relabelled_dispatch = 0
+    for cell in _grid_cells():
+        stated, fp_mode, manifest_mode, declaration, kind, identity = cell
+        declared = _grid_declared(declaration, stated, fp_mode, manifest_mode)
+        policy = _grid_policy(kind, declared)
+        side, expected = _grid_expectation(cell)
+        if side == "disagree":
+            disagreements += 1
+            verdict, why = _grid_outcome(lambda: _grid_gate(
+                stated, fp_mode, policy, manifest_mode=manifest_mode, identity=identity,
+                reserve=_ExplodingReserve(**_FULL_RESERVE)))
+            assert verdict in (Verdict.REFUSE, "RAISE"), (cell, verdict, why)
+            if verdict == Verdict.REFUSE:
+                assert _NO_ARITHMETIC in why, (cell, why)
+            if (manifest_mode is None and _EB49177_VERDICTS.get((stated, fp_mode, kind))
+                    in (Verdict.DISPATCH, Verdict.DISPATCH_SERIALLY)):
+                relabelled_dispatch += 1
+        else:
+            agreements += 1
+            verdict, why = _grid_outcome(lambda: _grid_gate(
+                stated, fp_mode, policy, manifest_mode=manifest_mode, identity=identity))
+            assert verdict == expected, (cell, verdict, expected, why)
+            dispatched += verdict == Verdict.DISPATCH
+            if (manifest_mode is None and fp_mode is None and stated == "local"
+                    and _EB49177_VERDICTS[("local", None, kind)] == Verdict.DISPATCH
+                    and expected == "REFUSE"):
+                local_rule += 1
+                assert "unverifiable" in why and _NO_ARITHMETIC in why, (cell, why)
+    # The grid is not vacuous: each class it asserts on is populated.
+    assert disagreements > 2000 and agreements > 150 and dispatched > 20
+    assert local_rule > 0 and relabelled_dispatch > 0
+
+
+def test_legacy_table_is_complete_and_never_dispatches_what_the_policy_refused():
+    """Sanity on the recorded literals themselves: one per key, a known word, and
+    none of the policy-refused modes ever dispatched at eb49177."""
+    assert len(_EB49177_VERDICTS) == len(_GRID_MODES) * 5 * len(_GRID_POLICIES)
+    assert set(_EB49177_VERDICTS.values()) <= {
+        Verdict.DISPATCH, Verdict.DISPATCH_SERIALLY, Verdict.REFUSE, Verdict.REFUSE_UNTIL_RESET,
+        "RAISE"}
+    for (mode, _fp, kind), verdict in _EB49177_VERDICTS.items():
+        if kind != "none" and mode in ("metered_api", UNKNOWN):
+            assert verdict == Verdict.REFUSE
+
+
+@pytest.mark.parametrize(("stated", "fp_mode", "allowed", "at_eb49177"), [
+    ("metered_api", "subscription", ("subscription", "local"), "REFUSE"),
+    ("local", "subscription", ("subscription", "local"), "RAISE"),
+    ("subscription", "local", ("subscription", "local"), "RAISE"),
+    ("prepaid_existing", "subscription", ("subscription", "local"), "REFUSE"),
+    ("metered_api", "local", ("subscription", "local"), "REFUSE"),
+    ("subscription", "prepaid_existing", ("subscription", "local", "prepaid_existing"), "RAISE"),
+])
+def test_a_pool_relabelled_against_its_fingerprint_is_refused_without_a_manifest(
+        stated, fp_mode, allowed, at_eb49177):
+    """Pool and fingerprint disagree, no manifest bound, the policy allows both
+    modes and authorises the pool: the stated mode must not win. `at_eb49177`
+    is the verdict that commit gave for this row, produced by running it there
+    (the same procedure as `_EB49177_VERDICTS`); a dispatch is never one of them."""
+    assert at_eb49177 in (Verdict.REFUSE, "RAISE")
+    policy = capacity.cost_policy_from({
+        "authorised_pools": ["pool-a"],
+        "modes": {mode: ("allow" if mode in allowed else "refuse") for mode in pm.BILLING_MODES},
+    })
+    verdict, why = _grid_outcome(lambda: _grid_gate(
+        stated, fp_mode, policy, reserve=_ExplodingReserve(**_FULL_RESERVE)))
+    assert verdict in (Verdict.REFUSE, "RAISE"), (verdict, why)
+
+
+@pytest.mark.parametrize("shape", ["L-fresh100", "L-stale", "L-future", "L-unknown", "L-dup-a",
+                                   "L-dup-b", "O-mode-UNKNOWN", "L-fresh0"])
+def test_a_legacy_pool_with_a_fingerprint_and_no_manifest_keeps_the_unestablished_refusal(shape):
+    """2.5-shaped pools (no billing mode) are hard denied under a policy whatever
+    fingerprint they carry; only a bound manifest establishes their mode."""
+    fresh = _dt.datetime.fromtimestamp(_NOW - 60, _dt.timezone.utc).isoformat()
+    stale = _dt.datetime.fromtimestamp(_NOW - 7 * 86400, _dt.timezone.utc).isoformat()
+    future = _dt.datetime.fromtimestamp(_NOW + 3600, _dt.timezone.utc).isoformat()
+    pools = {
+        "L-fresh100": _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT,
+                            observed_at=fresh),
+        "L-stale": _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT,
+                         observed_at=stale),
+        "L-future": _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT,
+                          observed_at=future),
+        "L-unknown": _pool(pool_id="pool-a", kind=PoolKind.INDEPENDENT, observed_at=fresh),
+        # A duplicated pool id: two readings of one id, one fresh and one stale.
+        "L-dup-a": _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT,
+                         observed_at=fresh),
+        "L-dup-b": _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT,
+                         observed_at=stale),
+        "O-mode-UNKNOWN": capacity.pool_from_observation(
+            _quota_observation(_NOW - 60), pool_id="pool-a", kind=PoolKind.INDEPENDENT,
+            window=WindowKind.ROLLING, window_name="rolling_5h"),
+        "L-fresh0": _pool(pool_id="pool-a", remaining=0, kind=PoolKind.INDEPENDENT,
+                          observed_at=fresh),
+    }
+    pool = pools[shape]
+    assert pool.billing_mode == UNKNOWN
+    reserve = Reserve(**_FULL_RESERVE)
+    for fp_mode in pm.BILLING_MODES:
+        dispatch = _cheap_dispatch(route_fingerprint=_grid_fingerprint(fp_mode))
+        refused = capacity.gate(
+            dispatch, pool, _ExplodingReserve(**_FULL_RESERVE), now=_NOW,
+            cost_policy=_grid_policy("allow_routable"))
+        assert refused.verdict == Verdict.REFUSE
+        assert "is not established" in refused.why and _NO_ARITHMETIC in refused.why
+        # The same refusal with a policy that declares a mode for the pool: a
+        # declaration does not establish what the pool itself leaves UNKNOWN.
+        declared = capacity.gate(
+            dispatch, pool, _ExplodingReserve(**_FULL_RESERVE), now=_NOW,
+            cost_policy=_grid_policy("allow_routable", declared=fp_mode if fp_mode != "metered_api"
+                                     else None))
+        assert declared.verdict == Verdict.REFUSE and "is not established" in declared.why
+    # With the manifest bound the manifest governs: the arithmetic is reached.
+    bound = capacity.gate(
+        _cheap_dispatch(route_fingerprint=_grid_fingerprint("subscription")), pool, reserve,
+        now=_NOW, cost_policy=_grid_policy("allow_routable"),
+        manifest=_route_manifest())
+    assert _NO_ARITHMETIC not in bound.why
+
+
+@pytest.mark.parametrize("field,value", [
+    ("billing_mode", "local"), ("provider_id", "other-plan"), ("pool_id", "pool-b")])
+def test_a_pool_contradicted_by_its_fingerprint_raises_naming_the_field(field, value):
+    pool = _deep_subscription_pool(**{"provider_id": "vendor-a-plan", field: value})
+    dispatch = _cheap_dispatch(pool_id=pool.pool_id,
+                               route_fingerprint=pm.fingerprint(_route_manifest(), environment={}))
+    policy = _policy(authorised_pools=["pool-a", "pool-b"], modes={
+        "subscription": "allow", "local": "allow", "prepaid_existing": "refuse",
+        "metered_api": "refuse"})
+    with pytest.raises(IntegrityError) as caught:
+        capacity.gate(dispatch, pool, _ExplodingReserve(**_FULL_RESERVE), cost_policy=policy)
+    rendered = caught.value.render()
+    wanted = "billing_pool_id" if field == "pool_id" else field
+    assert "different route" in rendered and f"{wanted} mismatch" in rendered
+
+
+def test_the_authority_refusal_outranks_a_billing_mismatch():
+    """Authority is asked first, then billing, then arithmetic."""
+    dispatch = _cheap_dispatch(authority_class=AuthorityClass.CARRIES_AUTHORITY,
+                               allowed_executor_class="the-coordinator",
+                               allowed_fallback_routes=("anything-else",),
+                               reroute_to="anything-else")
+    pool = _pool(pool_id="pool-a", billing_mode="local", remaining=10_000, kind=PoolKind.INDEPENDENT)
+    decision = capacity.gate(dispatch, pool, _ExplodingReserve(**_FULL_RESERVE),
+                             cost_policy=_policy(), manifest=_route_manifest())
+    assert decision.verdict == Verdict.REFUSE
+    assert "semantic or product decision" in decision.why
+    assert "mismatch" not in decision.why
+    # Without the authority violation the same inputs are a billing refusal.
+    billing = capacity.gate(_cheap_dispatch(), pool, _ExplodingReserve(**_FULL_RESERVE),
+                            cost_policy=_policy(), manifest=_route_manifest())
+    assert "billing_mode mismatch" in billing.why and _NO_ARITHMETIC in billing.why
+
+
+@pytest.mark.parametrize("not_a_manifest", [object(), {"billing": {}}, "manifest.json"])
+def test_the_gate_refuses_a_manifest_that_is_not_a_provider_manifest(not_a_manifest):
+    with pytest.raises(IntegrityError) as caught:
+        capacity.gate(_cheap_dispatch(), _deep_subscription_pool(), Reserve(**_FULL_RESERVE),
+                      cost_policy=_policy(), manifest=not_a_manifest)
+    assert "ProviderManifest" in caught.value.render()
+
+
+def test_billing_mismatch_names_the_first_disagreement_in_its_stated_order():
+    manifest = _route_manifest()
+    fingerprint = pm.fingerprint(manifest, environment={})
+    local = _grid_fingerprint("local")
+    pool = _pool(pool_id="pool-a", billing_mode="subscription", provider_id="vendor-a-plan")
+
+    assert capacity.billing_mismatch(pool, manifest=manifest, fingerprint=fingerprint,
+                                     pool_modes={"pool-a": "subscription"}) is None
+    assert capacity.billing_mismatch() is None
+    # A pool that leaves its mode and provider UNKNOWN states nothing to compare.
+    assert capacity.billing_mismatch(_pool(pool_id="pool-a"), manifest=manifest,
+                                     fingerprint=fingerprint) is None
+
+    def named(**kwargs):
+        found = capacity.billing_mismatch(**kwargs)
+        return None if found is None else (found.field, found.stated_by, found.declared_by)
+
+    cases = [
+        (dict(pool=dataclasses.replace(pool, billing_mode="local"), manifest=manifest),
+         ("billing_mode", "capacity pool", "manifest")),
+        (dict(pool=dataclasses.replace(pool, provider_id="other-plan"), manifest=manifest),
+         ("provider_id", "capacity pool", "manifest")),
+        (dict(pool=dataclasses.replace(pool, pool_id="pool-b"), manifest=manifest),
+         ("billing_pool_id", "capacity pool", "manifest")),
+        (dict(manifest=manifest, fingerprint=local),
+         ("billing_mode", "manifest", "route fingerprint")),
+        (dict(pool=pool, pool_modes={"pool-a": "local"}),
+         ("billing_mode", "cost policy", "capacity pool")),
+        (dict(manifest=manifest, pool_modes={"pool-a": "local"}),
+         ("billing_mode", "cost policy", "manifest")),
+        (dict(fingerprint=fingerprint, pool_modes={"pool-a": "local"}),
+         ("billing_mode", "cost policy", "route fingerprint")),
+        (dict(pool=dataclasses.replace(pool, billing_mode="local"), fingerprint=fingerprint),
+         ("billing_mode", "capacity pool", "route fingerprint")),
+        (dict(pool=dataclasses.replace(pool, provider_id="other-plan"), fingerprint=fingerprint),
+         ("provider_id", "capacity pool", "route fingerprint")),
+        (dict(pool=dataclasses.replace(pool, pool_id="pool-b"), fingerprint=fingerprint),
+         ("billing_pool_id", "capacity pool", "route fingerprint")),
+        # Without a pool the declaration is read by the authority's own pool id.
+        (dict(pool_id="pool-a", pool_modes={"pool-a": "local"}, manifest=manifest),
+         ("billing_mode", "cost policy", "manifest")),
+    ]
+    for kwargs, expected in cases:
+        assert named(**kwargs) == expected, kwargs
+
+    # Order: pool against manifest, before the manifest against the fingerprint,
+    # before every mode against pool_modes, before the pool against the fingerprint.
+    assert named(pool=dataclasses.replace(pool, billing_mode="local"), manifest=manifest,
+                 fingerprint=local, pool_modes={"pool-a": "prepaid_existing"}) == (
+        "billing_mode", "capacity pool", "manifest")
+    assert named(pool=pool, manifest=manifest, fingerprint=local,
+                 pool_modes={"pool-a": "prepaid_existing"}) == (
+        "billing_mode", "manifest", "route fingerprint")
+    assert named(pool=dataclasses.replace(pool, provider_id="other-plan"),
+                 fingerprint=fingerprint, pool_modes={"pool-a": "local"}) == (
+        "billing_mode", "cost policy", "capacity pool")
+
+
+def test_grid_covers_fingerprint_only_no_policy_and_pool_id_swaps():
+    """The fingerprint-only fallback, an absent policy, and pool id swaps."""
+    reserve = Reserve(**_FULL_RESERVE)
+    base = _route_manifest()
+    fingerprint = pm.fingerprint(base, environment={})
+    for policy_mode in (None, "subscription", "local"):
+        policy = None if policy_mode is None else capacity.cost_policy_from({
+            "authorised_pools": ["pool-a", "pool-b"],
+            "modes": {"subscription": "allow", "local": "allow",
+                      "prepaid_existing": "refuse", "metered_api": "refuse"},
+            "pool_modes": {"pool-a": policy_mode},
+        })
+        pool = _pool(pool_id="pool-a", billing_mode="subscription", remaining=10_000,
+                     kind=PoolKind.INDEPENDENT)
+        dispatch = _cheap_dispatch(pool_id="pool-a", route_fingerprint=fingerprint)
+        decision = capacity.gate(dispatch, pool, reserve, cost_policy=policy)
+        if policy_mode == "local":
+            assert decision.verdict == Verdict.REFUSE
+            assert "billing_mode mismatch" in decision.why
+        else:
+            assert decision.verdict == Verdict.DISPATCH
+
+    # A bound manifest is still validated with no policy; a stated mismatch
+    # cannot enter ordinary arithmetic just because the policy was omitted.
+    mismatch_pool = _pool(pool_id="pool-a", billing_mode="local", remaining=10_000,
+                          kind=PoolKind.INDEPENDENT)
+    mismatch = capacity.gate(_cheap_dispatch(), mismatch_pool, reserve,
+                             manifest=base)
+    assert mismatch.verdict == Verdict.REFUSE
+    assert "billing_mode mismatch" in mismatch.why
+
+    swapped_pool = _pool(pool_id="pool-b", billing_mode="subscription", remaining=10_000,
+                         kind=PoolKind.INDEPENDENT)
+    swapped = capacity.gate(_cheap_dispatch(pool_id="pool-b"), swapped_pool, reserve,
+                             manifest=base)
+    assert swapped.verdict == Verdict.REFUSE
+    assert "billing_pool_id mismatch" in swapped.why
 
 
 def test_a_local_route_with_a_live_metered_fact_is_refused_even_though_local_needs_no_proof():
@@ -1060,8 +1635,19 @@ def test_exhausted_quota_cannot_nominate_a_metered_alternative():
 
 def test_exhausted_quota_lists_only_authorised_subscription_or_local_alternatives():
     """When the authorised subscription is exhausted, only an authorised
-    subscription or local pool may be offered; other candidates are refused."""
-    policy = _policy(authorised_pools=["pool-a", "pool-b", "pool-c"])
+    subscription or local pool may be offered; other candidates are refused.
+    An unbound local pool (no manifest, no fingerprint) is offered only when
+    its mode is declared; otherwise its billing is unverifiable."""
+    undeclared = capacity.gate(
+        _cheap_dispatch(pool_id="pool-c"),
+        _pool(pool_id="pool-c", remaining=100, billing_mode="local"), Reserve(**_FULL_RESERVE),
+        cost_policy=_policy(authorised_pools=["pool-a", "pool-b", "pool-c"]),
+    )
+    assert undeclared.verdict == Verdict.REFUSE and "unverifiable" in undeclared.why
+    assert undeclared.refusal_class == RefusalClass.BILLING_POLICY
+    assert _NO_ARITHMETIC in undeclared.why
+    policy = _policy(authorised_pools=["pool-a", "pool-b", "pool-c"],
+                     pool_modes={"pool-c": "local"})
     reserve = Reserve(**_FULL_RESERVE)
     exhausted = capacity.gate(
         _cheap_dispatch(pool_id="pool-a", route_fingerprint=pm.fingerprint(
@@ -1301,6 +1887,24 @@ def test_each_cost_policy_refusal_site_is_billing_policy_through_gate(cause):
     assert decision.verdict == Verdict.REFUSE
     assert decision.refusal_class == RefusalClass.BILLING_POLICY
     assert _NO_ARITHMETIC in decision.why
+
+
+@pytest.mark.parametrize("with_policy", [True, False])
+def test_billing_consistency_refusals_are_billing_policy(with_policy):
+    unverifiable = capacity.gate(
+        _cheap_dispatch(),
+        _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT, billing_mode="local"),
+        Reserve(**_FULL_RESERVE), cost_policy=_policy() if with_policy else None)
+    assert unverifiable.verdict == Verdict.REFUSE and "unverifiable" in unverifiable.why
+    assert unverifiable.refusal_class == RefusalClass.BILLING_POLICY
+    assert _NO_ARITHMETIC in unverifiable.why
+    if with_policy:
+        mismatch = capacity.gate(
+            _cheap_dispatch(),
+            _pool(pool_id="pool-a", remaining=100, kind=PoolKind.INDEPENDENT, billing_mode="local"),
+            Reserve(**_FULL_RESERVE), cost_policy=_policy(pool_modes={"pool-a": "subscription"}))
+        assert mismatch.verdict == Verdict.REFUSE and "billing_mode mismatch" in mismatch.why
+        assert mismatch.refusal_class == RefusalClass.BILLING_POLICY
 
 
 def test_refusal_class_provider_exhausted_preserves_why():

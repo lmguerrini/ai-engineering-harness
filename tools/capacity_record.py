@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Iterable
 
 import capacity
+import provider_manifest
 import resource_observation
 from errors import IntegrityError
 
@@ -533,6 +534,8 @@ def _cli(argv: list[str]) -> int:
                          help="the observation window this pool is measured against")
     writing.add_argument("--billing-mode", metavar="MODE", default=None,
                          help="how this pool is paid for, instead of UNKNOWN")
+    writing.add_argument("--manifest", metavar="PATH", default=None,
+                         help="provider manifest whose billing identity this pool must match")
     writing.add_argument("--provider-id", metavar="ID", default=None,
                          help="who was read, instead of the observation's own attribution")
     writing.add_argument("--active-workers", type=int, default=0, metavar="N",
@@ -572,6 +575,11 @@ def _cli(argv: list[str]) -> int:
         billing_mode=capacity.UNKNOWN if args.billing_mode is None else args.billing_mode,
         provider_id=provider_id, active_workers=args.active_workers,
     )
+    if args.manifest is not None:
+        manifest, manifest_sha256 = provider_manifest.load_with_digest(args.manifest)
+        mismatch = capacity.billing_mismatch(pool, manifest=manifest)
+        if mismatch is not None:
+            raise IntegrityError(mismatch.reason)
     reserve = None if args.reserve is None else _reserve_from(args.reserve)
     pools = [pool]
     if args.keep_existing and Path(args.path).exists():
@@ -603,9 +611,12 @@ def _cli(argv: list[str]) -> int:
         # person exactly the bytes that would land.
         print(json.dumps(_document(pools=pools, reserve=reserve,
                                    written_by=args.written_by, now=now), indent=2))
+        if args.manifest is not None:
+            print(f"manifest sha256: {manifest_sha256}")
         return 0
     write(args.path, pools=pools, reserve=reserve, written_by=args.written_by, now=now)
-    print(f"wrote {args.path}: {len(pools)} pool(s), schema {SCHEMA}")
+    manifest_note = f", manifest sha256 {manifest_sha256}" if args.manifest is not None else ""
+    print(f"wrote {args.path}: {len(pools)} pool(s), schema {SCHEMA}{manifest_note}")
     return 0
 
 

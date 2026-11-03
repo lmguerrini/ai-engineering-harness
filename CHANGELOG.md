@@ -18,6 +18,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/capacity.py` — billing facts that disagree (record, manifest, fingerprint, policy) are refused
+  before arithmetic, and a `local` pool with neither a bound manifest nor a route fingerprint is refused
+  unless `cost_policy.pool_modes` declares exactly that mode. New: `capacity.billing_mismatch()`,
+  `capacity.BillingMismatch`, and the optional `capacity.gate(..., manifest=)`.
 - `tools/routing.py` eligibility cautions a fresh reading that states no quantity to serial dispatch.
   `tools/capacity.py`: a pool whose own window is not exposed reads unavailable, and unrepresentable
   numbers and clocks are refused by name. `Pool` gains `window_name`, `freshness_reason()` and
@@ -182,6 +186,9 @@ established now is that this line changes what a caller is TOLD, in new modes an
 existed before this release, and the consumer changes established below are recorded here as
 each lands:
 
+- `tools/capacity.py`: a caller that supplies no cost policy keeps the 2.5.0 capacity arithmetic, but a
+  `local` pool that no manifest, fingerprint or `cost_policy.pool_modes` declaration establishes is now
+  refused before arithmetic, and the refusal names the declaration that admits it.
 - `tools/routing.py`: an observation's `derivation` may now carry `vendor` and `gateway`; a leg declared
   cross-provider is refused when both sides share a **vendor**, whatever gateway served them (`provider` is
   read as the alias of `vendor`), and the refusal names the vendor. **One existing answer changes:**
@@ -257,7 +264,9 @@ each lands:
   payload did not carry is now read as UNAVAILABLE, never absent and never zero, so a source
   that exposes no window cannot be FRESH.
 - `tools/capacity.py`: a `Pool` declared as before still reads and gates as before, and a caller that supplies
-  no cost policy gets the 2.5 behaviour exactly — the gate judged capacity, never billing. A pool carrying an
+  no cost policy keeps the 2.5 capacity arithmetic, except that billing facts which disagree are refused and a
+  `local` pool with neither a bound manifest nor a route fingerprint is refused unless `cost_policy.pool_modes`
+  declares exactly that mode — unestablished local billing is never presumed. A pool carrying an
   `observation` is aged by its source's own horizon into FRESH, STALE, UNKNOWN or UNAVAILABLE, and **UNKNOWN
   and UNAVAILABLE are different facts**: UNAVAILABLE is a verdict about the READING — no window is carried,
   or every window the record carries is itself marked UNAVAILABLE, so nothing was read to age — while the

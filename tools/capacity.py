@@ -57,9 +57,19 @@ fingerprint is refused with a sentence that states **no arithmetic was
 performed**; the window, the reserve and the cost are never compared on a route
 that fails here — nor is the reserve summed nor the reading aged, because the
 denial is reached before any capacity analysis at all and can be produced by a
-reserve whose total refuses to be computed. A caller that supplies no policy gets this module's 2.5
-behaviour exactly: the gate judged capacity, never billing, and a project that
-has not declared a cost policy changes nothing by upgrading the pack.
+reserve whose total refuses to be computed. Before the policy is asked, the
+records that describe the route must agree: a stated pool mode, provider or
+pool id that contradicts the bound manifest, a manifest and a fingerprint that
+contradict each other, or a mode the policy's `pool_modes` declares
+differently, is refused the same way. A pool contradicted by the fingerprint
+established for the route is the one exception: that is a caller defect and is
+RAISED as an `IntegrityError`, as it always was, after the policy's own
+refusals. A caller that supplies no policy keeps the earlier capacity
+arithmetic behaviour for ordinary routes, but those disagreements are still
+refused or raised and a
+pool that states `local` with neither a manifest nor a fingerprint still
+refuses unless a cost policy declares that exact mode for its pool id; the
+earlier interface had no place to establish that exemption safely.
 
 The fingerprint a billed route must carry is `provider_manifest`'s — computed
 by whoever inspected the environment, supplied here as a fact. This module never
@@ -257,7 +267,8 @@ class RefusalClass:
     """Names why a decision refuses dispatch so callers need not parse prose."""
     #: The task's authority or its declared fallback routes forbid this reroute.
     AUTHORITY = "AUTHORITY"
-    #: The billing route fails a positive project policy requirement.
+    #: The billing route fails a positive project policy requirement, or its
+    #: billing facts disagree or cannot be verified, so no arithmetic runs.
     BILLING_POLICY = "BILLING_POLICY"
     #: Before reset, the pool cannot cover this dispatch's estimated cost.
     PROVIDER_EXHAUSTED = "PROVIDER_EXHAUSTED"
@@ -583,10 +594,14 @@ _MODE_DISPOSITIONS = (ALLOW, REFUSE_MODE)
 #: module joins against is spelled the way the manifest that declared it is.
 _POOL_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
+# Modes whose route may be fingerprinted as an established no-billing route.
+# Without a manifest, these need a per-pool declaration in the cost policy.
+_FINGERPRINT_EXEMPT_MODES = frozenset({"local"})
+
 #: The only keys a `cost_policy:` block implements. An unread key is a
 #: declaration the project believes it made — the same rule `adapter_pin`
 #: applies to `adapters:` and `provider_manifest` to a manifest.
-_COST_POLICY_FIELDS = frozenset({"authorised_pools", "modes"})
+_COST_POLICY_FIELDS = frozenset({"authorised_pools", "modes", "pool_modes"})
 
 
 def _fail_closed_dispositions() -> dict:
@@ -620,6 +635,7 @@ class CostPolicy:
 
     authorised_pools: tuple[str, ...] = ()
     mode_dispositions: Mapping[str, str] = field(default_factory=_fail_closed_dispositions)
+    pool_modes: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.authorised_pools, tuple) or not all(
@@ -657,15 +673,21 @@ class CostPolicy:
                     found=repr(disposition), known=", ".join(_MODE_DISPOSITIONS),
                 )
             if mode == "metered_api" and disposition == ALLOW:
-                # Frozen before implementation (D32 invariant 4): no route may
-                # name a metered pool, so no cost policy may allow one. A
-                # founder decision authorising a capped metered pool is a new
-                # decision record, not an `allow` here.
                 raise IntegrityError(
                     "a cost policy may not allow 'metered_api': exhausted subscription quota goes "
                     "to another authorised subscription or local pool, or PARK — never to a "
                     "metered one (D32)",
                 )
+        if not isinstance(self.pool_modes, Mapping):
+            raise IntegrityError("a cost policy's pool_modes is a mapping of pool id to billing mode")
+        for pool_id, mode in self.pool_modes.items():
+            if pool_id not in self.authorised_pools:
+                raise IntegrityError("cost_policy.pool_modes ids must be in authorised_pools", found=repr(pool_id))
+            if mode not in provider_manifest.BILLING_MODES:
+                raise IntegrityError("cost_policy.pool_modes names a billing mode outside the declared vocabulary",
+                                      found=repr(mode), known=", ".join(provider_manifest.BILLING_MODES))
+            if mode == "metered_api":
+                raise IntegrityError("cost_policy.pool_modes may not declare 'metered_api': it can never route")
 
     def allows_mode(self, mode: str) -> bool:
         return self.mode_dispositions.get(mode) == ALLOW
@@ -679,8 +701,9 @@ def cost_policy_from(value: object) -> CostPolicy:
 
     Takes the mapping the contract parser produces. Every malformed declaration
     raises; there is no path through this function that turns "could not read
-    the policy" into "no policy", because a gate handed no policy is a gate
-    that runs the 2.5 arithmetic on routes nobody authorised.
+    the policy" into "no policy". With no policy, ordinary capacity arithmetic
+    remains available, except that manifest mismatches and unbound
+    fingerprint-exempt local routes still refuse before arithmetic.
 
     Two refusals are worth naming because they are the ones a reader might
     expect to be permissive and are not. A mode the `modes:` block omits is
@@ -749,6 +772,16 @@ def cost_policy_from(value: object) -> CostPolicy:
                 found=repr(disposition), known=", ".join(_MODE_DISPOSITIONS),
             )
 
+    pool_modes = value.get("pool_modes", {})
+    if not isinstance(pool_modes, Mapping):
+        raise IntegrityError("cost_policy.pool_modes must be a mapping of pool id to billing mode")
+    for pool_id, mode in pool_modes.items():
+        if pool_id not in pools:
+            raise IntegrityError("cost_policy.pool_modes ids must be in authorised_pools", found=repr(pool_id))
+        if mode not in provider_manifest.BILLING_MODES:
+            raise IntegrityError("cost_policy.pool_modes names a billing mode outside the declared vocabulary",
+                                 found=repr(mode), known=", ".join(provider_manifest.BILLING_MODES))
+
     # An omitted mode is materialised as refused HERE, at parse, so the object
     # a gate holds carries the whole policy and not a silence somebody has to
     # interpret the same way twice.
@@ -757,6 +790,7 @@ def cost_policy_from(value: object) -> CostPolicy:
     return CostPolicy(
         authorised_pools=tuple(pools),
         mode_dispositions=declared,
+        pool_modes=dict(pool_modes),
     )
 
 
@@ -776,12 +810,15 @@ class Dispatch:
     #: `provider_manifest.fingerprint` established about the exact route this
     #: dispatch would take — provider, gateway, client, credential REFERENCE,
     #: pool, mode and the three negative facts — computed by whoever inspected
-    #: the environment, never by this module. Read only under a supplied
-    #: :class:`CostPolicy`: a `subscription` or `prepaid_existing` route must
-    #: carry one before its arithmetic runs (D32), a `local` route may omit it
-    #: and is judged on its pool alone, exactly as `routability` judges local.
-    #: A caller that supplies no policy supplies no fingerprint and loses
-    #: nothing — the field is unread, as it was before it existed.
+    #: the environment, never by this module. Under a supplied
+    #: :class:`CostPolicy`, a `subscription` or `prepaid_existing` route must
+    #: carry one before arithmetic (D32); a `local` route may omit it when its
+    #: mode is established by a manifest or exact `pool_modes` declaration.
+    #: Whenever it is supplied it is type-checked and must agree with the
+    #: manifest, `pool_modes` and the stated pool on mode, provider and pool
+    #: id; a stated pool it contradicts raises an `IntegrityError`, even
+    #: without a policy. Ordinary capacity arithmetic otherwise keeps its
+    #: earlier posture.
     route_fingerprint: object | None = None
     estimated_cost: float | str = UNKNOWN
     #: What it will cost to read and verify the result. Separate from the cost
@@ -872,19 +909,170 @@ _NO_ARITHMETIC = (
 )
 
 
-def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
-                         common: dict) -> "Decision | None":
-    """The pre-arithmetic cost-policy precondition, or None when it passes.
+@dataclass(frozen=True)
+class BillingMismatch:
+    """One named disagreement between records that describe the same billing route.
 
-    First refusal wins, in the order D29/D32 state: an unestablished billing
-    mode is hard deny before anything else is asked; a metered target is denied
-    whatever the window holds; a mode the policy does not positively allow is
-    denied before the pool is asked; an unauthorised pool is denied before the
-    route's proof is asked; and a billed route without an established
-    fingerprint — or one whose proof, run through the same `routability` the
-    eligibility report uses, is anything but ROUTABLE — is denied before the
-    arithmetic runs. `local` alone may omit the fingerprint, which is
-    `routability`'s own rule for local: no billing pool, nothing to overrun.
+    `declared_by` is the record that holds the authority the other is compared
+    with: the bound manifest, the route's established fingerprint, or the cost
+    policy's `pool_modes`.
+    """
+
+    field: str
+    stated: object
+    stated_by: str
+    declared: object
+    declared_by: str
+    #: Set when the declaration being compared is a pool id's `pool_modes` entry.
+    pool_id: str | None = None
+
+    @property
+    def reason(self) -> str:
+        if self.stated_by == "cost policy":
+            return (f"{self.field} mismatch: cost policy declares {self.stated!r} for pool "
+                    f"{self.pool_id!r}, {self.declared_by} states {self.declared!r}")
+        return (f"{self.field} mismatch: {self.stated_by} states {self.stated!r}, "
+                f"{self.declared_by} states {self.declared!r}")
+
+    @property
+    def is_proof_for_another_route(self) -> bool:
+        """A stated pool contradicted by the fingerprint established for the route."""
+        return self.stated_by == "capacity pool" and self.declared_by == "route fingerprint"
+
+
+_IDENTITY_FIELDS = ("billing_mode", "provider_id", "billing_pool_id")
+
+
+def _identity_gap(stated_by: str, stated: tuple, declared_by: str,
+                  declared: tuple) -> "BillingMismatch | None":
+    """The first of mode, provider and pool id on which two records disagree.
+
+    A mode or provider the first record leaves `UNKNOWN` states nothing and is
+    not compared; a pool id is always stated.
+    """
+    for index, name in enumerate(_IDENTITY_FIELDS):
+        if index < 2 and stated[index] == UNKNOWN:
+            continue
+        if stated[index] != declared[index]:
+            return BillingMismatch(name, stated[index], stated_by, declared[index], declared_by)
+    return None
+
+
+def billing_mismatch(pool: "Pool | None" = None, *,
+                     manifest: "provider_manifest.ProviderManifest | None" = None,
+                     fingerprint: "provider_manifest.RouteFingerprint | None" = None,
+                     pool_modes: Mapping[str, str] | None = None,
+                     pool_id: str | None = None) -> "BillingMismatch | None":
+    """The one comparison every authoritative billing record is held to.
+
+    The bound manifest and the route's established fingerprint are both
+    authorities for what the route bills as, who provides it and which pool it
+    draws on; the capacity record's pool states those facts and the cost
+    policy's `pool_modes` declares a mode per pool id. Wherever two of them are
+    present and disagree on a stated field, the first disagreement is returned,
+    in this order: the pool against the manifest, the manifest against the
+    fingerprint, every mode against `pool_modes`, and last the pool against the
+    fingerprint. `None` means they agree, which is not the same as the route
+    being allowed.
+
+    `UNKNOWN` mode or provider on the pool states nothing and is not compared.
+    `pool` may be absent where the caller has no capacity record for the route;
+    `pool_id` then names the pool id `pool_modes` is read by. The capacity gate,
+    the eligibility report and the capacity record writer all call this
+    function, so they cannot come to disagree about what a mismatch is.
+    """
+    stated = None if pool is None else (pool.billing_mode, pool.provider_id, pool.pool_id)
+    manifest_facts = None if manifest is None else (
+        manifest.billing.billing_mode, manifest.provider_id, manifest.billing.billing_pool_id)
+    proof_facts = None if fingerprint is None else (
+        fingerprint.billing_mode, fingerprint.provider_id, fingerprint.billing_pool_id)
+
+    if stated is not None and manifest_facts is not None:
+        gap = _identity_gap("capacity pool", stated, "manifest", manifest_facts)
+        if gap is not None:
+            return gap
+    if manifest_facts is not None and proof_facts is not None:
+        gap = _identity_gap("manifest", manifest_facts, "route fingerprint", proof_facts)
+        if gap is not None:
+            return gap
+    if pool_modes:
+        if pool is not None:
+            key = pool.pool_id
+        elif manifest_facts is not None:
+            key = manifest_facts[2]
+        elif proof_facts is not None:
+            key = proof_facts[2]
+        else:
+            key = pool_id
+        if key in pool_modes:
+            for source, facts in (("capacity pool", stated), ("manifest", manifest_facts),
+                                  ("route fingerprint", proof_facts)):
+                if facts is None or facts[0] == UNKNOWN or facts[0] == pool_modes[key]:
+                    continue
+                return BillingMismatch("billing_mode", pool_modes[key], "cost policy",
+                                       facts[0], source, pool_id=key)
+    if stated is not None and proof_facts is not None:
+        return _identity_gap("capacity pool", stated, "route fingerprint", proof_facts)
+    return None
+
+
+def _refused_mismatch(mismatch: BillingMismatch, common: dict) -> Decision:
+    return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
+        f"{mismatch.reason}; the route is refused before arithmetic. {_NO_ARITHMETIC}"))
+
+
+def _raise_proof_for_another_route(dispatch: Dispatch, pool: Pool,
+                                    mismatch: "BillingMismatch | None") -> None:
+    """A fingerprint established against another route than the pool states.
+
+    A caller defect, raised loudly rather than read generously. It is raised
+    after the policy's own refusals, where it always was, so an unauthorised or
+    disallowed route is still refused as such. The message names the field.
+    """
+    if mismatch is None:
+        return
+    raise IntegrityError(
+        "the route fingerprint was established against a different route than this dispatch "
+        f"names ({mismatch.reason}); a proof about another route does not clear this one",
+        task_id=dispatch.task_id, pool_id=pool.pool_id, field=mismatch.field,
+    )
+
+
+def _unverifiable_local(pool: Pool, mode: str, common: dict) -> Decision:
+    return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
+        f"billing mode {mode!r} for pool {pool.pool_id!r} is unverifiable without a bound manifest "
+        f"or an established fingerprint; declare exactly this mode in cost_policy.pool_modes or "
+        f"bind the manifest. {_NO_ARITHMETIC}"))
+
+
+def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy | None,
+                         common: dict, manifest: "provider_manifest.ProviderManifest | None" = None
+                         ) -> "Decision | None":
+    """The pre-arithmetic billing precondition, or None when it passes.
+
+    First consistency, then the cost policy, in the order D29/D32 state. The
+    bound manifest and the route's established fingerprint are authorities, and
+    a stated pool, a policy `pool_modes` entry or the other authority that
+    disagrees with either is refused first (`billing_mismatch`), before the
+    policy is asked anything; only a stated pool contradicted by the
+    fingerprint is raised (`IntegrityError`) instead, after the policy's own
+    refusals below. Then: an unestablished billing mode is hard deny
+    before anything else is asked; a metered target is denied whatever the
+    window holds; a mode the policy does not positively allow is denied before
+    the pool is asked; an unauthorised pool is denied before the route's proof
+    is asked; and a billed route without an established fingerprint — or one
+    whose proof, run through the same `routability` the eligibility report
+    uses, is anything but ROUTABLE — is denied before the arithmetic runs.
+    `local` alone may omit the fingerprint, which is `routability`'s own rule
+    for local, but without a bound manifest or a fingerprint a pool that states
+    `local` is believed only where the policy's `pool_modes` declares exactly
+    that mode for the pool id.
+
+    The route's mode is the bound manifest's, else the pool's own statement;
+    a pool whose mode is `UNKNOWN` is hard denied under a policy unless a
+    manifest establishes the mode, whatever fingerprint it carries. With no
+    policy only the consistency check and the `local` rule above apply, and
+    the capacity arithmetic runs as it always did.
 
     This function never reads `reserve` and never touches `pool.remaining`:
     that is not an implementation detail but the property itself, and the
@@ -893,7 +1081,33 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
     that used to sum the reserve on denied routes too, so a denial is produced
     even by a reserve whose total raises if touched.
     """
-    mode = pool.billing_mode
+    fingerprint = dispatch.route_fingerprint
+    if fingerprint is not None and not isinstance(
+        fingerprint, provider_manifest.RouteFingerprint
+    ):
+        # A caller that supplies a proof-shaped object that is not a proof is a
+        # caller defect, refused loudly rather than read generously — the same
+        # rule the pool-id mismatch at the top of `gate` applies.
+        raise IntegrityError(
+            "the route fingerprint supplied for this dispatch is not a provider_manifest "
+            "RouteFingerprint; a billing proof nobody can read is not a billing proof",
+            task_id=dispatch.task_id, pool_id=pool.pool_id,
+            found=type(fingerprint).__name__,
+        )
+
+    mismatch = billing_mismatch(
+        pool, manifest=manifest, fingerprint=fingerprint,
+        pool_modes=None if policy is None else policy.pool_modes)
+    if mismatch is not None and not mismatch.is_proof_for_another_route:
+        return _refused_mismatch(mismatch, common)
+
+    mode = pool.billing_mode if manifest is None else manifest.billing.billing_mode
+    established = manifest is not None or fingerprint is not None
+    if policy is None:
+        _raise_proof_for_another_route(dispatch, pool, mismatch)
+        if mode in _FINGERPRINT_EXEMPT_MODES and not established:
+            return _unverifiable_local(pool, mode, common)
+        return None
     if mode == UNKNOWN:
         return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
             f"the billing mode of pool {pool.pool_id} is not established, and an unestablished "
@@ -912,21 +1126,12 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
             f"pool {pool.pool_id!r} is not among the pools the project's cost policy authorises "
             f"({', '.join(policy.authorised_pools) or 'none'}); an unauthorised pool reaches no "
             f"arithmetic whatever window stands behind it. {_NO_ARITHMETIC}"))
+    _raise_proof_for_another_route(dispatch, pool, mismatch)
 
-    fingerprint = dispatch.route_fingerprint
-    if fingerprint is not None and not isinstance(
-        fingerprint, provider_manifest.RouteFingerprint
-    ):
-        # A caller that supplies a proof-shaped object that is not a proof is a
-        # caller defect, refused loudly rather than read generously — the same
-        # rule the pool-id mismatch at the top of `gate` applies.
-        raise IntegrityError(
-            "the route fingerprint supplied for this dispatch is not a provider_manifest "
-            "RouteFingerprint; a billing proof nobody can read is not a billing proof",
-            task_id=dispatch.task_id, pool_id=pool.pool_id,
-            found=type(fingerprint).__name__,
-        )
     if fingerprint is None:
+        if (manifest is None and mode in _FINGERPRINT_EXEMPT_MODES
+                and policy.pool_modes.get(pool.pool_id) != mode):
+            return _unverifiable_local(pool, mode, common)
         if mode in ("subscription", "prepaid_existing"):
             return Decision(**common, verdict=Verdict.REFUSE, refusal_class=RefusalClass.BILLING_POLICY, why=(
                 f"the route this dispatch would take carries no established fingerprint, and a "
@@ -935,14 +1140,6 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
                 f"the three negative facts (D29/D32). {_NO_ARITHMETIC}"))
         return None
 
-    if fingerprint.billing_pool_id != pool.pool_id or fingerprint.billing_mode != mode:
-        raise IntegrityError(
-            "the route fingerprint was established against a different route than this dispatch "
-            "names; a proof about another pool does not clear this one",
-            task_id=dispatch.task_id, pool_id=pool.pool_id,
-            fingerprint_pool=fingerprint.billing_pool_id,
-            fingerprint_mode=fingerprint.billing_mode,
-        )
     verdict = provider_manifest.routability(
         fingerprint, authorised_pools=policy.authorised_pools)
     if verdict.disposition != provider_manifest.ROUTABLE:
@@ -954,29 +1151,40 @@ def _cost_policy_refusal(dispatch: Dispatch, pool: Pool, policy: CostPolicy,
 
 
 def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None = None,
-         cost_policy: "CostPolicy | None" = None) -> Decision:
+         cost_policy: "CostPolicy | None" = None,
+         manifest: "provider_manifest.ProviderManifest | None" = None) -> Decision:
     """Whether issuing this dispatch is safe, given what is known.
 
     Order is deliberate. The caller's clock is validated first, because a
     verdict aged at a moment nobody can compare is not a verdict. Authority
     next, because no amount of capacity makes rerouting a decision acceptable.
-    Then — when a cost policy is supplied — the billing route, because no
-    window, however deep, authorises a pool the project has not authorised
-    (D32 invariant 6, before any arithmetic). Both precede ANY capacity
-    analysis: on a route they deny the reserve is never summed, the reading is
-    never aged and no unknown is named, which is what makes "NO ARITHMETIC WAS
-    PERFORMED" a report of fact rather than a hope — the refusal can be
-    produced by a reserve whose total refuses to be computed at all. Then the
-    arithmetic where it can be done, then the conservative posture where it
-    cannot. Nothing here queues, retries or chooses what to run next.
+    Then the billing route, because no window, however deep, authorises a pool
+    the project has not authorised (D32 invariant 6, before any arithmetic):
+    first that the records describing the route agree with one another, then
+    — when a cost policy is supplied — what the policy allows. Both precede ANY
+    capacity analysis: on a route they deny the reserve is never summed, the
+    reading is never aged and no unknown is named, which is what makes "NO
+    ARITHMETIC WAS PERFORMED" a report of fact rather than a hope — the
+    refusal can be produced by a reserve whose total refuses to be computed at
+    all. Then the arithmetic where it can be done, then the conservative
+    posture where it cannot. Nothing here queues, retries or chooses what to
+    run next.
 
     `now` is the moment freshness is judged at, supplied by the caller so a
     rehearsal can reproduce a verdict; absent, it is the clock. Supplied, it
     must be a finite number and never a bool, and anything else is a named
     refusal rather than an interpreter error. `cost_policy` is the project's
-    declared cost policy, if it declared one; absent, this gate judges capacity
-    exactly as it did before the field existed and never billing — a 2.5
-    contract loses nothing by upgrading.
+    declared cost policy, if it declared one. `manifest` is the provider
+    manifest bound to this route, if the caller has one: with the dispatch's
+    fingerprint it is an authority for the route's mode, provider and pool id,
+    and a pool, a `pool_modes` entry or the other record that disagrees with
+    either is refused before arithmetic (`billing_mismatch`); a pool the
+    fingerprint contradicts is raised as an `IntegrityError` rather than
+    refused, as it always was. Without a policy, capacity keeps its earlier
+    arithmetic posture, but those disagreements are still refused or raised
+    and a pool that states `local` with neither
+    a manifest nor a fingerprint is refused too: only a policy's `pool_modes`
+    can say it is local.
     """
     now = _caller_clock(now)
     if dispatch.pool_id != pool.pool_id:
@@ -990,7 +1198,6 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
     # preconditions exist to precede.
     common = dict(task_id=dispatch.task_id, pool_id=pool.pool_id,
                   unknowns=(), resets_at=pool.resets_at)
-
     # --- authority, before anything about capacity ---------------------------
     if dispatch.reroute_to and dispatch.reroute_to != dispatch.allowed_executor_class:
         if dispatch.authority_class == AuthorityClass.CARRIES_AUTHORITY:
@@ -1004,11 +1211,16 @@ def gate(dispatch: Dispatch, pool: Pool, reserve: Reserve, *, now: float | None 
                 f"({', '.join(dispatch.allowed_fallback_routes) or 'none'}); a reroute to an "
                 "undeclared executor is a routing decision nobody recorded"))
 
-    # --- the cost policy, before any arithmetic (D32 invariant 6) --------------
-    if cost_policy is not None:
-        refused = _cost_policy_refusal(dispatch, pool, cost_policy, common)
-        if refused is not None:
-            return refused
+    # --- the billing route, before any arithmetic (D32 invariant 6) -----------
+    if manifest is not None and not isinstance(manifest, provider_manifest.ProviderManifest):
+        raise IntegrityError(
+            "the manifest supplied to this gate is not a provider_manifest.ProviderManifest; "
+            "a manifest-shaped object nobody can read is not a billing authority",
+            found=type(manifest).__name__,
+        )
+    refused = _cost_policy_refusal(dispatch, pool, cost_policy, common, manifest)
+    if refused is not None:
+        return refused
 
     # --- how old the reading is, surfaced rather than judged ------------------
     #

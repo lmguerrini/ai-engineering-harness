@@ -667,9 +667,10 @@ class ProjectContract:
     providers: tuple | None = None
     #: The project's cost policy (D32): the pools it authorises billing against
     #: and its disposition for each billing mode, parsed into a
-    #: ``capacity.CostPolicy``. ``None`` means the contract declares none, and a
-    #: caller that then supplies no policy to the capacity gate keeps the 2.5
-    #: behaviour — this field adds a refusal, never a permission.
+    #: ``capacity.CostPolicy``. ``None`` means the contract declares none; the
+    #: capacity gate then keeps the 2.5 arithmetic but still refuses disagreeing
+    #: billing facts and an unbound ``local`` pool, which only a policy's
+    #: ``pool_modes`` declaration (or a bound manifest or fingerprint) establishes.
     cost_policy: object | None = None
 
     @classmethod
