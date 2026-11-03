@@ -2679,6 +2679,7 @@ def test_the_new_fields_are_type_checked_and_named_in_the_quarantine(tmp_path, c
     not the unknown-key refusal that stood in for it, and not Python's words."""
     for field, value, found in (
             ("billing_mode", 5, "int"), ("provider_id", [], "list"),
+            ("provider_id", float("nan"), "float"),
             ("observation", "not-a-mapping", "str")):
         document = tmp_path / f"capacity-{field}.json"
         document.write_text(json.dumps({"pools": [{

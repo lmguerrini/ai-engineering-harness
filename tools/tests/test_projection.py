@@ -468,6 +468,22 @@ def test_a_nonfinite_observation_instant_renders_an_unknown_age(tmp_path, instan
     assert "(age 0m)" not in rendered
 
 
+def test_a_nonfinite_provider_id_is_reported_without_rendering_nan(tmp_path):
+    import time as _time
+
+    path = _observed_capacity(tmp_path, _time.time() - 60)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["pools"][0]["provider_id"] = float("nan")
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    panel = projection._capacity_panel(path)
+    rendered = panel.render()
+    assert "nan" not in rendered.lower()
+    assert any("provider_id" in note and "could not be read" in note
+               for note in panel.unknown)
+    assert not any(cell.label == "capacity pool-a" for cell in panel.cells)
+
+
 def test_observation_figures_too_large_for_a_float_render_unknown(tmp_path):
     """JSON integers have no size limit, and one too large for a float makes
     even a finiteness test raise. The window figures and the age read UNKNOWN

@@ -4,13 +4,13 @@
   "state": "IN_PROGRESS",
   "revision": "not recorded here — a manifest cannot name the commit that contains it, for the same reason it cannot contain its own hash. The release identity is version + revision + digest: two are in-tree, and the consuming project records the revision in its own pin and verifies with `pack_pin.py <root> --version <v> --sha <full-40-char-rev> --digest <d> --state <state>`. See docs/RP2.2-GATE.md.",
   "qualified_at": "not yet — the transition to QUALIFIED_AND_FROZEN is a founder decision at policy/hitl-matrix.md row 2 that has not been taken",
-  "tree_digest_sha256": "b858de1801107e21c3f982799a0b2499259250b97062367605c9c8a4d119ecff",
+  "tree_digest_sha256": "4c9ee6e50d8823f188acf4977bdb6b7b80dbe03ffc09c660ba14b2ec425efd57",
   "digest_excludes": "PACK_MANIFEST.json",
   "digest_algorithm": "sha256-framed-v1",
   "digest_note": "release-local framing. Verify a release with the tools/pack_pin.py that ships inside it; a manifest naming an algorithm the verifier does not implement fails as a version mismatch, not as tampering.",
   "tests": {
     "command": "python3 -m pytest tools/tests/ -q",
-    "passed": 5595
+    "passed": 5615
   },
   "gate_record": "docs/RP2.6.0-GATE.md",
   "design_records": {

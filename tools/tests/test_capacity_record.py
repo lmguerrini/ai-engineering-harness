@@ -375,6 +375,21 @@ def test_a_malformed_unit_entry_is_quarantined_while_its_sibling_still_reads(tmp
     assert "Traceback" not in result.stderr
 
 
+def test_a_nonfinite_provider_id_is_quarantined_while_its_sibling_still_reads(tmp_path):
+    record = _two_pool_record(tmp_path)
+    document = json.loads(record.read_text(encoding="utf-8"))
+    document["pools"][1]["provider_id"] = float("nan")
+    record.write_text(json.dumps(document), encoding="utf-8")
+
+    pools, quarantined = capacity_record.read_pools(record, now=_NOW)
+    assert [pool.pool_id for pool in pools] == ["pool-a"]
+    assert len(quarantined) == 1
+    assert "pool entry 2" in quarantined[0] and "pool-b" in quarantined[0]
+    assert "provider_id" in quarantined[0] and "could not be read" in quarantined[0]
+    report = capacity_record.check(record, now=_NOW)
+    assert report.pools_ok == 1 and report.quarantined == tuple(quarantined)
+
+
 def test_a_writer_never_overwrites_a_quarantined_entry(tmp_path):
     """`--keep-existing` over a record holding an unreadable entry: refused,
     exit 2, and the file left byte-identical — because overwriting it would be

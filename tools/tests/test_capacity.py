@@ -320,6 +320,22 @@ def test_a_pool_refuses_a_unit_that_is_not_text():
         "percent of the window remaining"
 
 
+@pytest.mark.parametrize("provider_id", [float("nan"), 1, True, [], {}, "", "   ", "\t\n",
+                                         "\u00a0", "\u200b", "\u200b\u200d", "\x00"])
+def test_a_pool_refuses_a_provider_id_that_is_not_nonempty_text(provider_id):
+    with pytest.raises(IntegrityError) as caught:
+        Pool(pool_id="pool-a", provider_id=provider_id)
+    rendered = caught.value.render()
+    assert "pool-a" in rendered and "provider_id" in rendered
+    assert "found" in rendered
+
+
+def test_a_pool_accepts_unknown_and_ordinary_provider_ids():
+    assert Pool(pool_id="pool-a", provider_id=UNKNOWN).provider_id == UNKNOWN
+    assert Pool(pool_id="pool-a", provider_id="provider-a").provider_id == "provider-a"
+    assert Pool(pool_id="pool-a", provider_id="fournisseur-é").provider_id == "fournisseur-é"
+
+
 # --- the command line ------------------------------------------------------------------
 
 

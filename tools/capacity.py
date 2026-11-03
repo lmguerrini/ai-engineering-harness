@@ -88,6 +88,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
@@ -416,6 +417,15 @@ class Pool:
                 "nobody declared is how a metered route reads as a subscription one",
                 pool_id=self.pool_id, found=repr(self.billing_mode),
                 known=", ".join(provider_manifest.BILLING_MODES),
+            )
+        if not isinstance(self.provider_id, str) or not any(
+                unicodedata.category(ch)[0] not in "CZ" for ch in self.provider_id):
+            found = (type(self.provider_id).__name__ if not isinstance(self.provider_id, str)
+                     else repr(self.provider_id) if len(self.provider_id) <= 40
+                     else f"str of {len(self.provider_id)} invisible characters")
+            raise IntegrityError(
+                "a pool's provider_id is non-empty text identifying who was read",
+                pool_id=self.pool_id, found=found,
             )
         if self.window_name is not None and (
                 not isinstance(self.window_name, str) or not self.window_name.strip()):

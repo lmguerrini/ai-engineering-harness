@@ -88,6 +88,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 - Unrepresentable capacity quantities are quarantined in bounded words without a traceback;
   mixed documents retain ordinary readable pools.
+- A capacity pool refuses a provider id with no visible character, and every bounded warning list on the live
+  dashboard counts what it does not show instead of dropping it.
 - Adopted-provider publication terms use the existing precision tiers, preserving legitimate
   statistical content while detecting deliberate provider attribution on naming surfaces.
 

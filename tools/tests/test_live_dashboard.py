@@ -847,6 +847,55 @@ def test_a_quarantined_capacity_entry_is_a_warning_not_a_vanished_pool(tmp_path,
     assert any("bad" in w for w in project["warnings"])
 
 
+def test_quarantines_beyond_the_listed_eight_are_counted_not_silently_dropped(tmp_path, waiting):
+    """The dashboard lists at most eight capacity quarantines, but the ninth and
+    later are counted on a warning line rather than vanishing."""
+    bad = [{"pool_id": f"bad-{n}", "kind": "independent", "window": "weekly",
+            "provider_id": float("nan")} for n in range(9)]
+    (waiting / "CAPACITY.json").write_text(json.dumps(
+        {"schema": "runtime-pack-capacity-1", "pools": bad}))
+    registry = _write_registry(tmp_path / "r.json", [{"root": str(waiting)}])
+    warnings = _snap(registry)["projects"][0]["warnings"]
+    assert sum("bad-" in w for w in warnings) == 8
+    assert any("1 more capacity record entries were quarantined" in w for w in warnings)
+
+
+def test_a_truncated_warning_list_says_how_many_were_not_shown():
+    """Every bounded warning array keeps its bound and counts what it omits."""
+    lines = live_dashboard._bounded_warnings([f"w{n}" for n in range(20)], 16)
+    assert len(lines) == 16
+    assert lines[:15] == [f"w{n}" for n in range(15)]
+    assert lines[15] == "5 more warnings are not shown"
+    assert live_dashboard._bounded_warnings(["a", "b"], 16) == ["a", "b"]
+    assert len(live_dashboard._bounded_warnings([str(n) for n in range(16)], 16)) == 16
+
+
+def test_hidden_capacity_warnings_are_named_in_the_count_and_trailing_lines_keep_their_slot():
+    lines = live_dashboard._bounded_warnings(
+        [f"cap{n}" for n in range(20)] + ["worker"], 16, trailing=("degraded",),
+        capacity_first=20)
+    assert len(lines) == 16
+    assert lines[-1] == "degraded"
+    assert lines[:14] == [f"cap{n}" for n in range(14)]
+    # 21 warnings, 14 shown: 7 omitted, 6 of them capacity record warnings.
+    assert lines[14] == "7 more warnings are not shown, 6 of them capacity record warnings"
+
+
+def test_capacity_quarantines_crowded_out_by_worker_warnings_are_still_counted(tmp_path):
+    """Worker warnings that fill the project's warning bound cannot hide the
+    capacity quarantines: they are listed first, and the overflow is counted."""
+    registry = _workers_registry(tmp_path, [f"not a row {n}" for n in range(16)])
+    bad = [{"pool_id": f"bad-{n}", "kind": "independent", "window": "weekly",
+            "provider_id": float("nan")} for n in range(9)]
+    (tmp_path / "crew" / "CAPACITY.json").write_text(json.dumps(
+        {"schema": "runtime-pack-capacity-1", "pools": bad}))
+    warnings = _snap(registry)["projects"][0]["warnings"]
+    assert len(warnings) == 16
+    assert sum("bad-" in w for w in warnings) == 8
+    assert any("1 more capacity record entries were quarantined" in w for w in warnings)
+    assert warnings[-1].endswith("more warnings are not shown")
+
+
 def test_a_project_that_raises_is_contained_not_fatal(tmp_path, waiting, monkeypatch):
     registry = _write_registry(tmp_path / "r.json",
                                [{"root": str(waiting)}, {"root": str(tmp_path / "gone")}])
@@ -2059,6 +2108,22 @@ def _touch_record(root: Path) -> None:
     record = json.loads((root / "CONTINUATION.json").read_text())
     record["updated_at"] = datetime.now(UTC).isoformat(timespec="microseconds")
     (root / "CONTINUATION.json").write_text(json.dumps(record, indent=2))
+
+
+def test_a_degraded_row_keeps_its_label_and_an_exact_omission_count(tmp_path):
+    """The degraded pass bounds a row's warnings once, with its label inside
+    the bound, so the count of omitted warnings stays exact."""
+    registry = _workers_registry(tmp_path, [f"not a row {n}" for n in range(20)])
+    observer = live_dashboard.DashboardObserver(registry, interval=0.02, stale_after=3600.0)
+    healthy = live_dashboard.build_snapshot(registry, now=T0)["projects"][0]["warnings"]
+    assert len(healthy) == 16 and healthy[-1].endswith("more warnings are not shown")
+    total = 15 + int(healthy[-1].split()[0])
+    observer.snapshot()
+    degraded = observer._degraded_snapshot(T0, OSError("registry gone"))
+    warnings = degraded["projects"][0]["warnings"]
+    assert len(warnings) == 16
+    assert "last known reading" in warnings[-1]
+    assert warnings[14] == f"{total - 14} more warnings are not shown"
 
 
 def test_a_registry_failure_publishes_a_degraded_new_revision_that_ages(tmp_path):

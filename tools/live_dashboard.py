@@ -228,6 +228,31 @@ _OPENAT_NOFOLLOW_SUPPORTED = (
 # --- small shared helpers -------------------------------------------------------------
 
 
+def _bounded_warnings(warnings, limit: int, *, trailing=(), capacity_first: int = 0) -> list[str]:
+    """At most `limit` warning lines, and never a silent drop.
+
+    The snapshot's warning arrays are bounded by contract. When there are more
+    warnings than the bound, one slot says how many were not shown, so a reader
+    can tell a short list from a truncated one. `trailing` lines always keep
+    their slots at the end. The first `capacity_first` warnings are capacity
+    record warnings: they come first, and any of them that do not fit are named
+    as such in the count, so a quarantined pool is never hidden behind a
+    generic number.
+    """
+    lines = [_clip(w) for w in warnings]
+    tail = [_clip(w) for w in trailing]
+    room = limit - len(tail)
+    if len(lines) <= room:
+        return lines + tail
+    kept = lines[:room - 1]
+    omitted = len(lines) - len(kept)
+    hidden_capacity = max(0, capacity_first - len(kept))
+    note = f"{omitted} more warnings are not shown"
+    if hidden_capacity:
+        note += f", {hidden_capacity} of them capacity record warnings"
+    return kept + [note] + tail
+
+
 def _clip(text: object, limit: int = MAX_TEXT) -> str:
     """Any value this module re-emits, as one bounded line of text.
 
@@ -1542,6 +1567,11 @@ def _resource_rows(root: Path, cache: "_ProjectCache", now_epoch: float) -> list
                                       f"{_clip(type(exc).__name__ + ': ' + str(exc))}",)
         cache.capacity_pools = pools[:MAX_POOLS]
         cache.capacity_warnings = tuple(_clip(q, MAX_TEXT) for q in quarantined[:8])
+        if len(quarantined) > 8:
+            # Bounded, but never silent: the omitted quarantines are counted.
+            cache.capacity_warnings = cache.capacity_warnings + (
+                f"{len(quarantined) - 8} more capacity record entries were quarantined and are not "
+                f"listed",)
         cache.capacity_stats = key
         if len(pools) > MAX_POOLS:
             cache.capacity_warnings = cache.capacity_warnings + (
@@ -1607,7 +1637,7 @@ def _resource_row_count(pools: list) -> int:
 
 
 def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
-                      stale_after: float, now_epoch: float) -> dict:
+                      stale_after: float, now_epoch: float, trailing: tuple = ()) -> dict:
     """One project as presentation data. Every unestablishable reading is
     `null` with a warning; nothing is rendered as a healthy empty."""
     warnings: list[str] = []
@@ -1686,7 +1716,7 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
 
     reading = _progress_reading(record, entry.root, now_epoch, warnings)
     resources = _resource_rows(entry.root, cache, now_epoch)
-    warnings.extend(cache.capacity_warnings)
+    # Capacity record warnings are listed first (see `_bounded_warnings`).
 
     blockers: list[dict] = []
     if record is not None:
@@ -1822,7 +1852,9 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
         "events": _events_from_record(record, now_epoch),
         "verification": verification,
         "resources": resources,
-        "warnings": [_clip(w) for w in warnings][:16],
+        "warnings": _bounded_warnings(list(cache.capacity_warnings) + warnings, 16,
+                                      trailing=trailing,
+                                      capacity_first=len(cache.capacity_warnings)),
     }
 
 
@@ -1951,7 +1983,7 @@ def build_snapshot(registry_path: "str | Path", *, stale_after: float = 3600.0,
         "observed_at": _iso(now),
         "revision": "",
         "projects": projects,
-        "warnings": [_clip(w) for w in warnings][:32],
+        "warnings": _bounded_warnings(warnings, 32),
     }
     snapshot["revision"] = revision_of(snapshot)
     return snapshot
@@ -2042,7 +2074,7 @@ class DashboardObserver:
             "observed_at": _iso(now_epoch),
             "revision": "",
             "projects": projects,
-            "warnings": [_clip(w) for w in warnings][:32],
+            "warnings": _bounded_warnings(warnings, 32),
         }
         return self._publish(snapshot)
 
@@ -2085,12 +2117,12 @@ class DashboardObserver:
             if cache is None:
                 continue
             try:
+                # The degraded label keeps its slot inside the one bounding step,
+                # so the omitted-warning count stays exact.
                 project = _project_snapshot(entry, cache, stale_after=self.stale_after,
-                                            now_epoch=now_epoch)
+                                            now_epoch=now_epoch, trailing=(label,))
             except Exception:
                 continue  # the degraded pass never raises; a row it cannot render is dropped
-            project["warnings"] = ([_clip(w) for w in project.get("warnings", [])]
-                                   + [label])[:16]
             projects.append(project)
         snapshot = {
             "schema": SCHEMA,
