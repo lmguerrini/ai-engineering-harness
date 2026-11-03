@@ -50,11 +50,11 @@ import os
 import shutil
 import stat
 import subprocess
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import instrument
+from temp_scope import OwnedTempScope, TempScopeRefused
 from errors import GitRefusal, IntegrityError
 from instrument import BlastRadius
 
@@ -1005,7 +1005,7 @@ def build_git_directory(
     gitdir = _git_directory(subject)
     common = _common_directory(gitdir)
     if into.exists():
-        shutil.rmtree(into)
+        raise IntegrityError("sterile git directory already exists inside scratch scope", path=str(into))
     (into / "objects" / "info").mkdir(parents=True)
     # A linked worktree divides its state between `common` and `gitdir`.  The
     # sterile directory deliberately has no such division, so carry both in the
@@ -1107,20 +1107,20 @@ def nested_repository_paths(subject: Path) -> list:
             continue
         entry = dot_git_name(here, list(directories) + list(files))
         if entry in directories:
-            directories.remove(entry)
+            directories[:] = [name for name in directories if name != entry]
         if entry in files:
-            files.remove(entry)
+            files[:] = [name for name in files if name != entry]
         if relative != Path(".") and entry is not None:
             found.append(relative)
     return found
 
 
-def _build_view(subject: Path, scratch: Path) -> Path:
+def _build_view(subject: Path, scratch: Path, scope: OwnedTempScope | None = None) -> Path:
     """A working tree in which no `.git` is one the subject wrote."""
     subject = Path(subject).resolve()
     view = scratch / "view"
     if view.exists():
-        shutil.rmtree(view)
+        raise IntegrityError("sterile view already exists inside scratch scope", path=str(view))
     view.mkdir(parents=True)
     nested: list = []
     for root, directories, files in os.walk(subject, followlinks=False,
@@ -1138,9 +1138,9 @@ def _build_view(subject: Path, scratch: Path) -> Path:
         # here rather than copied and then collided with.
         entry = dot_git_name(here, list(directories) + list(files))
         if entry in directories:
-            directories.remove(entry)
+            directories[:] = [name for name in directories if name != entry]
         if entry in files:
-            files.remove(entry)
+            files[:] = [name for name in files if name != entry]
         if relative != Path(".") and entry is not None:
             nested.append(relative)
         for name in list(directories):
@@ -1148,10 +1148,12 @@ def _build_view(subject: Path, scratch: Path) -> Path:
             if source.is_symlink():
                 # A directory symlink is a symlink. Materialising it as a real
                 # directory made the view lie about the tree it stands for.
-                directories.remove(name)
+                directories[:] = [entry for entry in directories if entry != name]
                 destination = view / relative / name
                 if not os.path.lexists(destination):
                     os.symlink(os.readlink(source), destination)
+                    if scope is not None:
+                        scope.register_symlink(destination)
         for name in files:
             source, destination = here / name, view / relative / name
             if os.path.lexists(destination):
@@ -1169,6 +1171,8 @@ def _build_view(subject: Path, scratch: Path) -> Path:
                 # IS, before attempting anything, is the same order the `.git` name
                 # check uses above, and for the same reason.
                 os.symlink(os.readlink(source), destination)
+                if scope is not None:
+                    scope.register_symlink(destination)
                 continue
             # A hard link changes the source file's ctime.  In a tree that also
             # contains a nested repository, that makes a later Git read re-stat
@@ -1195,7 +1199,10 @@ def _build_view(subject: Path, scratch: Path) -> Path:
                 repository=str(subject), nested=str(relative),
                 because=f"{type(exc).__name__}: {exc}",
             ) from exc
-        os.symlink(inner, view / relative / ".git")
+        dot_git = view / relative / ".git"
+        os.symlink(inner, dot_git)
+        if scope is not None:
+            scope.register_symlink(dot_git)
         built.add(inner.resolve())
     _every_git_in_the_view_is_ours(view, built)
     return view
@@ -1236,7 +1243,7 @@ def _every_git_in_the_view_is_ours(view: Path, built: set) -> None:
                     built=", ".join(sorted(str(one) for one in built)) or "nothing",
                 )
             if name in directories:
-                directories.remove(name)
+                directories[:] = [entry for entry in directories if entry != name]
 
 
 @dataclass
@@ -1249,9 +1256,13 @@ class SterileRead:
     cwd: Path
     environment: dict = field(default_factory=dict)
     head: str | None = None
+    scope: OwnedTempScope | None = None
 
     def discard(self) -> None:
-        shutil.rmtree(self.scratch, ignore_errors=True)
+        # A refusal to remove the scratch never fails a read that has already
+        # answered: it is recorded in the ledger and the residue is left in place.
+        if self.scope is not None:
+            self.scope.close_leaving_residue()
 
 
 def _environment(scratch: Path, gitdir: Path, worktree: Path | None, cwd: Path, overlay: dict | None,
@@ -1333,7 +1344,12 @@ def build(repository, *, needs_working_tree: bool = True, overlay: dict | None =
     which is the cheap path: no working tree is constructed and none is offered.
     """
     subject = Path(repository).resolve()
-    scratch = Path(tempfile.mkdtemp(prefix="rp-sterile-"))
+    try:
+        scope = OwnedTempScope(prefix="rp-sterile-")
+    except TempScopeRefused as exc:
+        raise GitRefusal("the sterile construction has no declared owned temporary scope",
+                         repository=str(subject), reason=str(exc)) from exc
+    scratch = scope.path
     try:
         gitdir, head, reproducible = build_git_directory(
             subject, scratch / "sterile.git",
@@ -1348,7 +1364,8 @@ def build(repository, *, needs_working_tree: bool = True, overlay: dict | None =
             # the working tree. Where there is none to find, the subject's own
             # tree is used and the view costs nothing.
             if nested_repository_paths(source_worktree):
-                worktree = _build_view(source_worktree, scratch)
+                worktree = _build_view(source_worktree, scratch, scope=scope)
+                scope.seal_copied_tree(worktree)
                 cwd = worktree
                 constructed_view = True
             else:
@@ -1371,12 +1388,12 @@ def build(repository, *, needs_working_tree: bool = True, overlay: dict | None =
             _refresh_constructed_index(subject, gitdir, environment, cwd, timeout)
         _confirm_head(subject, gitdir, environment, cwd, head, reproducible, timeout)
         return SterileRead(scratch=scratch, gitdir=gitdir, worktree=worktree, cwd=cwd,
-                           environment=environment, head=head)
+                           environment=environment, head=head, scope=scope)
     except (GitRefusal, IntegrityError):
-        shutil.rmtree(scratch, ignore_errors=True)
+        scope.close_leaving_residue()
         raise
     except (KeyboardInterrupt, SystemExit):
-        shutil.rmtree(scratch, ignore_errors=True)
+        scope.close_leaving_residue()
         raise
     except BaseException as exc:
         # EVERY WAY THIS CONSTRUCTION CAN FAIL IS A REFUSAL, NOT A TRACEBACK.
@@ -1390,11 +1407,12 @@ def build(repository, *, needs_working_tree: bool = True, overlay: dict | None =
         # ordinary directory named `.Git` on a case-insensitive volume raised
         # `FileExistsError` out of the view builder. Repairing spellings does not
         # converge, so the CLASS is closed here instead.
-        shutil.rmtree(scratch, ignore_errors=True)
+        close_error = scope.close_leaving_residue()
         raise GitRefusal(
             "the sterile construction could not be completed, so this read is refused rather "
             "than performed against configuration the subject wrote",
             repository=str(subject), because=f"{type(exc).__name__}: {exc}",
+            cleanup=None if close_error is None else str(close_error),
         ) from exc
 
 

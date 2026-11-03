@@ -158,6 +158,7 @@ Derived from the tracked tree, not maintained by hand
     │   ├── capacity_record.py     the one writer of CAPACITY.json; a reading in, per-element quarantine out
     │   ├── machine_admission.py    admits local work by observed machine capacity; no queue, no daemon
     │   ├── artifact_lifecycle.py   report-only inventory of generated artifacts; deletes nothing
+    │   ├── temp_scope.py           owned temporary scopes, a ledger, verified descriptor-relative removal
     │   ├── history_anchor.py       whether anything still keeps a cited commit reachable
     │   ├── task_output.py          bounded durable output, and the four answers before a retry
     │   ├── instrument.py           what a checker must say about itself to be believed

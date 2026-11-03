@@ -1,0 +1,674 @@
+"""Owned, same-run temporary scopes with a durable append-only removal ledger.
+
+Protected names are specific markers: ``.git``, ``.rp-evidence``,
+``.rp-checkpoint``, ``.rp-backup``, the ledger basename, ``CHECKPOINT*.md``,
+``AUTHORIZATION.json`` and ``*.patch``. Generic words such as ``backup`` and
+``checkpoint`` are ordinary directory names. Only an entry that is a symlink
+this scope registered, with the registered identity and target, is exempt from
+the ``.git`` marker; a real ``.git`` directory or file is always refused.
+
+A scope may seal a subtree it has just filled with copies
+(``seal_copied_tree``). Sealing records the ``(dev, ino, type)`` of every entry
+in the subtree, through directory file descriptors. Only an entry that still
+has its sealed identity is exempt from the name markers other than ``.git``,
+because a copy of a subject's tree legitimately holds files with those names.
+An entry that was moved or created in the subtree after the seal is not
+sealed, so the markers apply to it. The link-count, device, owner,
+special-file and symlink checks apply to sealed entries as to every other
+entry, and no entry may be the live ledger, the ledger's directory or the root.
+
+Removal never uses a path string below the root and never calls
+``shutil.rmtree``. The root and the scope are opened with
+``O_DIRECTORY|O_NOFOLLOW`` and checked by ``fstat``. The scope is walked
+through directory descriptors only, building an inventory of
+``{relpath: (dev, ino, type)}``. After the intent record is durable, entries
+are removed in post-order through the same descriptors, and each entry is
+re-checked against the inventory immediately before ``unlink``/``rmdir`` with
+``dir_fd``. Any mismatch stops the removal with a ``partial`` record; an entry
+that is not in the inventory is never removed, and ``rmdir`` cannot remove a
+directory that has gained one.
+
+RESIDUALS the founder must accept. Each assumes another process of the same
+uid acting inside the scope while it is open or being closed. Removal follows
+the verified directories by descriptor. If another process moves the verified
+scope, or a verified sub-directory after the walk has entered it, out of the
+root, the verified entries are removed at their new location, and the close is
+then recorded as ``partial``. Only entries matching the inventory's
+``(dev, ino, type)`` are removed, and residual 1 applies there too.
+
+1. Single-name swap. Between the final ``stat`` of one name and the ``unlink``
+   or ``rmdir`` of that name, that name can be swapped. POSIX has no
+   compare-and-unlink, so this cannot be closed. The effect is bounded to that
+   one name: any non-directory entry (regular file, symlink, FIFO, socket) may
+   be unlinked (a symlink is never followed), and a directory is removed only
+   if it is empty. A regular file is pinned by descriptor first. When the
+   removed file's verified object is found to survive under the owned root, the
+   ledger records ``remove-with-residual`` naming the path. That detection is
+   best effort: it does not see a displaced original that went outside the
+   root, and it does not cover symlinks or directories. It can also fire
+   conservatively, when the verified file gained another link under the root.
+   ``unchecked_files > 0`` in the ledger means a residual cannot be ruled out
+   for those files; it also counts descriptor-path (``F_GETPATH``) failures. A
+   pin that fails with an error proving a swap (ELOOP, ENXIO, EOPNOTSUPP,
+   ENOENT) stops the close with ``partial``; only other failures, such as
+   EACCES, are counted as unchecked.
+2. Pre-seal window. Anything that another process moves into the copied view
+   while the view is being built, before ``seal_copied_tree`` runs, is sealed
+   with the copies, is exempt from the name markers, and is removed.
+3. Content before verification. Plain content that another process places in
+   the live private scope before the verification walk is inventoried and
+   removed. Only the protected markers, the ledger and non-regular or linked
+   entries are refused.
+4. Git's own unlinks. Git removes its own lock and temporary files inside the
+   scratch and inside repositories. That is outside the control of this
+   module.
+
+The ledger holds counts and a digest of the inventory. The full path list is
+written to a per-scope inventory file beside the ledger, and only when a
+removal is refused or interrupted.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import logging
+import os
+import stat
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # not every platform has it
+    _fcntl = None
+
+from errors import HxError
+
+MARKER = ".rp-temp-scope.json"
+PROTECTED_NAMES = frozenset({".git", ".rp-evidence", ".rp-checkpoint", ".rp-backup"})
+SWAP_ERRNOS = frozenset(getattr(errno, name) for name in ("ELOOP", "ENXIO", "EOPNOTSUPP", "ENOENT")
+                        if hasattr(errno, name))
+DIRECTORY_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                   | getattr(os, "O_CLOEXEC", 0))
+log = logging.getLogger(__name__)
+
+
+class TempScopeRefused(RuntimeError):
+    """Scope creation or cleanup could not prove all required conditions."""
+
+
+class WrittenScopeNotClosed(HxError):
+    """The data was written, but its temporary scope could not be closed or recorded."""
+
+    code = "HX_WRITTEN_SCOPE_NOT_CLOSED"
+
+
+def _remove_entry(name, dir_fd, is_dir):
+    """The one deletion; tests replace this hook. ``name`` is relative to ``dir_fd``."""
+    if is_dir:
+        os.rmdir(name, dir_fd=dir_fd)
+    else:
+        os.unlink(name, dir_fd=dir_fd)
+
+
+def _fd_removal_supported():
+    """True when the platform offers every descriptor-relative call removal needs."""
+    named = lambda group: {function.__name__ for function in group}
+    return ({"unlink", "rmdir", "stat", "open", "readlink"} <= named(os.supports_dir_fd)
+            and "scandir" in named(os.supports_fd) and "stat" in named(os.supports_follow_symlinks))
+
+
+def _fd_location(descriptor):
+    """The path the kernel reports for an open descriptor, or None when it has none."""
+    getpath = getattr(_fcntl, "F_GETPATH", None) if _fcntl is not None else None
+    try:
+        if getpath is not None:
+            return os.path.realpath(os.fsdecode(_fcntl.fcntl(descriptor, getpath, b"\0" * 1024)).rstrip("\0"))
+        return os.path.realpath(os.readlink(f"/proc/self/fd/{descriptor}"))
+    except OSError:
+        return None
+
+
+def _kind(mode):
+    return ("symlink" if stat.S_ISLNK(mode) else "directory" if stat.S_ISDIR(mode)
+            else "file" if stat.S_ISREG(mode) else "special")
+
+
+def _root_path(root):
+    value = root if root is not None else os.environ.get("RP_TEMP_ROOT")
+    if not value:
+        raise TempScopeRefused("no temporary root was declared")
+    path = Path(value)
+    if not path.is_absolute():
+        raise TempScopeRefused("temporary root path must be absolute")
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise TempScopeRefused(f"temporary root cannot be inspected: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise TempScopeRefused("temporary root must be a real directory, not a symlink")
+    if info.st_uid != os.getuid():
+        raise TempScopeRefused("temporary root is not owned by the current uid")
+    if info.st_mode & 0o022:
+        raise TempScopeRefused("temporary root is group- or world-writable")
+    return path, (info.st_dev, info.st_ino)
+
+
+def _sync(fd):
+    full = getattr(_fcntl, "F_FULLFSYNC", None) if _fcntl is not None else None
+    if full is not None:
+        try:
+            _fcntl.fcntl(fd, full)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def _append(ledger: Path, record: dict) -> None:
+    line = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    existed = ledger.exists()
+    fd = os.open(ledger, flags, 0o600)
+    try:
+        if os.write(fd, line) != len(line):
+            raise OSError("short append to temporary ledger")
+        _sync(fd)
+    finally:
+        os.close(fd)
+    if not existed:
+        directory = os.open(ledger.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            _sync(directory)
+        finally:
+            os.close(directory)
+
+
+class OwnedTempScope:
+    """A verified temporary scope; ``close`` records intent before fd-relative removal."""
+
+    def __init__(self, root=None, ledger=None, *, prefix="rp-temp-"):
+        ledger_value = ledger if ledger is not None else os.environ.get("RP_TEMP_LEDGER")
+        try:
+            self.root, self.root_identity = _root_path(root)
+        except TempScopeRefused as exc:
+            if ledger_value and Path(ledger_value).is_absolute():
+                try:
+                    _append(Path(ledger_value), {"event": "refused", "time": time.time(),
+                                                 "outcome": "scope-not-created", "reason": str(exc)})
+                except OSError:
+                    log.exception("could not record temporary scope refusal")
+            raise
+        if not ledger_value:
+            raise TempScopeRefused("no temporary ledger was declared")
+        self.ledger = Path(ledger_value)
+        if not self.ledger.is_absolute():
+            raise TempScopeRefused("temporary ledger path must be absolute")
+        self.pid = os.getpid()
+        self.run_id = str(uuid.uuid4())
+        self.created_at = time.time()
+        self.path = Path(tempfile.mkdtemp(dir=self.root, prefix=prefix))
+        self.identity = self._identity(self.path)
+        self.closed = False
+        self.ledger_identity = None
+        self._registered_symlinks = {}
+        self._sealed = {}
+        self._rows = []
+        self._rows_complete = False
+        self._inventory_file = None
+        self._residuals = []
+        self._unchecked = 0
+        self._root_location = None
+        marker = {"dev": self.identity[0], "ino": self.identity[1], "pid": self.pid,
+                  "run_id": self.run_id, "created_at": self.created_at}
+        try:
+            (self.path / MARKER).write_text(json.dumps(marker, sort_keys=True), encoding="utf-8")
+            self._event("create", path=str(self.path), pid=self.pid, run_id=self.run_id,
+                        dev=self.identity[0], ino=self.identity[1], created_at=self.created_at)
+            ledger_info = os.stat(self.ledger)
+            self.ledger_identity = (ledger_info.st_dev, ledger_info.st_ino)
+        except BaseException as exc:
+            try:
+                self._event("partial", path=str(self.path), outcome="creation-incomplete",
+                            reason=f"{type(exc).__name__}: {exc}")
+            except OSError:
+                log.exception("temporary scope creation left an unrecorded orphan: %s", self.path)
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise TempScopeRefused(f"temporary scope creation failed; inspect {self.path}: {exc}") from exc
+
+    @staticmethod
+    def _identity(path):
+        info = path.lstat()
+        return info.st_dev, info.st_ino
+
+    def _event(self, event, **data):
+        _append(self.ledger, {"event": event, "time": time.time(), **data})
+
+    def record_event(self, event, **data):
+        """Append a caller-specific lifecycle event to this scope's ledger."""
+        self._event(event, path=str(self.path), pid=self.pid, run_id=self.run_id, **data)
+
+    def _scope_parts(self, path, what):
+        """The scope-relative parts of ``path``, lexically, with no ``..``."""
+        path = Path(path)
+        absolute = path if path.is_absolute() else self.path / path
+        if ".." in absolute.parts:
+            raise TempScopeRefused(f"only an entry inside this scope can be registered as {what}")
+        try:
+            parts = absolute.relative_to(self.path).parts
+        except ValueError as exc:
+            raise TempScopeRefused(f"only an entry inside this scope can be registered as {what}") from exc
+        if not parts:
+            raise TempScopeRefused(f"the scope itself cannot be registered as {what}")
+        return parts
+
+    def _locate(self, path, what):
+        """The scope-relative path of an existing entry, reached without a link or a ``..``."""
+        parts = self._scope_parts(path, what)
+        try:
+            if self._identity(self.path) != self.identity:
+                raise TempScopeRefused("scope path identity changed")
+            current = self.path
+            for index, part in enumerate(parts):
+                current = current / part
+                info = current.lstat()
+                if index < len(parts) - 1 and stat.S_ISLNK(info.st_mode):
+                    raise TempScopeRefused(f"registration path passes through a symlink: {part}")
+        except OSError as exc:
+            raise TempScopeRefused(f"only an existing entry inside this scope can be registered as {what}") from exc
+        return Path(*parts), info
+
+    def register_symlink(self, path):
+        """Register a symlink created by this scope so close may unlink it safely."""
+        relative, info = self._locate(path, "a symlink")
+        if not stat.S_ISLNK(info.st_mode):
+            raise TempScopeRefused("only an existing symlink inside this scope can be registered")
+        target = os.readlink(self.path / relative)
+        self._registered_symlinks[str(relative)] = (info.st_dev, info.st_ino, target)
+        self._event("symlink-registered", path=str(self.path), pid=self.pid, run_id=self.run_id,
+                    link=str(relative), target=target,
+                    dev=info.st_dev, ino=info.st_ino)
+
+    def _open_scope(self):
+        """Open the root and the scope by descriptor and check what each one is."""
+        root_fd = scope_fd = None
+        try:
+            root_fd = os.open(self.root, DIRECTORY_FLAGS)
+            root = os.fstat(root_fd)
+            if ((root.st_dev, root.st_ino) != self.root_identity or not stat.S_ISDIR(root.st_mode)):
+                raise TempScopeRefused("declared root identity changed")
+            if root.st_uid != os.getuid() or root.st_mode & 0o022:
+                raise TempScopeRefused("declared root owner or mode changed")
+            scope_fd = os.open(self.path.name, DIRECTORY_FLAGS, dir_fd=root_fd)
+            scope = os.fstat(scope_fd)
+            if (scope.st_dev, scope.st_ino) != self.identity or not stat.S_ISDIR(scope.st_mode):
+                raise TempScopeRefused("scope path identity changed")
+            if scope.st_uid != os.getuid():
+                raise TempScopeRefused("scope is not owned by the current uid")
+            return root_fd, scope_fd
+        except BaseException:
+            for descriptor in (scope_fd, root_fd):
+                if descriptor is not None:
+                    os.close(descriptor)
+            raise
+
+    def _read_marker(self, scope_fd):
+        if not stat.S_ISREG(os.stat(MARKER, dir_fd=scope_fd, follow_symlinks=False).st_mode):
+            raise TempScopeRefused("scope marker is not a regular file")
+        descriptor = os.open(MARKER, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=scope_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise TempScopeRefused("scope marker is not a regular file")
+            with os.fdopen(descriptor, encoding="utf-8", closefd=False) as handle:
+                return json.loads(handle.read())
+        finally:
+            os.close(descriptor)
+
+    def _scan(self, directory_fd, prefix, visit, children=None):
+        """Walk below a directory descriptor; every name is reached relative to its parent's descriptor."""
+        try:
+            names = sorted(entry.name for entry in os.scandir(directory_fd))
+        except OSError as exc:
+            raise TempScopeRefused(f"scope walk could not inspect {prefix or 'the scope'}: {exc}") from exc
+        if children is not None:
+            children[prefix] = names
+        for name in names:
+            relative = f"{prefix}/{name}" if prefix else name
+            try:
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise TempScopeRefused(f"scope walk could not inspect {relative}: {exc}") from exc
+            visit(relative, name, info, directory_fd)
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    child = os.open(name, DIRECTORY_FLAGS, dir_fd=directory_fd)
+                except OSError as exc:
+                    raise TempScopeRefused(f"scope walk could not open {relative}: {exc}") from exc
+                try:
+                    opened = os.fstat(child)
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise TempScopeRefused(f"directory changed while it was opened: {relative}")
+                    self._scan(child, relative, visit, children)
+                finally:
+                    os.close(child)
+
+    def seal_copied_tree(self, path):
+        """Record the identity of every entry in a subtree this scope has just filled with copies."""
+        parts = self._scope_parts(path, "a copied tree")
+        root_fd, scope_fd = self._open_scope()
+        descriptors = [root_fd, scope_fd]
+        sealed = {}
+        try:
+            current, name = scope_fd, ""
+            for part in parts:
+                name = f"{name}/{part}" if name else part
+                try:
+                    current = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
+                except OSError as exc:
+                    raise TempScopeRefused(f"copied tree cannot be opened: {name}: {exc}") from exc
+                descriptors.append(current)
+            info = os.fstat(current)
+            if info.st_dev != self.identity[0]:
+                raise TempScopeRefused("copied tree root is on a different filesystem")
+            sealed[name] = (info.st_dev, info.st_ino, "directory")
+
+            def record(relative, entry_name, entry, directory_fd):
+                sealed[relative] = (entry.st_dev, entry.st_ino, _kind(entry.st_mode))
+
+            self._scan(current, name, record)
+        finally:
+            for descriptor in reversed(descriptors):
+                os.close(descriptor)
+        self._sealed.update(sealed)
+        digest = hashlib.sha256(json.dumps(sorted(sealed.items()), separators=(",", ":")).encode()).hexdigest()
+        self._event("tree-sealed", path=str(self.path), pid=self.pid, run_id=self.run_id,
+                    tree=name, entries=len(sealed), digest=digest)
+
+    def _verify(self, scope_fd):
+        self._rows, self._rows_complete = [], False
+        marker = self._read_marker(scope_fd)
+        if (marker.get("pid"), marker.get("run_id"), marker.get("dev"), marker.get("ino")) != (
+                self.pid, self.run_id, *self.identity):
+            raise TempScopeRefused("scope marker does not match this run")
+        if os.getpid() != self.pid:
+            raise TempScopeRefused("cleanup is running in a different pid")
+        try:
+            ledger_now = os.stat(self.ledger)
+            ledger_directory = os.stat(self.ledger.parent)
+        except OSError as exc:
+            raise TempScopeRefused(f"the ledger cannot be inspected: {exc}") from exc
+        if self.ledger_identity is None or (ledger_now.st_dev, ledger_now.st_ino) != self.ledger_identity:
+            raise TempScopeRefused("the ledger identity changed")
+        unremovable = {self.ledger_identity, self.root_identity,
+                       (ledger_directory.st_dev, ledger_directory.st_ino)}
+        marker_names = {one.casefold() for one in PROTECTED_NAMES} | {self.ledger.name.casefold()}
+        totals = {"files": 0, "bytes": 0}
+        identities = {}
+
+        def check(relative, name, info, directory_fd):
+            folded = name.casefold()
+            kind = _kind(info.st_mode)
+            identity = (info.st_dev, info.st_ino)
+            if identity in unremovable:
+                raise TempScopeRefused(f"entry is the live ledger, its directory or the root: {name}")
+            registered = self._registered_symlinks.get(relative)
+            sealed = self._sealed.get(relative) == (*identity, kind)
+            if folded == ".git":
+                if not (kind == "symlink"
+                        and registered == (*identity, os.readlink(name, dir_fd=directory_fd))):
+                    raise TempScopeRefused(f"protected marker found: {name}")
+            elif not sealed and (
+                    folded in marker_names or folded == "authorization.json"
+                    or (folded.startswith("checkpoint") and folded.endswith(".md"))
+                    or folded.endswith(".patch")):
+                raise TempScopeRefused(f"protected marker found: {name}")
+            if info.st_uid != os.getuid():
+                raise TempScopeRefused(f"entry has foreign owner: {name}")
+            if info.st_dev != self.identity[0]:
+                raise TempScopeRefused(f"entry is on a different filesystem: {name}")
+            if kind == "symlink":
+                if not registered or registered != (*identity, os.readlink(name, dir_fd=directory_fd)):
+                    raise TempScopeRefused(f"unregistered symlink found: {name}")
+            elif kind == "file":
+                if info.st_nlink > 1:
+                    raise TempScopeRefused(f"hard-linked file found: {name}")
+                totals["files"] += 1
+                totals["bytes"] += info.st_size
+            elif kind != "directory":
+                raise TempScopeRefused(f"special file found: {name}")
+            identities[relative] = (*identity, kind)
+            self._rows.append({"path": relative, "bytes": info.st_size if kind == "file" else 0, "type": kind})
+
+        children = {}
+        self._scan(scope_fd, "", check, children)
+        self._rows_complete = True
+        self._rows.sort(key=lambda row: row["path"])
+        digest = hashlib.sha256(json.dumps(self._rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        summary = {"files": totals["files"], "bytes": totals["bytes"], "entries": len(self._rows), "digest": digest}
+        return summary, identities, children
+
+    def _purge(self, root_fd, scope_fd, identities, children):
+        """Remove the verified inventory in post-order, re-checking each entry just before it goes."""
+        self._purge_directory(scope_fd, "", identities, children)
+        named = os.stat(self.path.name, dir_fd=root_fd, follow_symlinks=False)
+        held = os.fstat(scope_fd)
+        if ((named.st_dev, named.st_ino) != self.identity or (held.st_dev, held.st_ino) != self.identity
+                or not stat.S_ISDIR(named.st_mode)):
+            raise TempScopeRefused("the scope name no longer refers to the verified directory")
+        _remove_entry(self.path.name, root_fd, True)
+
+    def _purge_directory(self, directory_fd, prefix, identities, children):
+        names = list(children[prefix])
+        if not prefix and MARKER in names:
+            names.remove(MARKER)
+            names.append(MARKER)
+        for name in names:
+            relative = f"{prefix}/{name}" if prefix else name
+            expected = identities[relative]
+            is_directory = expected[2] == "directory"
+            self._expect(name, directory_fd, expected, relative)
+            held = None
+            if is_directory:
+                child = os.open(name, DIRECTORY_FLAGS, dir_fd=directory_fd)
+                try:
+                    opened = os.fstat(child)
+                    if (opened.st_dev, opened.st_ino) != expected[:2]:
+                        raise TempScopeRefused(f"directory changed after verification: {relative}")
+                    self._purge_directory(child, relative, identities, children)
+                finally:
+                    os.close(child)
+                self._expect(name, directory_fd, expected, relative)
+            elif expected[2] == "file":
+                held = self._hold_file(name, directory_fd, expected, relative)
+            try:
+                _remove_entry(name, directory_fd, is_directory)
+                if held is not None:
+                    self._check_survivor(held, relative)
+            finally:
+                if held is not None:
+                    os.close(held)
+
+    def _hold_file(self, name, directory_fd, expected, relative):
+        """Pin the verified file by descriptor, so its fate can be read after the removal."""
+        try:
+            held = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                           | getattr(os, "O_CLOEXEC", 0), dir_fd=directory_fd)
+        except OSError as exc:
+            if exc.errno in SWAP_ERRNOS:
+                raise TempScopeRefused(f"entry was replaced before it could be pinned: {relative}") from exc
+            self._unchecked += 1
+            return None
+        info = os.fstat(held)
+        if (info.st_dev, info.st_ino) != expected[:2]:
+            os.close(held)
+            raise TempScopeRefused(f"entry changed after verification: {relative}")
+        return held
+
+    def _check_survivor(self, held, relative):
+        """A removed file with links left that sits under the owned root was not the one removed."""
+        if os.fstat(held).st_nlink == 0:
+            return
+        where = _fd_location(held)
+        if where is None or self._root_location is None:
+            self._unchecked += 1
+            return
+        if where == self._root_location or where.startswith(self._root_location + os.sep):
+            self._residuals.append({"path": str(self.path / relative), "now_at": where})
+
+    @staticmethod
+    def _expect(name, directory_fd, expected, relative):
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino, _kind(info.st_mode)) != expected:
+            raise TempScopeRefused(f"entry changed after verification: {relative}")
+
+    def _save_inventory(self):
+        """Write the full path list beside the ledger; only a refusal or interruption needs it."""
+        if self._inventory_file is not None or not self._rows:
+            return self._inventory_file
+        target = self.ledger.with_name(f"{self.ledger.name}.inventory-{self.run_id}.json")
+        body = json.dumps({"run_id": self.run_id, "path": str(self.path),
+                           "complete": self._rows_complete, "entries": self._rows},
+                          sort_keys=True).encode()
+        try:
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.write(descriptor, body)
+                _sync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            log.exception("could not write the temporary scope inventory file")
+            return None
+        self._inventory_file = str(target)
+        return self._inventory_file
+
+    def _record_failure(self, event, outcome, reason):
+        extra = {}
+        saved = self._save_inventory()
+        if saved:
+            extra["inventory_file"] = saved
+        self._event(event, path=str(self.path), pid=self.pid, run_id=self.run_id,
+                    outcome=outcome, reason=reason, **extra)
+
+    def close(self, *, keep=False):
+        if self.closed:
+            return
+        if keep:
+            try:
+                self._event("kept", path=str(self.path), pid=self.pid, run_id=self.run_id)
+            except OSError as exc:
+                self.closed = True
+                raise TempScopeRefused(f"could not record kept scope: {exc}") from exc
+            self.closed = True
+            return
+        intent = False
+        failure_recorded = False
+        descriptors = []
+        try:
+            if not _fd_removal_supported():
+                raise TempScopeRefused("this platform lacks descriptor-relative removal")
+            root_fd, scope_fd = self._open_scope()
+            descriptors = [scope_fd, root_fd]
+            self._residuals, self._unchecked = [], 0
+            self._root_location = _fd_location(root_fd)
+            inventory, identities, children = self._verify(scope_fd)
+            self._event("removing", path=str(self.path), pid=self.pid, run_id=self.run_id,
+                        inventory=inventory)
+            intent = True
+            self._purge(root_fd, scope_fd, identities, children)
+            try:
+                if self._residuals:
+                    self._event("remove-with-residual", path=str(self.path), pid=self.pid,
+                                run_id=self.run_id, files=inventory["files"], bytes=inventory["bytes"],
+                                inventory=inventory, outcome="removed-with-residual",
+                                residual=self._residuals, unchecked_files=self._unchecked)
+                else:
+                    self._event("remove", path=str(self.path), pid=self.pid, run_id=self.run_id,
+                                files=inventory["files"], bytes=inventory["bytes"], inventory=inventory,
+                                outcome="removed", unchecked_files=self._unchecked)
+            except OSError as exc:
+                failure_recorded = True
+                try:
+                    self._event("removed-unrecorded", path=str(self.path), pid=self.pid,
+                                run_id=self.run_id, outcome="removed-unrecorded", inventory=inventory)
+                except OSError:
+                    log.exception("the scope was removed but its removal could not be recorded: %s", self.path)
+                raise TempScopeRefused(
+                    f"removed-unrecorded: the scope was removed but the removal could not be recorded: {exc}"
+                ) from exc
+        except TempScopeRefused as exc:
+            if not failure_recorded:
+                try:
+                    self._record_failure("partial" if intent else "refused",
+                                         "partial-removal" if intent else "left-for-HITL", str(exc))
+                except OSError:
+                    log.exception("could not record temporary scope refusal")
+            raise
+        except KeyboardInterrupt:
+            try:
+                self._record_failure("partial" if intent else "refused", "interrupted",
+                                     "KeyboardInterrupt during close")
+            except OSError:
+                log.exception("could not record interrupted temporary scope close")
+            try:
+                self._event("closing", path=str(self.path), pid=self.pid, run_id=self.run_id,
+                            outcome="interrupted")
+            except OSError:
+                log.exception("could not record interrupted temporary scope close")
+            raise
+        except Exception as exc:
+            try:
+                self._record_failure("partial" if intent else "refused",
+                                     "partial-removal" if intent else "left-for-HITL",
+                                     f"{type(exc).__name__}: {exc}")
+            except OSError:
+                log.exception("could not record temporary scope close failure")
+            raise TempScopeRefused(f"temporary scope close failed: {exc}") from exc
+        finally:
+            for descriptor in descriptors:
+                os.close(descriptor)
+            self.closed = True
+
+    def close_leaving_residue(self):
+        """Close; a refusal stays recorded and its residue stays, and does not fail the caller.
+
+        Returns the refusal, or None when the scope was removed.
+        """
+        try:
+            self.close()
+        except TempScopeRefused as exc:
+            log.warning("temporary scope left for review: %s: %s", self.path, exc)
+            return exc
+        return None
+
+    def close_interrupted(self, **data):
+        """Record an interrupted writer and keep the scope; never raises on a ledger failure."""
+        try:
+            self.record_event("closing", outcome="interrupted", **data)
+        except OSError:
+            log.exception("could not record interrupted temporary scope")
+        try:
+            self.close(keep=True)
+        except TempScopeRefused:
+            log.exception("could not record kept temporary scope")
+
+    def close_after_write(self, written):
+        """Close after the caller's data was published; a close failure says so."""
+        try:
+            self.close()
+        except TempScopeRefused as exc:
+            raise WrittenScopeNotClosed(
+                f"{written} was written, but its temporary scope could not be closed or recorded",
+                scope=str(self.path), reason=str(exc)) from exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False

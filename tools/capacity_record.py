@@ -52,6 +52,7 @@ import capacity
 import provider_manifest
 import resource_observation
 from errors import IntegrityError
+from temp_scope import OwnedTempScope, TempScopeRefused
 
 __all__ = [
     "SCHEMA",
@@ -279,16 +280,32 @@ def write(
 ) -> dict:
     """Write the record atomically, and return the document written.
 
-    The swap is `os.replace` of a temporary file in the destination's own
-    directory, so a reader never sees half a document and a failed write
-    leaves the previous record intact.
+    The swap is `os.replace` of a temporary file, so a reader never sees half
+    a document and a failed write leaves the previous record intact. The
+    temporary file is made in an owned temporary scope when that scope shares
+    the destination's filesystem, and in the destination's own directory
+    otherwise; a failed write never removes it, and the ledger records it as
+    `kept-after-failure`.
     """
     document = _document(pools=pools, reserve=reserve, written_by=written_by, now=now)
     destination = Path(path)
     try:
-        descriptor, temporary = tempfile.mkstemp(
-            dir=str(destination.parent), prefix=destination.name + ".", suffix=".tmp")
+        scope = OwnedTempScope(prefix="rp-capacity-record-")
+    except TempScopeRefused as exc:
+        raise IntegrityError("capacity write has no declared owned temporary scope", reason=str(exc)) from exc
+    try:
+        same_filesystem = os.stat(scope.path).st_dev == os.stat(destination.parent).st_dev
     except OSError as exc:
+        scope.close()
+        raise IntegrityError(
+            "the capacity record could not be written",
+            path=str(destination), error=type(exc).__name__) from exc
+    temp_dir = scope.path if same_filesystem else destination.parent
+    try:
+        descriptor, temporary = tempfile.mkstemp(
+            dir=str(temp_dir), prefix=destination.name + ".", suffix=".tmp")
+    except OSError as exc:
+        scope.close()
         raise IntegrityError(
             "the capacity record could not be written",
             path=str(destination), error=type(exc).__name__) from exc
@@ -297,13 +314,16 @@ def write(
             handle.write(json.dumps(document, indent=2) + "\n")
         os.replace(temporary, destination)
     except OSError as exc:
-        try:
-            os.unlink(temporary)  # a failed write leaves no residue beside the record
-        except OSError:
-            pass
+        scope.record_event("kept-after-failure", temp_path=temporary,
+                           location="owned-scope" if same_filesystem else "destination-directory")
+        scope.close(keep=same_filesystem)
         raise IntegrityError(
             "the capacity record could not be written",
             path=str(destination), error=type(exc).__name__) from exc
+    except KeyboardInterrupt:
+        scope.close_interrupted(temp_path=temporary)
+        raise
+    scope.close_after_write("the capacity record")
     return document
 
 

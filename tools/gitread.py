@@ -21,7 +21,6 @@ import math
 import os
 import shutil
 import subprocess
-import tempfile
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +28,7 @@ from pathlib import Path
 import confine
 import instrument
 import sterile
+from temp_scope import OwnedTempScope, TempScopeRefused
 from submodule_no_child import UnsupportedFrozenForm, compose, has_gitlinks
 from errors import GitRefusal, IntegrityError
 from instrument import BlastRadius
@@ -752,7 +752,7 @@ def _run(
     # other repository the subject's own tree is used and no copy is made.
     # `sterile.build` decides from the tree, and refuses — rather than answering —
     # when it cannot reproduce the subject.
-    temporary: tempfile.TemporaryDirectory[str] | None = None
+    temporary: OwnedTempScope | None = None
     barrier: Path | None = None
     trace: Path | None = None
     build_overlay = env_overlay
@@ -761,31 +761,43 @@ def _run(
         # Trace2 is part of the constructed environment's overlay, rather than
         # an ambient variable we add after construction.  An outside caller may
         # supply the destination, but cannot put it in either subject-owned root.
-        temporary = tempfile.TemporaryDirectory(prefix="rp-gitread-barrier-")
-        barrier = Path(temporary.name)
-        trace_directory = barrier / "trace"
-        trace_directory.mkdir()
-        build_overlay = dict(env_overlay or {})
-        requested = build_overlay.get("GIT_TRACE2_EVENT")
-        trace = Path(requested).resolve() if requested else trace_directory / "git.trace2.json"
-        location = sterile.where_is(subject)
-        gitdir = Path(str(location["gitdir"])).resolve()
-        if not trace.parent.is_dir() or _is_within(trace, subject) or _is_within(trace, gitdir):
-            temporary.cleanup()
-            raise GitRefusal(
-                "the local no-child trace destination is not a writable harness path",
-                trace=str(trace), repository=str(subject),
-            )
-        build_overlay["GIT_TRACE2_EVENT"] = str(trace)
+        try:
+            temporary = OwnedTempScope(prefix="rp-gitread-barrier-")
+        except TempScopeRefused as exc:
+            raise GitRefusal("the local no-child read has no declared owned temporary scope",
+                             reason=str(exc)) from exc
+        try:
+            barrier = temporary.path
+            trace_directory = barrier / "trace"
+            trace_directory.mkdir()
+            build_overlay = dict(env_overlay or {})
+            requested = build_overlay.get("GIT_TRACE2_EVENT")
+            trace = Path(requested).resolve() if requested else trace_directory / "git.trace2.json"
+            location = sterile.where_is(subject)
+            gitdir = Path(str(location["gitdir"])).resolve()
+            if not trace.parent.is_dir() or _is_within(trace, subject) or _is_within(trace, gitdir):
+                temporary.close_leaving_residue()
+                raise GitRefusal(
+                    "the local no-child trace destination is not a writable harness path",
+                    trace=str(trace), repository=str(subject),
+                )
+            build_overlay["GIT_TRACE2_EVENT"] = str(trace)
+        except BaseException:
+            if not temporary.closed:
+                temporary.close_leaving_residue()
+            raise
     try:
         read = sterile.build(
             repository, overlay=build_overlay,
             extra_config=transport_config or None, timeout=timeout,
             refuse_answer_shaping=(local_backend and caller_arguments[0] != "config"),
         )
-    except BaseException:
+    except BaseException as exc:
         if temporary is not None:
-            temporary.cleanup()
+            temporary.close_leaving_residue()
+        if isinstance(exc, TempScopeRefused):
+            raise GitRefusal("sterile setup could not create its owned temporary scope",
+                             reason=str(exc)) from exc
         raise
     decoding = {"errors": "surrogateescape"} if text else {}
     try:
@@ -816,9 +828,11 @@ def _run(
         # The construction is scratch state and is discarded however this ends,
         # so that a suite of thousands of reads leaves nothing behind. Phase 11
         # asks for zero residual scratch and this is where that is kept true.
+        # A refusal to remove either scope is recorded in the ledger and the
+        # residue is left in place; it never replaces the read's own answer.
         read.discard()
         if temporary is not None:
-            temporary.cleanup()
+            temporary.close_leaving_residue()
     if result.returncode != 0:
         # Some Git commands report their finding on stdout and signal it with a
         # non-zero exit — `diff --check` is the one that matters here. A refusal

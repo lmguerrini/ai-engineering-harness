@@ -18,6 +18,11 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/temp_scope.py` — temporary work is created only under a declared root with a declared ledger,
+  verified by identity before cleanup, removed descriptor-relative, and every outcome is recorded
+  (removed, residual, partial, refused, interrupted). Automatic cleanup is not enabled by this release.
+  `tools/sterile.py`, `tools/gitread.py`, `tools/evidence_put.py` and `tools/capacity_record.py` use it.
+  `tools/tests/test_temp_scope.py` is its suite.
 - `tools/artifact_lifecycle.py` — a report-only inventory of generated artifacts over declared roots,
   with or without git; its only write is the requested report. `tools/tests/test_artifact_lifecycle.py`.
 - `tools/machine_admission.py` — observes free and total disk space, reserves each task's estimated disk
@@ -194,6 +199,15 @@ each lands:
 - `tools/capacity.py`: a caller that supplies no cost policy keeps the 2.5.0 capacity arithmetic, but a
   `local` pool that no manifest, fingerprint or `cost_policy.pool_modes` declaration establishes is now
   refused before arithmetic, and the refusal names the declaration that admits it.
+- `tools/gitread.py` (local backend), `tools/sterile.py`, `tools/evidence_put.py` and
+  `tools/capacity_record.py` create temporary work only in a declared owned scope: set `RP_TEMP_ROOT`
+  (an absolute, owner-only directory) and `RP_TEMP_LEDGER` (an absolute ledger path). There is no
+  fallback to the system temporary directory, by design; every cleanup outcome is recorded in the ledger.
+  **Every tool that reads git through the local backend needs the declaration**, including
+  `pack_pin.py` (pin verification), `design_record.py`, `release_delta.py`, `surface_diff.py`,
+  `commit_gate.py`, `outgoing_scan.py`, `workspace_report.py`, `artifact_lifecycle.py`, `activity.py` and
+  the Mission Control Git reader. Without it they refuse; `pack_pin.py` then reports an unestablished
+  identity and `design_record.py` an unresolvable base revision rather than naming the missing scope.
 - `tools/routing.py`: an observation's `derivation` may now carry `vendor` and `gateway`; a leg declared
   cross-provider is refused when both sides share a **vendor**, whatever gateway served them (`provider` is
   read as the alias of `vendor`), and the refusal names the vendor. **One existing answer changes:**

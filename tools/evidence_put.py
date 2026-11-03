@@ -26,6 +26,12 @@ being re-read and verified against its own digest is it renamed into its
 permanent reference path — and only then is the reference returned. A file
 already present at that reference is verified rather than retrusted; a
 mismatch there is refused, never silently overwritten.
+
+The temporary file lives in an owned temporary scope when that scope is on the
+evidence directory's filesystem; otherwise it is created beside the destination,
+because only a same-filesystem rename is atomic. A failed write never removes
+its temporary file: the ledger records it as ``kept-after-failure`` and leaves
+it for a person.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ import sys
 from pathlib import Path
 
 from errors import IntegrityError
+from temp_scope import OwnedTempScope, TempScopeRefused
 
 __all__ = ["put", "DIRECTORY_MODE", "FILE_MODE"]
 
@@ -130,7 +137,18 @@ def put(evidence_dir: str | Path, source: str | Path) -> str:
             )
         return reference
 
-    temporary = directory / f".{reference}.tmp-{os.getpid()}"
+    try:
+        scope = OwnedTempScope(prefix="rp-evidence-put-")
+    except TempScopeRefused as exc:
+        raise IntegrityError("evidence put has no declared owned temporary scope", reason=str(exc)) from exc
+    try:
+        same_filesystem = os.stat(scope.path).st_dev == os.stat(directory).st_dev
+    except OSError as exc:
+        scope.close()
+        raise IntegrityError("evidence filesystem could not be checked", path=str(directory),
+                             error=type(exc).__name__) from exc
+    temporary = (scope.path / f".{reference}.tmp-{os.getpid()}" if same_filesystem
+                 else directory / f".{reference}.tmp-{os.getpid()}")
     try:
         # `os.open` with an explicit mode and `O_EXCL`, not `open(..., "wb")`:
         # the builtin creates `0o666 & ~umask`, so the bytes were readable by
@@ -153,15 +171,17 @@ def put(evidence_dir: str | Path, source: str | Path) -> str:
         # confirming is the point: the guarantee is about the file a reader will
         # open, not about the one that was written.
         _verify_mode(destination, FILE_MODE, what="the evidence entry")
-    except OSError as exc:
+    except Exception as exc:
+        scope.record_event("kept-after-failure", temp_path=str(temporary),
+                           location="owned-scope" if same_filesystem else "destination-directory")
+        scope.close(keep=same_filesystem)
+        if isinstance(exc, IntegrityError):
+            raise
         raise IntegrityError("evidence cannot be written durably", path=str(destination), error=str(exc)) from exc
-    finally:
-        if temporary.exists():
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
-
+    except KeyboardInterrupt:
+        scope.close_interrupted(temp_path=str(temporary))
+        raise
+    scope.close_after_write("the evidence entry")
     return reference
 
 
