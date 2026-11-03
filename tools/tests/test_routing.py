@@ -15,6 +15,7 @@ import pytest
 
 import capacity
 import provider_manifest
+import provider_state
 import routing
 from backend_contract import TaskClassGrade
 from qualification import UNKNOWN, ConfigurationIdentity, Prior
@@ -4522,3 +4523,164 @@ def test_an_unavailable_own_window_says_which_window_is_not_exposed(tmp_path):
     assert "window this pool is measured against (five_hour) is not exposed" in sentences["status"][0]
     assert "exposes no window" not in sentences["own"][0] + sentences["status"][0]
     assert "exposes no window" in sentences["nothing"][0]
+
+
+def _runtime_for(identity, state):
+    return provider_state.RuntimeState(tuple(identity), state, 100.0, "adapter-x", "observed")
+
+
+@pytest.mark.parametrize("purpose", [PROBE, ROUTINE, CRITICAL])
+@pytest.mark.parametrize("state", ["NOT_INSTALLED", "UNAVAILABLE", "QUOTA_EXHAUSTED", "REFUSED"])
+@pytest.mark.parametrize("inventory_only", [False, True])
+def test_runtime_inventory_safe_skips_and_legacy_output(tmp_path, purpose, state, inventory_only):
+    log = _confirmed_log(tmp_path)
+    old = routing.eligibility_report(log, task_class="T", purpose=ROUTINE)
+    assert old.rows[0].runtime_state == "UNKNOWN"
+    assert "runtime_state" not in old.as_dict()["rows"][0]
+    assert "runtime state:" not in old.render()
+    identity = old.rows[0].identity
+    if inventory_only:
+        identity = (*identity[:3], "other-model", *identity[4:])
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=purpose,
+        manifests=[_provider_manifest()], capacity_pools=[_fresh_pool()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        runtime_states=[_runtime_for(identity, state)])
+    row = next(row for row in report.rows if row.identity == identity)
+    assert row.eligible is False
+    assert row.availability == UNKNOWN
+    assert row.runtime_state == state
+    assert any(f"runtime state {state}" in reason for reason in row.reasons)
+    assert not any("a dispatch at this configuration has been observed to be refused" in reason
+                   for reason in row.reasons)
+    assert next(item for item in report.as_dict()["rows"]
+                if tuple(item["identity"]) == identity)["runtime_state"] == state
+    absent = routing.eligibility_report(log, task_class="T", runtime_states=[])
+    assert absent.rows[0].runtime_state == "UNKNOWN"
+    assert absent.as_dict()["rows"][0]["runtime_state"] == "UNKNOWN"
+
+
+def test_runtime_restoration_requires_own_qualification_and_never_family_prior(tmp_path):
+    confirmed = _confirmed_log(tmp_path)
+    original = routing.eligibility_report(confirmed, task_class="T")
+    identity = original.rows[0].identity
+    state = _runtime_for(identity, "AVAILABLE")
+    manifest = _provider_manifest()
+    qualified = routing.eligibility_report(
+        confirmed, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={}, runtime_states=[state])
+    assert qualified.rows[0].eligible is True
+    assert qualified.rows[0].availability_supposed is False
+    assert qualified.rows[0].availability == UNKNOWN
+    assert not any("availability supposed" in reason for reason in qualified.rows[0].reasons)
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    ungraded = routing.eligibility_report(
+        empty, task_class="T", purpose=ROUTINE, manifests=[manifest],
+        authorised_pools=["vendor-a-membership"], environment={}, runtime_states=[state])
+    assert len(ungraded.rows) == 1
+    assert ungraded.rows[0].grade == "unprobed"
+    assert ungraded.rows[0].runtime_state == "UNQUALIFIED"
+    assert ungraded.rows[0].eligible is False
+
+
+def test_inventory_available_never_establishes_critical_dispatch_availability(tmp_path):
+    log = _confirmed_log(tmp_path)
+    identity = routing.eligibility_report(log, task_class="T").rows[0].identity
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=CRITICAL, manifests=[_provider_manifest()],
+        capacity_pools=[_fresh_pool()], authorised_pools=["vendor-a-membership"],
+        environment={}, runtime_states=[_runtime_for(identity, "AVAILABLE")])
+    row = report.rows[0]
+    assert (row.grade, row.routability, row.pool.freshness) == (
+        "confirmed", provider_manifest.ROUTABLE, "FRESH")
+    assert row.availability == UNKNOWN and row.eligible is False
+    assert row.availability_supposed is False
+    assert any("availability at this configuration is not established" in reason
+               for reason in row.reasons)
+
+
+@pytest.mark.parametrize("purpose", [ROUTINE, CRITICAL])
+def test_inventory_only_sibling_never_inherits_family_grade(tmp_path, purpose):
+    log = _confirmed_log(tmp_path)
+    confirmed_identity = routing.eligibility_report(log, task_class="T").rows[0].identity
+    sibling = (*confirmed_identity[:3], "different-model", *confirmed_identity[4:])
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=purpose, manifests=[_provider_manifest()],
+        capacity_pools=[_fresh_pool()], authorised_pools=["vendor-a-membership"],
+        environment={}, runtime_states=[_runtime_for(sibling, "AVAILABLE")])
+    row = next(row for row in report.rows if row.identity == sibling)
+    assert (row.grade, row.observations, row.runtime_state, row.eligible) == (
+        "unprobed", 0, "UNQUALIFIED", False)
+
+
+def test_runtime_api_refuses_ambiguous_identities(tmp_path):
+    log = _confirmed_log(tmp_path)
+    identity = routing.eligibility_report(log, task_class="T").rows[0].identity
+    state = _runtime_for(identity, "AVAILABLE")
+    with pytest.raises(RoutingError, match="duplicate identities"):
+        routing.eligibility_report(log, task_class="T", runtime_states=[state, state])
+    with pytest.raises(RoutingError, match="key differs"):
+        routing.eligibility_report(log, task_class="T", runtime_states={"other": state})
+
+
+def test_stale_runtime_cli_inventory_names_staleness_in_stdout_notes(tmp_path, capsys):
+    log = _confirmed_log(tmp_path)
+    identity = routing.eligibility_report(log, task_class="T").rows[0].identity
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps({"schema": provider_state.SCHEMA, "observed_at": 100,
+                                "source": "adapter-x", "entries": [
+                                    {"identity": list(identity), "state": "AVAILABLE",
+                                     "reason": "observed"}]}), encoding="utf-8")
+    assert routing._cli([str(log), "--eligibility", "--task-class", "T",
+                         "--now", "500", "--runtime-states", str(path)]) == 0
+    captured = capsys.readouterr()
+    assert "note: runtime inventory entries are stale" in captured.out
+    assert captured.err == ""
+
+
+def _inventory(tmp_path, identity, *, observed_at, state, reason):
+    path = tmp_path / "inventory.json"
+    path.write_text(json.dumps({"schema": provider_state.SCHEMA, "observed_at": observed_at,
+                                "source": "adapter-x", "entries": [
+                                    {"identity": list(identity), "state": state,
+                                     "reason": reason}]}), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("eligibility", [True, False])
+def test_stale_note_is_decided_by_staleness_not_by_adapter_reason_text(tmp_path, capsys, eligibility):
+    log = _confirmed_log(tmp_path)
+    identity = routing.eligibility_report(log, task_class="T").rows[0].identity
+    mode = ["--eligibility"] if eligibility else []
+    fresh = _inventory(tmp_path, identity, observed_at=490, state="NOT_INSTALLED", reason="stale")
+    assert routing._cli([str(log), *mode, "--task-class", "T", "--now", "500",
+                         "--runtime-states", str(fresh)]) == 0
+    assert "runtime inventory entries are stale" not in capsys.readouterr().out
+    old = _inventory(tmp_path, identity, observed_at=100, state="AVAILABLE", reason="observed")
+    assert routing._cli([str(log), *mode, "--task-class", "T", "--now", "500",
+                         "--runtime-states", str(old)]) == 0
+    assert "runtime inventory entries are stale" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("first,last", [("AVAILABLE", "REFUSED"), ("REFUSED", "AVAILABLE")])
+def test_runtime_report_uses_later_read(tmp_path, first, last):
+    log = _confirmed_log(tmp_path)
+    identity = routing.eligibility_report(log, task_class="T").rows[0].identity
+    report = lambda state: routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        runtime_states=[_runtime_for(identity, state)])
+    assert report(first).rows[0].runtime_state == first
+    assert report(last).rows[0].runtime_state == last
+    assert report(last).rows[0].eligible is (last == "AVAILABLE")
+
+
+def test_missing_runtime_cli_inventory_is_named_refusal_and_unknown(tmp_path, capsys):
+    log = _confirmed_log(tmp_path)
+    exit_code = routing._cli([str(log), "--eligibility", "--task-class", "T",
+                              "--runtime-states", str(tmp_path / "missing.json")])
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "REFUSED MISSING_INVENTORY: missing_inventory" in captured.err
+    assert "runtime state: UNKNOWN" in captured.out

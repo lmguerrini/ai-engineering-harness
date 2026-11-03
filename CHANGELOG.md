@@ -18,6 +18,17 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/provider_state.py` — reads an adapter-published runtime inventory
+  (`runtime-pack-provider-state-1`): NOT_INSTALLED, UNAVAILABLE, QUOTA_EXHAUSTED, REFUSED, AVAILABLE or
+  UNKNOWN per configuration, with UNQUALIFIED derived from the qualification grade. It only opens the
+  supplied file: it never probes an endpoint, downloads or installs. `routing.eligibility_report` and
+  `routing.py --eligibility --runtime-states` refuse a configuration the inventory reports absent or
+  refusing, for every purpose; the plain `routing.py --runtime-states` view displays the state. A missing
+  or malformed inventory is refused on stderr and every row reads UNKNOWN (exit status unchanged). An
+  inventory never establishes dispatch availability, and a rediscovered model enters as `unprobed`, never
+  qualified by its family. `projection.project(runtime_states=)` shows the live state beside the
+  historical grade; no console or browser path supplies an inventory yet.
+  `tools/tests/test_provider_state.py` is its suite.
 - `tools/storage_contract.py` and `tools/artifact_contract.py` — path-free contracts: storage budgets and
   projections with UNKNOWN kept distinct, and artifact lifecycle states (UNKNOWN by default, never
   proposable), protections, retention and opaque ids. They perform no filesystem access.

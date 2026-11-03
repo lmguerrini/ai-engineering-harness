@@ -54,6 +54,7 @@ from typing import Iterable, Mapping
 
 import capacity
 import provider_manifest
+import provider_state
 import qualification
 import resource_observation
 from errors import IntegrityError
@@ -1299,7 +1300,10 @@ class EligibilityRow:
     #: a report dispatches nothing, so for PROBE and ROUTINE it asks the
     #: frozen predicate what would still refuse if a dispatch started, and a
     #: row that owes its verdict to a supposition must never be read as one
-    #: that observed anything. A CRITICAL row never supposes.
+    #: that observed anything. A CRITICAL row never supposes. A row whose
+    #: adapter inventory reports AVAILABLE is not supposing: the inventory
+    #: stands in for the supposition (never for dispatch availability), so it
+    #: reads False there.
     availability_supposed: bool = False
     #: The reasons sourced from the billing/route/policy evidence ITSELF — the
     #: routability owner's own sentences, the manifest-join facts that produced
@@ -1313,6 +1317,7 @@ class EligibilityRow:
     #: unchanged, and a row that carries none keeps the legacy first-reason
     #: render.
     billing_reasons: "tuple[str, ...]" = ()
+    runtime_state: str = UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -1331,9 +1336,10 @@ class EligibilityReport:
     #: caller could not read. Structured so a count of the unread is a field
     #: rather than something to re-derive from prose notes.
     quarantined: "tuple[str, ...]" = ()
+    runtime_states_supplied: bool = False
 
     def as_dict(self) -> dict:
-        return {
+        payload = {
             "task_class": self.task_class,
             "purpose": self.purpose,
             "require_distinct_vendor": self.require_distinct_vendor,
@@ -1378,6 +1384,10 @@ class EligibilityReport:
             "notes": list(self.notes),
             "quarantined": list(self.quarantined),
         }
+        for item, row in zip(payload["rows"], self.rows):
+            if self.runtime_states_supplied:
+                item["runtime_state"] = row.runtime_state
+        return payload
 
     def render(self) -> str:
         # EVERY FIELD A ROW ECHOES crosses `_bounded` on the way to a human
@@ -1401,6 +1411,8 @@ class EligibilityReport:
                 f"@ {_bounded(row.task_class, 40)}"
             )
             lines.append(f"    grade: {row.grade} ({row.observations} observation(s))")
+            if self.runtime_states_supplied:
+                lines.append(f"    runtime state: {row.runtime_state}")
             lines.append(f"    vendor={_bounded(row.vendor)} gateway={_bounded(row.gateway)}")
             # THE BILLING LINE IS EXPLAINED BY BILLING EVIDENCE, never by
             # whichever general reason sits first: `reasons` leads with the
@@ -1547,6 +1559,7 @@ def eligibility_report(
     #: conclusion. `None` (the default) keeps every existing caller's behaviour
     #: exactly as it was.
     cost_policy: "capacity.CostPolicy | None" = None,
+    runtime_states: "Mapping | Iterable[provider_state.RuntimeState] | None" = None,
 ) -> EligibilityReport:
     """Every configuration this task class has evidence for, joined to what it
     would bill and how fresh its capacity is. **Lists and explains; dispatches
@@ -1589,6 +1602,23 @@ def eligibility_report(
         authorised_pools = tuple(cost_policy.authorised_pools)
     quarantined = dict(quarantined_pools) if quarantined_pools else {}
     graded = qualification.qualifications_from_observations(observations_path)
+    if runtime_states is not None:
+        runtime_states = (dict(runtime_states) if isinstance(runtime_states, Mapping)
+                          else tuple(runtime_states))
+        observed_states = (runtime_states.items() if isinstance(runtime_states, Mapping)
+                           else ((None, state) for state in runtime_states))
+        graded = dict(graded)
+        seen_runtime_identities = set()
+        for mapping_key, observed_state in observed_states:
+            if not isinstance(observed_state, provider_state.RuntimeState):
+                raise RoutingError("runtime_states contains a non-RuntimeState entry")
+            if mapping_key is not None and mapping_key != observed_state.identity:
+                raise RoutingError("runtime_states mapping key differs from record identity")
+            if observed_state.identity in seen_runtime_identities:
+                raise RoutingError("runtime_states contains duplicate identities")
+            seen_runtime_identities.add(observed_state.identity)
+            key = observed_state.identity + (task_class,)
+            graded.setdefault(key, TaskClassGrade(task_class, "unprobed"))
 
     rows: list[EligibilityRow] = []
     for key in sorted(graded):
@@ -1811,27 +1841,41 @@ def eligibility_report(
             # exists in `graded` because its identity was already complete.
             identity_method="already_confirmed_complete_by_qualification",
         )
+        runtime = (provider_state.state_for(runtime_states, identity_tuple)
+                   if runtime_states is not None else UNKNOWN)
+        effective = provider_state.effective_state(runtime, grade.grade)
+        availability = UNKNOWN
         candidate = Candidate(
-            identity=identity, task_class=task_class, grade=grade, availability=UNKNOWN,
+            identity=identity, task_class=task_class, grade=grade, availability=availability,
         )
         # A report never dispatches, so it can never hold availability evidence.
         # For ROUTINE and PROBE it asks the frozen predicate the only question it
         # can answer here — "if a dispatch started, what would still refuse?" —
         # by supposing availability; the row says so, and an observed refusal at
-        # dispatch time ends it. CRITICAL is asked as it stands: a mandatory leg
-        # needs availability ESTABLISHED, and a report cannot establish it.
-        supposed = candidate if purpose == CRITICAL else replace(candidate, availability=AVAILABLE)
+        # dispatch time ends it. An adapter inventory's AVAILABLE replaces that
+        # supposition without saying so on the row; its negative states refuse
+        # instead. CRITICAL is asked as it stands: a mandatory leg needs
+        # availability ESTABLISHED, and neither a report nor an inventory can.
+        supposed = (candidate if purpose == CRITICAL or runtime not in (UNKNOWN, AVAILABLE)
+                    else replace(candidate, availability=AVAILABLE))
         verdict = eligibility(supposed, purpose=purpose, routability=route.disposition)
-        disposition = disposition_with_routability(route.disposition, UNKNOWN, grade.grade)
+        disposition = disposition_with_routability(route.disposition, availability, grade.grade)
 
         reasons = list(verdict.reasons) + row_reasons
-        if purpose != CRITICAL:
+        if purpose != CRITICAL and runtime == UNKNOWN:
             reasons.append(
                 "availability supposed for this verdict: a dispatch establishes it, and an "
                 "observed refusal withdraws the verdict"
             )
         reasons.extend(f"not independent — {problem}" for problem in independence)
         eligible = verdict.allowed and not independence and not policy_refusal and not identity_refusal
+        if runtime in (provider_state.NOT_INSTALLED, provider_state.UNAVAILABLE,
+                       provider_state.QUOTA_EXHAUSTED, provider_state.REFUSED):
+            eligible = False
+            reasons.append(f"runtime state {runtime}")
+        elif effective == provider_state.UNQUALIFIED and purpose != PROBE:
+            eligible = False
+            reasons.append("runtime state UNQUALIFIED for this task")
         if pool_state is not None:
             if pool_state.remaining != UNKNOWN and pool_state.remaining <= 0:
                 eligible = False
@@ -1901,16 +1945,17 @@ def eligibility_report(
         # disposition words keep their exact, joinable values on the row.
         rows.append(EligibilityRow(
             identity=identity_tuple, task_class=task_class, grade=grade.grade,
-            observations=grade.observations, availability=UNKNOWN, vendor=vendor, gateway=gateway,
+            observations=grade.observations, availability=availability, vendor=vendor, gateway=gateway,
             provider_id=provider_id, billing_pool_id=billing_pool_id, routability=route.disposition,
             pool=pool_state, independence=independence, disposition=disposition, eligible=eligible,
             reasons=tuple(_bounded_reason(reason) for reason in reasons),
-            availability_supposed=purpose != CRITICAL,
+            availability_supposed=purpose != CRITICAL and runtime == UNKNOWN,
             # Bounded by the same rule as `reasons`: the owner's sentences embed
             # a billing pool id a manifest may declare at any length, and the
             # line a human reads is bounded while `billing_pool_id` beside it
             # keeps its exact, joinable value.
             billing_reasons=tuple(_bounded_reason(reason) for reason in billing_reasons),
+            runtime_state=effective,
         ))
 
     notes = [
@@ -1943,6 +1988,7 @@ def eligibility_report(
         task_class=task_class, purpose=purpose, require_distinct_vendor=require_distinct_vendor,
         subject=subject, rows=tuple(rows), notes=tuple(notes),
         quarantined=tuple(quarantined.values()),
+        runtime_states_supplied=runtime_states is not None,
     )
 
 
@@ -2308,6 +2354,7 @@ def _eligibility_cli(args) -> int:
             authorised_pools=args.authorised_pools, environment=environment,
             quarantined_pools=quarantined_pools or None, now=args.now,
             cost_policy=cost_policy,
+            runtime_states=args.runtime_state_rows,
         )
     except Exception as exc:
         print(f"the eligibility report could not be rendered: {exc}", file=sys.stderr)
@@ -2324,6 +2371,10 @@ def _eligibility_cli(args) -> int:
             notes=report.notes + tuple(capacity_notes),
             quarantined=tuple(quarantine_sentences),
         )
+    if (args.runtime_state_rows and
+            all(state.state == provider_state.UNKNOWN and state.reason == "stale"
+                for state in args.runtime_state_rows)):
+        report = _replace(report, notes=report.notes + ("runtime inventory entries are stale; live state is UNKNOWN",))
 
     if args.json:
         print(_json.dumps(report.as_dict(), indent=2))
@@ -2347,6 +2398,8 @@ def _cli(argv: list[str]) -> int:
         "observations", nargs="?",
         default=str(_Path(__file__).resolve().parent.parent / "policy" / "observations.jsonl"))
     parser.add_argument("--discovery", default=None, help="a discovery document to read")
+    parser.add_argument("--runtime-states", default=None, metavar="PATH",
+                        help="adapter-published runtime inventory to read")
     parser.add_argument("--task-class", default=None, help="report one task class")
     parser.add_argument("--json", action="store_true")
     # --- the eligibility report (S0-C5). Inert unless --eligibility is given,
@@ -2386,6 +2439,14 @@ def _cli(argv: list[str]) -> int:
              "infinity name no moment and are refused",
     )
     args = parser.parse_args(argv)
+    args.runtime_state_rows = None
+    if args.runtime_states is not None:
+        try:
+            args.runtime_state_rows = provider_state.read_inventory(
+                args.runtime_states, now=args.now if args.now is not None else time.time())
+        except provider_state.InventoryError as exc:
+            print(f"REFUSED {exc.code}: {exc.cause}", file=sys.stderr)
+            args.runtime_state_rows = ()
 
     if args.project is not None and not args.eligibility:
         # Stated, never silently ignored: the routing-state path above reads no
@@ -2431,6 +2492,9 @@ def _cli(argv: list[str]) -> int:
                 "observations": grade.observations,
                 "availability": UNKNOWN,
                 "disposition": disposition_of(UNKNOWN, grade.grade),
+                **({"runtime_state": provider_state.effective_state(
+                    provider_state.state_for(args.runtime_state_rows, key[:-1]), grade.grade)}
+                   if args.runtime_state_rows is not None else {}),
             }
             for key, grade in sorted(graded.items())
             if args.task_class in (None, key[-1])
@@ -2450,6 +2514,10 @@ def _cli(argv: list[str]) -> int:
             "command reads records and dispatches nothing",
         ],
     }
+    if (args.runtime_state_rows and
+            all(state.state == provider_state.UNKNOWN and state.reason == "stale"
+                for state in args.runtime_state_rows)):
+        payload["notes"].append("runtime inventory entries are stale; live state is UNKNOWN")
     if args.json:
         print(_json.dumps(payload, indent=2))
         return 0
@@ -2457,7 +2525,9 @@ def _cli(argv: list[str]) -> int:
     print(f"  per-configuration qualifications: {len(payload['per_configuration'])}")
     for row in payload["per_configuration"]:
         print(f"    {'/'.join(row['identity'][:4])} @ {row['task_class']}: "
-              f"{row['grade']} -> {row['disposition']}")
+              f"{row['grade']} -> {row['disposition']}"
+              + (f"; runtime state {row['runtime_state']}"
+                 if args.runtime_state_rows is not None else ""))
     print(f"  family priors (ADVISORY, display-only): {len(payload['family_prior_advisory'])}")
     print(f"  discovered identifiers: {len(payload['discovered'])}")
     for note in payload["notes"]:

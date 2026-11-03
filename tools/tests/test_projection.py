@@ -17,6 +17,7 @@ import pytest
 
 import continuation
 import projection
+import provider_state
 import task_output
 from continuation import Blocker, ContinuationRecord, State, Wait, WaitKind
 
@@ -81,6 +82,48 @@ def test_the_view_follows_the_durable_state_when_it_changes(project_root):
     after = projection.project(project_root).render()
     assert before != after
     assert State.SILENT_IDLE in after and "DEFECT" in after
+
+
+def test_routing_panel_keeps_historical_grade_beside_live_runtime_state(project_root):
+    identity = ("surface-x", "family-x", "client-x", "model-x", "high",
+                "read-only", "none", "subscription")
+    observation = {
+        "configuration": "surface=surface-x family=family-x client=client-x "
+                         "model=model-x model_observed=model-x "
+                         "identity_method=execution_surface_turn_record auth=subscription "
+                         "effort_observed=high isolation=read-only network=none build=1.0.0",
+        "task_class": "T", "outcome": "validated", "qualification_basis": "field",
+    }
+    (project_root / "observations.jsonl").write_text(
+        json.dumps(observation) + "\n", encoding="utf-8")
+    with (project_root / "PROJECT.yaml").open("a", encoding="utf-8") as contract:
+        contract.write("routing:\n  observations: observations.jsonl\n")
+    baseline = projection.project(project_root).render()
+    assert "model-x" in baseline and "UNKNOWN here" in baseline
+    observed = provider_state.RuntimeState(identity, "NOT_INSTALLED", 100.0,
+                                           "adapter-x", "observed")
+    supplied = projection.project(project_root, runtime_states=[observed]).render()
+    assert "live runtime state: NOT_INSTALLED; grade above is historical" in supplied
+    assert "provisional" in supplied
+    available = dataclasses.replace(observed, state="AVAILABLE")
+    panel = projection._routing_panel(project_root / "PROJECT.yaml", [available])
+    live = next(line for line in panel.rows() if "live runtime state:" in line.text)
+    assert live.text.startswith("live runtime state: AVAILABLE")
+    assert live.tone == projection.Tone.GOOD
+    import qualification
+    original = qualification.qualifications_from_observations
+    def unqualified(path):
+        return {key: dataclasses.replace(grade, grade="unprobed")
+                for key, grade in original(path).items()}
+    qualification.qualifications_from_observations = unqualified
+    try:
+        panel = projection._routing_panel(project_root / "PROJECT.yaml", [available])
+    finally:
+        qualification.qualifications_from_observations = original
+    live = next(line for line in panel.rows() if "live runtime state:" in line.text)
+    assert live.text.startswith("live runtime state: UNQUALIFIED")
+    assert live.tone != projection.Tone.GOOD
+    assert projection.project(project_root).render() == baseline
 
 
 # --- the negative test ------------------------------------------------------------

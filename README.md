@@ -161,6 +161,7 @@ Derived from the tracked tree, not maintained by hand
     │   ├── temp_scope.py           owned temporary scopes, a ledger, verified descriptor-relative removal
     │   ├── storage_contract.py     path-free storage budgets and projections; UNKNOWN stays UNKNOWN
     │   ├── artifact_contract.py    path-free lifecycle states, protections and retention
+    │   ├── provider_state.py       adapter-published runtime state of a provider; reads, never probes
     │   ├── history_anchor.py       whether anything still keeps a cited commit reachable
     │   ├── task_output.py          bounded durable output, and the four answers before a retry
     │   ├── instrument.py           what a checker must say about itself to be believed

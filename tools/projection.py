@@ -911,7 +911,7 @@ def _covered_by_a_blocker(record, report) -> set:
     return {name for blocker in record.blockers for name in blocker.blocks}
 
 
-def _routing_panel(contract_path: Path) -> Panel:
+def _routing_panel(contract_path: Path, runtime_states=None) -> Panel:
     """What the routing evidence supports, and — mostly — what it does not.
 
     Every view here answers by DERIVING from the same records in the same
@@ -979,6 +979,12 @@ def _routing_panel(contract_path: Path) -> Panel:
                 "provisional": Tone.WARN}.get(grade.grade, Tone.UNKNOWN)
         panel.say(f"{grade.grade} on {grade.observations} observation(s)", tone,
                   label=f"{named['model_observed']} @ {named['task_class']}")
+        if runtime_states is not None:
+            import provider_state
+            live = provider_state.effective_state(
+                provider_state.state_for(runtime_states, key[:-1]), grade.grade)
+            panel.say(f"live runtime state: {live}; grade above is historical",
+                      Tone.WARN if live != provider_state.AVAILABLE else Tone.GOOD, depth=1)
         # EVERY KEYED DIMENSION. Showing four of nine renders two different
         # configurations identically — one model at three efforts read as one
         # configuration qualified at three task classes, which is the conflation
@@ -1242,6 +1248,7 @@ def project(
     contract: str = "PROJECT.yaml",
     continuation_record: str = "CONTINUATION.json",
     capacity_observation: str = "CAPACITY.json",
+    runtime_states=None,
 ) -> Projection:
     """Read the durable state and render it. Nothing else.
 
@@ -1293,7 +1300,7 @@ def project(
                    title="budgets and standing evidence", group="evidence"),
             _panel(_capacity_panel, base / capacity_observation,
                    title="capacity", group="resources"),
-            _panel(_routing_panel, base / contract,
+            _panel(_routing_panel, base / contract, runtime_states,
                    title="model routing and what its evidence supports", group="evidence"),
             _panel(_freshness_panel, record, record_path,
                    title="freshness of this reading", group="identity"),
