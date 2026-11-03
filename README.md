@@ -156,6 +156,7 @@ Derived from the tracked tree, not maintained by hand
     │   ├── progress.py             a disjunction over signals, so a quiet worker is not a dead one
     │   ├── capacity.py             a refusal before a dispatch; never a queue that dispatches
     │   ├── capacity_record.py     the one writer of CAPACITY.json; a reading in, per-element quarantine out
+    │   ├── machine_admission.py    admits local work by observed machine capacity; no queue, no daemon
     │   ├── history_anchor.py       whether anything still keeps a cited commit reachable
     │   ├── task_output.py          bounded durable output, and the four answers before a retry
     │   ├── instrument.py           what a checker must say about itself to be believed

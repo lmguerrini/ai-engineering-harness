@@ -18,6 +18,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/machine_admission.py` — a pre-dispatch admission gate over observed CPU, memory, swap, GPU,
+  thermal and power: GREEN/YELLOW/RED/CRITICAL with hysteresis, and ADMIT/DEFER/REFUSE per task
+  (authorization, then date policy, then capacity). It holds no queue and runs no daemon.
+  `tools/tests/test_machine_admission.py` is its suite.
 - `templates/providers/console-api-prepaid.dormant.json` — an unauthorised template for a prepaid console
   balance route (D37): generic key variables are forbidden, and its billing controls and `authorised_by`
   stay null until verified; it routes nothing.
