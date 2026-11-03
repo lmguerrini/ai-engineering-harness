@@ -42,12 +42,20 @@ POLICY_DATA = {"rules": [
 ]}
 
 
+@pytest.fixture(autouse=True)
+def _stub_statvfs(monkeypatch):
+    monkeypatch.setattr(ma.os, "statvfs", lambda _volume: SimpleNamespace(
+        f_bavail=1234, f_frsize=4096, f_blocks=5678, f_bfree=8765, f_bsize=8192,
+    ))
+
+
 def _observation(moment=1000, **changes):
     baseline = dict(
         observed_at=moment, source="recorded", platform="darwin", cpu_busy_pct=10,
         cpu_count=10, physical_mem_mb=65536, load_avg_1m=0.2, mem_pressure_level="NORMAL",
         mem_free_pct=80, swap_used_mb=0, gpu_util_pct=0, thermal="NOMINAL", disk_mb_s=1,
         on_battery=False, battery_pct=80, low_power_mode=False,
+        disk_free_bytes=100 * 1024 ** 3, disk_total_bytes=500 * 1024 ** 3,
     )
     return ma.MachineObservation(**{**baseline, **changes})
 
@@ -951,7 +959,8 @@ def test_collector_treats_runner_failure_as_unavailable(monkeypatch):
     """A runner that cannot run a command is reported per metric, never as an empty success."""
     monkeypatch.setattr(ma.sys, "platform", "darwin")
     observation = ma.observe(run=_ps(None, ""))
-    assert len(observation.notes) == len(ma.COMMANDS)
+    assert len(observation.notes) == len(ma.COMMANDS) + 1
+    assert observation.notes[0].startswith("storage volume: ")
     assert all(getattr(observation, name) == ma.UNKNOWN for name in ma.METRICS)
 
 
@@ -1456,6 +1465,7 @@ def test_hud_closed_projection_counts_only_defers_and_distinct_reasons():
     assert ma.hud_fields(_reading("RED"), decisions) == {
         "resource_mode": "RED", "deferred": 3,
         "deferred_reasons": ["DATE_POLICY", "RESOURCE_MODE"],
+        "storage_free_gib": 100,
     }
 
 
@@ -1709,7 +1719,8 @@ def test_collector_command_failure_affects_only_its_metric(monkeypatch, unavaila
     observation = ma.observe(run=_run)
     missing = {"on_battery", "battery_pct"} if unavailable == "battery" else {unavailable}
     assert {name for name in ma.METRICS if getattr(observation, name) == ma.UNKNOWN} == missing
-    assert observation.notes == (unavailable + ": command unavailable",)
+    assert observation.notes == ("storage volume: home",
+                                 unavailable + ": command unavailable")
 
 
 def test_collector_retains_only_power_mode_projection(monkeypatch):
@@ -1724,3 +1735,279 @@ def test_collector_retains_only_power_mode_projection(monkeypatch):
     observation = ma.observe(run=_run)
     assert observation.low_power_mode is True
     assert "private-holder" not in json.dumps(asdict(observation))
+
+
+def test_storage_observation_reads_statvfs_and_cli_volume(tmp_path, capsys, monkeypatch):
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    calls = []
+    fake_capacity = SimpleNamespace(
+        f_bavail=1234, f_frsize=4096, f_blocks=5678, f_bfree=8765, f_bsize=8192,
+    )
+    monkeypatch.setattr(ma.os, "statvfs", lambda path: (calls.append(path), fake_capacity)[1])
+    observation = ma.observe(run=_recorded_runner, volume=volume, clock=lambda: 1234)
+    assert observation.disk_free_bytes == 1234 * 4096
+    assert observation.disk_total_bytes == 5678 * 4096
+    assert observation.observed_at == 1234
+    assert f"storage volume: {volume}" in observation.notes
+    assert calls == [volume]
+    monkeypatch.setattr(ma, "_runner", _recorded_runner)
+    calls.clear()
+    assert ma._cli(["observe", "--volume", str(volume)]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["disk_free_bytes"] == 1234 * 4096
+    assert calls == [str(volume)]
+
+
+def test_storage_observation_statvfs_error_is_unknown_with_note(monkeypatch):
+    monkeypatch.setattr(ma.os, "statvfs", lambda _volume: (_ for _ in ()).throw(OSError("no")))
+    observation = ma.observe(run=_recorded_runner, volume="/missing-volume")
+    assert observation.disk_free_bytes == ma.UNKNOWN
+    assert observation.disk_total_bytes == ma.UNKNOWN
+    assert "storage: volume capacity unavailable (OSError)" in observation.notes
+
+
+def test_old_schema_replay_matches_disk_schema_across_prefixes(tmp_path):
+    records = [_observation(moment, cpu_busy_pct=value)
+               for moment, value in [(100, 90), (110, 90), (120, 10), (130, 10),
+                                     (140, 10), (150, 10), (160, 10), (170, 10),
+                                     (10000, 10)]]
+    old_records = []
+    new_records = []
+    for observation in records:
+        old = asdict(observation)
+        old.pop("disk_free_bytes")
+        old.pop("disk_total_bytes")
+        old_records.append(old)
+        new_records.append({**old, "disk_free_bytes": 900 * 1024 ** 3,
+                            "disk_total_bytes": 1000 * 1024 ** 3})
+    old_path, new_path = tmp_path / "old.jsonl", tmp_path / "new.jsonl"
+    for path, data in ((old_path, old_records), (new_path, new_records)):
+        path.write_text("".join(json.dumps(item) + "\n" for item in data), encoding="utf-8")
+    for prefix in (1, 2, 3, 5, 7, 8, 9):
+        old_history, old_skipped = ma.read_log(old_path)
+        new_history, new_skipped = ma.read_log(new_path)
+        assert old_skipped == new_skipped == 0
+        now = records[min(prefix - 1, 7)].observed_at
+        old_reading = ma.classify(old_history[:prefix], now=now)
+        new_reading = ma.classify(new_history[:prefix], now=now)
+        assert (old_reading.mode, old_reading.reasons, old_reading.unknowns,
+                old_reading.steps_to_recover, old_reading.future_dropped) == (
+                new_reading.mode, new_reading.reasons, new_reading.unknowns,
+                new_reading.steps_to_recover, new_reading.future_dropped)
+    final_reading = ma.classify(old_history[:8], now=170)
+    assert final_reading.mode == "GREEN"
+    assert final_reading.steps_to_recover is None
+    old_history, _ = ma.read_log(old_path)
+    assert old_history[0].disk_free_bytes == ma.UNKNOWN
+    assert ma.classify(old_history[:2], now=110).mode == "RED"
+
+
+@pytest.mark.parametrize("changes", [
+    {"storage_warn_bytes": 19 * 1024 ** 3},
+    {"storage_critical_bytes": 14 * 1024 ** 3},
+])
+def test_storage_threshold_order_is_validated(changes):
+    with pytest.raises(ma.IntegrityError):
+        ma.Thresholds(**changes)
+
+
+def test_storage_margin_must_be_at_least_one():
+    with pytest.raises(ma.IntegrityError):
+        ma.Thresholds(storage_margin=0.99)
+    assert ma.Thresholds(storage_margin=1).storage_margin == 1
+
+
+def test_task_disk_estimate_validation():
+    assert _task(est_disk_bytes=5).est_disk_bytes == 5
+    assert _task(est_disk_bytes=ma.UNKNOWN).est_disk_bytes == ma.UNKNOWN
+    for value in (-1, True):
+        with pytest.raises(ma.IntegrityError):
+            _task(est_disk_bytes=value)
+    with pytest.raises(ma.IntegrityError):
+        _task(est_disk_bytes=10 ** 400)
+
+
+def test_storage_gate_headroom_floor_and_aggregate_reservations():
+    gib = 1024 ** 3
+    assert _admit(_task("NORMAL", est_disk_bytes=gib),
+                  _reading(disk_free_bytes=100 * gib)).verdict == "ADMIT"
+    below_floor = _admit(_task("LIGHT", est_disk_bytes=30 * gib),
+                         _reading(disk_free_bytes=100 * gib))
+    assert (below_floor.verdict, below_floor.reason_class) == ("DEFER", "STORAGE")
+    individually_safe = {"resource_class": "NORMAL", "reserved_disk_bytes": 12 * gib}
+    aggregate = _admit(_task("NORMAL", est_disk_bytes=gib),
+                       _reading(disk_free_bytes=30 * gib),
+                       [dict(task_id="one", **individually_safe),
+                        dict(task_id="two", **individually_safe)])
+    assert (aggregate.verdict, aggregate.reason_class) == ("DEFER", "STORAGE")
+    assert all(f"{number} bytes" in aggregate.why for number in (30 * gib, 24 * gib, gib))
+    single = _admit(_task("NORMAL", est_disk_bytes=gib), _reading(disk_free_bytes=30 * gib),
+                    [dict(task_id="one", **individually_safe)])
+    assert single.verdict == "ADMIT"
+
+
+def test_storage_gate_unknown_reservations_estimates_and_exited_workloads():
+    gib = 1024 ** 3
+    unknown_reservation = ma.active_from([{
+        "task_id": "foreground", "resource_class": "NORMAL",
+        "reserved_disk_bytes": ma.UNKNOWN,
+    }])
+    conservative = _admit(_task("NORMAL", est_disk_bytes=gib),
+                          _reading(disk_free_bytes=25 * gib), unknown_reservation)
+    assert (conservative.verdict, conservative.reason_class) == ("DEFER", "STORAGE")
+    unknown_estimate = _admit(_task("NORMAL"), _reading(disk_free_bytes=38 * gib))
+    assert (unknown_estimate.verdict, unknown_estimate.reason_class) == ("DEFER", "STORAGE")
+    assert f"estimate={8 * gib} bytes" in unknown_estimate.why
+    exited = ma.active_from([{
+        "task_id": "finished", "resource_class": "NORMAL", "state": "EXITED_OUTCOME_UNKNOWN",
+        "reserved_disk_bytes": 999 * gib,
+    }])
+    assert _admit(_task("NORMAL", est_disk_bytes=gib),
+                  _reading(disk_free_bytes=30 * gib), exited).verdict == "ADMIT"
+
+
+def test_unknown_light_estimate_and_reservation_use_light_allowance():
+    mib = 1024 ** 2
+    gib = 1024 ** 3
+    estimate = _admit(_task("LIGHT"), _reading(disk_free_bytes=15 * gib + 512 * mib))
+    assert (estimate.verdict, estimate.reason_class) == ("DEFER", "STORAGE")
+    assert "estimate=268435456 bytes" in estimate.why
+    without_estimate = _admit(_task("LIGHT", est_disk_bytes=0),
+                              _reading(disk_free_bytes=15 * gib + 512 * mib))
+    assert without_estimate.verdict == "ADMIT"
+    reservation = ma.active_from([{"task_id": "light", "resource_class": "LIGHT",
+                                   "reserved_disk_bytes": ma.UNKNOWN}])
+    with_reservation = _admit(_task("LIGHT", est_disk_bytes=100 * mib),
+                              _reading(disk_free_bytes=15 * gib + 512 * mib), reservation)
+    without_reservation = _admit(_task("LIGHT", est_disk_bytes=100 * mib),
+                                 _reading(disk_free_bytes=15 * gib + 512 * mib))
+    assert (with_reservation.verdict, with_reservation.reason_class) == ("DEFER", "STORAGE")
+    assert without_reservation.verdict == "ADMIT"
+
+
+def test_storage_gate_unknown_free_warn_critical_and_ordering():
+    unknown = _reading(disk_free_bytes=ma.UNKNOWN)
+    normal = _admit(_task("NORMAL"), unknown)
+    assert (normal.verdict, normal.reason_class) == ("DEFER", "STORAGE_UNKNOWN")
+    light = _admit(_task("LIGHT"), unknown)
+    assert light.verdict == "ADMIT" and "STORAGE_UNKNOWN" in light.advice
+    warned = _admit(_task("LIGHT", est_disk_bytes=1024 ** 2),
+                    _reading(disk_free_bytes=40 * 1024 ** 3))
+    assert warned.verdict == "ADMIT" and "STORAGE_WARN" in warned.advice
+    critical = _admit(_task("NORMAL"), _reading(disk_free_bytes=19 * 1024 ** 3))
+    assert (critical.verdict, critical.reason_class) == ("DEFER", "STORAGE")
+    for resource_class in ("NORMAL", "HEAVY"):
+        result = _admit(_task(resource_class, est_disk_bytes=1024 ** 2),
+                        _reading(disk_free_bytes=19 * 1024 ** 3))
+        assert (result.verdict, result.reason_class) == ("DEFER", "STORAGE")
+        assert "critical" in result.why
+    light_critical_level = _admit(_task("LIGHT", est_disk_bytes=1024 ** 2),
+                                  _reading(disk_free_bytes=19 * 1024 ** 3))
+    assert light_critical_level.verdict == "ADMIT"
+    assert "STORAGE_WARN" in light_critical_level.advice
+    light_too_large = _admit(_task("LIGHT", est_disk_bytes=257 * 1024 ** 2), unknown)
+    assert (light_too_large.verdict, light_too_large.reason_class) == (
+        "DEFER", "STORAGE_UNKNOWN")
+    normal_small_unknown = _admit(_task("NORMAL", est_disk_bytes=128 * 1024 ** 2), unknown)
+    assert (normal_small_unknown.verdict, normal_small_unknown.reason_class) == (
+        "DEFER", "STORAGE_UNKNOWN")
+    refused = _admit(_task("NORMAL", authorization="NOT_AUTHORIZED"),
+                     _reading(disk_free_bytes=0))
+    assert refused.reason_class == "AUTHORIZATION"
+    red = _admit(_task("NORMAL", est_disk_bytes=1024 ** 2),
+                 _reading("RED", disk_free_bytes=100 * 1024 ** 3))
+    assert (red.verdict, red.reason_class) == ("DEFER", "RESOURCE_MODE")
+
+
+def test_storage_deferrals_use_backoff_and_preserve_prior_ordering():
+    attempt = 2
+    unknown = _reading(disk_free_bytes=ma.UNKNOWN)
+    storage_unknown = _admit(_task("NORMAL"), unknown, attempt=attempt)
+    assert storage_unknown.reason_class == "STORAGE_UNKNOWN"
+    assert storage_unknown.reconsider_after_s == ma.backoff(attempt)
+    storage = _admit(_task("NORMAL"), _reading(disk_free_bytes=19 * 1024 ** 3),
+                     attempt=attempt)
+    assert storage.reason_class == "STORAGE"
+    assert storage.reconsider_after_s == ma.backoff(attempt)
+    date_refused = _admit(_task("NORMAL"), unknown, attempt=attempt,
+                          date_policy=ma.date_policy_from({"rules": [
+                              {"from": "2027-01-01", "classes": ["NORMAL"]}]}))
+    assert date_refused.reason_class == "DATE_POLICY"
+    dependency = _admit(_task("NORMAL", depends_on=("prior",)), unknown, attempt=attempt)
+    assert dependency.reason_class == "DEPENDENCY"
+    remote = _admit(_task("NORMAL", local_execution=False),
+                    _reading(disk_free_bytes=19 * 1024 ** 3))
+    assert (remote.verdict, remote.reason_class) == ("DEFER", "STORAGE")
+
+
+def test_projected_free_floor_deferral_uses_backoff():
+    gib = 1024 ** 3
+    result = _admit(_task("NORMAL"), _reading("GREEN", disk_free_bytes=30 * gib),
+                    attempt=2)
+    assert (result.verdict, result.reason_class) == ("DEFER", "STORAGE")
+    assert result.reconsider_after_s == ma.backoff(2)
+
+
+def test_remote_normal_unknown_estimate_applies_projected_free_floor():
+    gib = 1024 ** 3
+    result = _admit(_task("NORMAL", local_execution=False),
+                    _reading("GREEN", disk_free_bytes=30 * gib))
+    assert (result.verdict, result.reason_class) == ("DEFER", "STORAGE")
+
+
+def test_storage_observe_notes_privacy_and_failure_class(monkeypatch, tmp_path):
+    home = ma.observe(run=_recorded_runner)
+    assert "storage volume: home" in home.notes
+    assert str(ma.Path.home()) not in " ".join(home.notes)
+    volume = tmp_path / "explicit-volume"
+    volume.mkdir()
+    explicit = ma.observe(run=_recorded_runner, volume=volume)
+    assert f"storage volume: {volume}" in explicit.notes
+    monkeypatch.setattr(ma.os, "statvfs", lambda _volume: (_ for _ in ()).throw(PermissionError()))
+    failed = ma.observe(run=_recorded_runner, volume=volume)
+    assert "storage: volume capacity unavailable (PermissionError)" in failed.notes
+
+
+def test_storage_latest_freshness_and_hud_unknown_and_flooring():
+    gib = 1024 ** 3
+    history = [_observation(100, disk_free_bytes=80 * gib),
+               _observation(110, disk_free_bytes=21 * gib)]
+    reading = ma.classify(history, now=110)
+    assert reading.disk_free_bytes == 21 * gib
+    stale = ma.classify(history, now=1011)
+    assert stale.disk_free_bytes == ma.UNKNOWN
+    hud = ma.hud_fields(_reading(disk_free_bytes=237 * gib // 10), [])
+    assert hud["storage_free_gib"] == 23
+    assert ma.hud_fields(_reading(disk_free_bytes=ma.UNKNOWN), [])["storage_free_gib"] == "UNKNOWN"
+
+
+def test_storage_standins_must_be_positive():
+    for name in ("storage_unknown_estimate_bytes", "storage_light_allowance_bytes"):
+        with pytest.raises(ma.IntegrityError):
+            ma.Thresholds(**{name: 0})
+
+
+def test_observe_home_failure_keeps_module_usable(monkeypatch):
+    monkeypatch.setattr(ma.Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(
+        RuntimeError("HOME unavailable"))))
+    observation = ma.observe(run=_recorded_runner)
+    assert observation.disk_free_bytes == ma.UNKNOWN
+    assert observation.disk_total_bytes == ma.UNKNOWN
+    assert "storage: volume capacity unavailable (RuntimeError)" in observation.notes
+    assert ma.classify([_observation()], now=1000).mode == "GREEN"
+    assert _admit(_task("NORMAL"), _reading()).verdict == "ADMIT"
+
+
+def test_cli_admit_reads_task_disk_estimate(tmp_path, capsys, monkeypatch):
+    task_path = tmp_path / "task.json"
+    task_path.write_text(json.dumps({**asdict(_task("NORMAL")), "est_disk_bytes": 123}),
+                         encoding="utf-8")
+    log_path = tmp_path / "log.jsonl"
+    log_path.write_text(json.dumps(asdict(_observation(NOW))) + "\n", encoding="utf-8")
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(POLICY_DATA), encoding="utf-8")
+    monkeypatch.setattr(ma.time, "time", lambda: NOW)
+    assert ma._cli(["admit", "--task", str(task_path), "--date-policy", str(policy_path),
+                    "--log", str(log_path), "--now", str(NOW)]) == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "ADMIT"

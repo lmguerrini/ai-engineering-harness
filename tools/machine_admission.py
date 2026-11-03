@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -107,6 +108,11 @@ def _metric(value: Any, name: str, maximum: float | None = None) -> None:
         raise IntegrityError("metric must be within its finite range or UNKNOWN", field=name)
 
 
+def _byte_metric(value: Any, name: str) -> None:
+    if value != UNKNOWN and (not _number(value) or not isinstance(value, int) or value < 0):
+        raise IntegrityError("byte metric must be a non-negative integer or UNKNOWN", field=name)
+
+
 @dataclass(frozen=True)
 class MachineObservation:
     """Aggregate evidence from one collector clock reading, never invented zeros."""
@@ -128,6 +134,8 @@ class MachineObservation:
     battery_pct: Any = UNKNOWN
     low_power_mode: Any = UNKNOWN
     notes: tuple[str, ...] = ()
+    disk_free_bytes: Any = UNKNOWN
+    disk_total_bytes: Any = UNKNOWN
 
     def __post_init__(self) -> None:
         if not _number(self.observed_at) or self.source not in (SOURCE, RECORDED):
@@ -136,6 +144,8 @@ class MachineObservation:
             raise IntegrityError("observation platform must be text")
         for name in NUMERIC_METRICS:
             _metric(getattr(self, name), name, 100 if name in PERCENTAGES else None)
+        for name in ("disk_free_bytes", "disk_total_bytes"):
+            _byte_metric(getattr(self, name), name)
         if self.mem_pressure_level not in (UNKNOWN, "NORMAL", "WARN", "CRITICAL"):
             raise IntegrityError("memory pressure enum is invalid")
         if self.thermal not in (UNKNOWN, "NOMINAL", "WARNING", "THROTTLED"):
@@ -305,7 +315,8 @@ def _runner(argv: list[str], timeout: float) -> tuple[int | None, str]:
         return RUNNER_FAILED, ""
 
 
-def observe(*, run: Callable | None = None, clock: Callable | None = None) -> MachineObservation:
+def observe(*, run: Callable | None = None, clock: Callable | None = None,
+            volume: str | Path | None = None) -> MachineObservation:
     """Collect once with bounded nonprivileged commands and no process inventory.
 
     A custom runner is called as run(argv, timeout) and returns (status, stdout). It returns
@@ -313,13 +324,23 @@ def observe(*, run: Callable | None = None, clock: Callable | None = None) -> Ma
     Any status other than 0 makes that metric UNKNOWN.
     """
     observed_at = (clock or time.time)()
-    if sys.platform != "darwin":
-        return MachineObservation(
-            observed_at, SOURCE, sys.platform, notes=("unsupported platform",)
-        )
-    runner = run or _runner
     metrics = {}
     notes = []
+    try:
+        measured_volume = Path.home() if volume is None else volume
+        capacity = os.statvfs(measured_volume)
+        metrics["disk_free_bytes"] = capacity.f_bavail * capacity.f_frsize
+        metrics["disk_total_bytes"] = capacity.f_blocks * capacity.f_frsize
+        notes.append("storage volume: home" if volume is None
+                     else f"storage volume: {volume}")
+    except Exception as exc:
+        notes.append(f"storage: volume capacity unavailable ({type(exc).__name__})")
+    if sys.platform != "darwin":
+        return MachineObservation(
+            observed_at, SOURCE, sys.platform, **metrics,
+            notes=tuple((*notes, "unsupported platform"))
+        )
+    runner = run or _runner
     for name, (path, arguments) in COMMANDS.items():
         try:
             status, text = runner([path, *arguments], 3)
@@ -369,6 +390,13 @@ class Thresholds:
     disk_yellow_exit: float = 150
     disk_red: float = 600
     disk_red_exit: float = 450
+    # Storage defaults are proposals pending a founder decision.
+    storage_warn_bytes: int = 50 * 1024 ** 3
+    storage_critical_bytes: int = 20 * 1024 ** 3
+    storage_dispatch_floor_bytes: int = 15 * 1024 ** 3
+    storage_margin: float = 3
+    storage_unknown_estimate_bytes: int = 8 * 1024 ** 3
+    storage_light_allowance_bytes: int = 256 * 1024 ** 2
 
     def __post_init__(self) -> None:
         for name, value in asdict(self).items():
@@ -376,6 +404,18 @@ class Thresholds:
                 raise IntegrityError("thresholds must be finite non-negative numbers", field=name)
             if name.startswith(("cpu_", "gpu_", "mem_", "battery_")) and value > 100:
                 raise IntegrityError("percentage threshold exceeds 100", field=name)
+        for name in ("storage_warn_bytes", "storage_critical_bytes",
+                     "storage_dispatch_floor_bytes", "storage_unknown_estimate_bytes",
+                     "storage_light_allowance_bytes"):
+            _byte_metric(getattr(self, name), name)
+        for name in ("storage_unknown_estimate_bytes", "storage_light_allowance_bytes"):
+            if getattr(self, name) == 0:
+                raise IntegrityError("storage UNKNOWN stand-in must be positive", field=name)
+        if self.storage_margin < 1:
+            raise IntegrityError("storage_margin must be at least one", field="storage_margin")
+        if not (self.storage_dispatch_floor_bytes <= self.storage_critical_bytes
+                <= self.storage_warn_bytes):
+            raise IntegrityError("storage thresholds must be ordered")
         if self.stale_after_s < MIN_STALE_AFTER_S:
             raise IntegrityError("stale_after_s must be at least MIN_STALE_AFTER_S",
                                  field="stale_after_s")
@@ -420,6 +460,7 @@ class ModeReading:
     thermal: Any = UNKNOWN
     steps_to_recover: Any = None
     future_dropped: int = 0
+    disk_free_bytes: Any = UNKNOWN
 
 
 @dataclass(frozen=True)
@@ -667,6 +708,7 @@ def classify(
         thresholds.sustained_window_s, newest.cpu_count, newest.physical_mem_mb,
         newest.gpu_util_pct, newest.thermal,
         _steps_to_recover(state, thresholds.recover_after, newest, stale=False), dropped,
+        newest.disk_free_bytes,
     )
 
 
@@ -705,6 +747,7 @@ class TaskProfile:
     depends_on: tuple[str, ...] = ()
     priority: int = 0
     authorization: str = "AUTHORIZED"
+    est_disk_bytes: Any = UNKNOWN
 
     def __post_init__(self) -> None:
         if (not isinstance(self.task_id, str) or not self.task_id
@@ -717,6 +760,7 @@ class TaskProfile:
                 raise IntegrityError("task boolean is invalid", field=name)
         for name in ("est_duration_s", "peak_cpu_cores", "peak_rss_mb"):
             _metric(getattr(self, name), name)
+        _byte_metric(self.est_disk_bytes, "est_disk_bytes")
         if not isinstance(self.depends_on, (list, tuple)) or any(
             not isinstance(task_id, str) for task_id in self.depends_on
         ):
@@ -1051,7 +1095,7 @@ def active_from(data: list[dict]) -> list[dict]:
         raise IntegrityError("active workloads must be a list")
     allowed = {"task_id", "resource_class", "cpu_cores", "rss_mb", "peak_cpu_cores",
                "peak_rss_mb", "checkpointable", "safe_stop", "started_at", "class_coerced",
-               "state", "gone_pids"}
+               "state", "gone_pids", "reserved_disk_bytes"}
     copied = []
     for item in data:
         _closed(item, allowed, ("task_id",), "active workload")
@@ -1059,6 +1103,7 @@ def active_from(data: list[dict]) -> list[dict]:
             raise IntegrityError("active task id must be text")
         for name in ("cpu_cores", "rss_mb", "peak_cpu_cores", "peak_rss_mb", "started_at"):
             _metric(item.get(name, UNKNOWN), name)
+        _byte_metric(item.get("reserved_disk_bytes", UNKNOWN), "reserved_disk_bytes")
         if "checkpointable" in item and not isinstance(item["checkpointable"], bool):
             raise IntegrityError("active checkpointable must be boolean")
         if "safe_stop" in item and not isinstance(item["safe_stop"], str):
@@ -1116,12 +1161,12 @@ def admit(
         for name, value in budgets.items():
             if not _number(value) or value < 0:
                 raise IntegrityError("budget must be a finite non-negative number", field=name)
-    advice = _advice(reading, active)
+    advice = list(_advice(reading, active))
     # A workload that already exited holds no capacity; it is only named in the advice.
     active = [workload for workload in active if not _exited(workload)]
 
     def _result(verdict, reason, why, reconsider=None):
-        return Admission(verdict, reason, why, reconsider, advice)
+        return Admission(verdict, reason, why, reconsider, tuple(advice))
 
     if task.authorization != "AUTHORIZED":
         return _result("REFUSE", "AUTHORIZATION", "Task is not authorized.")
@@ -1133,6 +1178,42 @@ def admit(
     missing = [task_id for task_id in task.depends_on if task_id not in done]
     if missing:
         return _result("DEFER", "DEPENDENCY", "A required task is not complete.")
+    estimate = task.est_disk_bytes
+    if estimate == UNKNOWN:
+        estimate = (thresholds.storage_light_allowance_bytes if task.resource_class == "LIGHT"
+                    else thresholds.storage_unknown_estimate_bytes)
+    reserved = 0
+    for workload in active:
+        reservation = _get(workload, "reserved_disk_bytes")
+        _byte_metric(reservation, "reserved_disk_bytes")
+        if reservation == UNKNOWN:
+            reservation = (thresholds.storage_light_allowance_bytes
+                           if _resource_class(workload) == "LIGHT"
+                           else thresholds.storage_unknown_estimate_bytes)
+        reserved += reservation
+    free = reading.disk_free_bytes
+    _byte_metric(free, "disk_free_bytes")
+    if free == UNKNOWN:
+        if task.resource_class in ("NORMAL", "HEAVY"):
+            return _result("DEFER", "STORAGE_UNKNOWN",
+                           "Available storage could not be observed.", wait)
+        if estimate > thresholds.storage_light_allowance_bytes:
+            return _result("DEFER", "STORAGE_UNKNOWN",
+                           "Available storage could not be observed for this LIGHT estimate.", wait)
+        advice.append("STORAGE_UNKNOWN")
+    else:
+        if free < thresholds.storage_critical_bytes and task.resource_class in ("NORMAL", "HEAVY"):
+            return _result("DEFER", "STORAGE", f"Available storage {free} bytes is below the "
+                           f"critical threshold {thresholds.storage_critical_bytes} bytes.", wait)
+        projected_free = free - reserved - thresholds.storage_margin * estimate
+        if projected_free < thresholds.storage_dispatch_floor_bytes:
+            return _result(
+                "DEFER", "STORAGE",
+                f"Storage headroom is insufficient: free={free} bytes, reserved={reserved} bytes, "
+                f"estimate={estimate} bytes, projected={projected_free} bytes.", wait,
+            )
+        if free < thresholds.storage_warn_bytes:
+            advice.append("STORAGE_WARN")
     if not task.local_execution:
         if reading.mode != "CRITICAL":
             return _result("ADMIT", "REMOTE_NEGLIGIBLE", "Remote inference has no local cost.")
@@ -1218,10 +1299,13 @@ def rank(candidates: Sequence[TaskProfile], *, done: set[str]) -> list[TaskProfi
 
 
 def hud_fields(reading: ModeReading, admissions: Sequence[Admission]) -> dict:
-    """Project only mode and deferred counts, without claiming progress."""
+    """Project mode, storage and deferred counts, without claiming progress."""
     deferred = [admission for admission in admissions if admission.verdict == "DEFER"]
+    storage = (reading.disk_free_bytes // 1024 ** 3
+               if reading.disk_free_bytes != UNKNOWN else UNKNOWN)
     return {"resource_mode": reading.mode, "deferred": len(deferred),
-            "deferred_reasons": sorted({admission.reason_class for admission in deferred})}
+            "deferred_reasons": sorted({admission.reason_class for admission in deferred}),
+            "storage_free_gib": storage}
 
 
 def _cli(argv):
@@ -1229,6 +1313,7 @@ def _cli(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     collector = commands.add_parser("observe")
     collector.add_argument("--append")
+    collector.add_argument("--volume", default=None)
     mode = commands.add_parser("mode")
     admission = commands.add_parser("admit")
     for command in (mode, admission):
@@ -1242,7 +1327,7 @@ def _cli(argv):
     admission.add_argument("--attempt", type=int, default=0)
     arguments = parser.parse_args(argv)
     if arguments.command == "observe":
-        observation = observe()
+        observation = observe(volume=arguments.volume)
         if arguments.append:
             try:
                 append_observation(arguments.append, observation)
