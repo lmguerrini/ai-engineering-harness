@@ -46,6 +46,7 @@ of the exception — `_PROGRAM_ROOTS`.
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -932,30 +933,82 @@ def _copy_git_state(source: Path, into: Path) -> None:
         # State is copied as data, not as topology.  In particular an index
         # symlink would otherwise remain a route from the scratch pathname to
         # a subject-owned target when the constructed index is refreshed.
-        # `symlinks=False` follows every carried link and writes a regular file
-        # or directory in `into`; a dangling or unreadable target makes
-        # copytree fail instead of being silently omitted.
-        shutil.copytree(
-            source,
-            into,
-            dirs_exist_ok=True,
-            symlinks=False,
-            ignore=_ignore_git_directory_root_entries(source),
-        )
+        # Match copytree's symlinks=False data semantics without its metadata
+        # helpers: copy2/copystat also copy BSD st_flags, and the latter runs on
+        # every directory.  The constructed tree gets bytes, mode and times;
+        # flags are never read back into it.
+        _copy_git_directory(source, into, _ignore_git_directory_root_entries(source))
         _make_copied_state_writable(into)
         _materialise_symbolic_refs(source, into)
-    except (OSError, shutil.Error) as exc:
+    except (OSError, shutil.Error, _GitStateCopyFailure) as exc:
+        failing_path = exc.path if isinstance(exc, _GitStateCopyFailure) else None
+        cause = exc.cause if isinstance(exc, _GitStateCopyFailure) else exc
+        if failing_path is not None and os.path.islink(failing_path):
+            explanation = "a dangling or unreadable symbolic link is refused rather than skipped"
+        elif isinstance(cause, OSError) and (
+                isinstance(cause, PermissionError) or cause.errno in (errno.EPERM, errno.EACCES)):
+            flags = 0
+            if failing_path is not None:
+                try:
+                    flags = getattr(failing_path.lstat(), "st_flags", 0)
+                except OSError:
+                    pass
+            flag_names = [name for name in ("UF_IMMUTABLE", "UF_APPEND")
+                          if flags & getattr(stat, name, 0)]
+            flag_detail = f" ({', '.join(flag_names)})" if flag_names else ""
+            explanation = (f"the git-directory entry could not be read or written{flag_detail} "
+                           f"({type(cause).__name__}: {cause})")
+        else:
+            errno_detail = (f"; errno {cause.errno}: {cause.strerror}"
+                            if isinstance(cause, OSError) and cause.errno is not None else "")
+            explanation = f"{type(cause).__name__}{errno_detail}"
         raise GitRefusal(
-            "the git-directory state could not be materialised as plain files; a dangling "
-            "or unreadable symbolic link is refused rather than skipped",
-            source=str(source), because=f"{type(exc).__name__}: {exc}",
-        ) from exc
+            f"the git-directory state could not be materialised as plain files; {explanation}",
+            source=str(source), because=f"{type(cause).__name__}: {cause}",
+        ) from cause
+
+
+class _GitStateCopyFailure(Exception):
+    """Carry the source entry and underlying failure to the refusal boundary."""
+
+    def __init__(self, path: Path, cause: BaseException):
+        self.path = path
+        self.cause = cause
+        super().__init__(str(cause))
+
+
+def _copy_mode_and_times(source: Path, destination: Path, *, follow_symlinks: bool = True) -> None:
+    """Copy the metadata this boundary carries, deliberately excluding st_flags."""
+    info = source.stat() if follow_symlinks else source.lstat()
+    os.chmod(destination, stat.S_IMODE(info.st_mode), follow_symlinks=follow_symlinks)
+    os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=follow_symlinks)
+
+
+def _copy_git_directory(source: Path, destination: Path, ignore) -> None:
+    """copytree's directory/data behavior with explicit flag-free metadata handling."""
+    if not destination.exists():
+        destination.mkdir()
+    names = os.listdir(source)
+    excluded = ignore(str(source), names)
+    for name in names:
+        if name in excluded:
+            continue
+        source_entry, destination_entry = source / name, destination / name
+        try:
+            if source_entry.is_dir():  # follows directory symlinks, as copytree(symlinks=False) does
+                _copy_git_directory(source_entry, destination_entry, ignore)
+            else:
+                shutil.copyfile(source_entry, destination_entry, follow_symlinks=True)
+                _copy_mode_and_times(source_entry, destination_entry)
+        except OSError as exc:
+            raise _GitStateCopyFailure(source_entry, exc) from exc
+    _copy_mode_and_times(source, destination)
 
 
 def _make_copied_state_writable(root: Path) -> None:
     """Give the harness owner write access to its copied scratch state.
 
-    copytree preserves source modes. The destination is a private
+    The explicit copy carries source modes. The destination is a private
     construction which the harness must finish writing. A read-only subject
     stays read-only while its plain-file scratch copy becomes owner-writable.
     Existing execute bits are preserved and no file becomes executable.
@@ -1181,7 +1234,7 @@ def _build_view(subject: Path, scratch: Path, scope: OwnedTempScope | None = Non
             # perturb the subject it represents, so regular files are copied with
             # their metadata rather than attached to it.
             shutil.copyfile(source, destination, follow_symlinks=False)
-            shutil.copystat(source, destination, follow_symlinks=False)
+            _copy_mode_and_times(source, destination, follow_symlinks=False)
     built: set = set()
     for index, relative in enumerate(dict.fromkeys(nested)):
         try:
@@ -1259,10 +1312,15 @@ class SterileRead:
     scope: OwnedTempScope | None = None
 
     def discard(self) -> None:
+        self.discard_outcome()
+
+    def discard_outcome(self) -> "TempScopeRefused | None":
+        """Discard, returning the recorded refusal, or None when the scratch went."""
         # A refusal to remove the scratch never fails a read that has already
         # answered: it is recorded in the ledger and the residue is left in place.
         if self.scope is not None:
-            self.scope.close_leaving_residue()
+            return self.scope.close_leaving_residue()
+        return None
 
 
 def _environment(scratch: Path, gitdir: Path, worktree: Path | None, cwd: Path, overlay: dict | None,

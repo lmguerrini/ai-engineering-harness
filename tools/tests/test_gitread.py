@@ -3999,6 +3999,32 @@ def test_a_local_read_creates_no_child(tmp_path):
     assert not [event for event in events if event.get("event") == "child_start"]
 
 
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_barrier_scope_closes_when_discard_raises(tmp_path, repo, monkeypatch, failure):
+    class Read:
+        def discard(self):
+            raise failure("injected discard failure")
+
+    barriers = []
+
+    def launch(_command, *, barrier, **_kwargs):
+        barriers.append(Path(barrier))
+        return subprocess.CompletedProcess([], 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *args, **kwargs: Read())
+    monkeypatch.setattr(gitread, "_launch_local", launch)
+    with _pytest.raises(failure, match="injected discard failure"):
+        gitread._run(repo, "status", "--porcelain")
+
+    assert len(barriers) == 1
+    barrier = barriers[0]
+    assert not barrier.exists()
+    ledger = Path(os.environ["RP_TEMP_LEDGER"])
+    events = [json.loads(line) for line in ledger.read_text().splitlines()]
+    barrier_events = [event for event in events if event.get("path") == str(barrier)]
+    assert barrier_events[-1]["event"] == "remove"
+
+
 def test_a_public_overlay_delegates_trace2_event(tmp_path):
     """The public overlay retains the one delegated Git variable, Trace2.
 

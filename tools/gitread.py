@@ -830,9 +830,11 @@ def _run(
         # asks for zero residual scratch and this is where that is kept true.
         # A refusal to remove either scope is recorded in the ledger and the
         # residue is left in place; it never replaces the read's own answer.
-        read.discard()
-        if temporary is not None:
-            temporary.close_leaving_residue()
+        try:
+            read.discard()
+        finally:
+            if temporary is not None:
+                temporary.close_leaving_residue()
     if result.returncode != 0:
         # Some Git commands report their finding on stdout and signal it with a
         # non-zero exit — `diff --check` is the one that matters here. A refusal

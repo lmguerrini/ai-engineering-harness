@@ -94,6 +94,54 @@ SWAP_ERRNOS = frozenset(getattr(errno, name) for name in ("ELOOP", "ENXIO", "EOP
 DIRECTORY_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
                    | getattr(os, "O_CLOEXEC", 0))
 log = logging.getLogger(__name__)
+_REMOVAL_FLAG_SCAN_LIMIT = 10_000
+
+
+class _UnclosedScopes(list):
+    """List result with the number of malformed ledger lines encountered."""
+
+    def __init__(self, values=(), *, malformed_count=0):
+        super().__init__(values)
+        self.malformed_count = malformed_count
+
+
+def unclosed_scopes(ledger_path) -> list[dict]:
+    """Read the ledger and return each scope whose last event is not ``remove``.
+
+    Only the literal ``remove`` event is treated as a successful terminal event;
+    outcomes such as ``remove-with-residual`` remain visible for review.
+    This deliberately opens only the ledger. Malformed lines are skipped and
+    counted on the returned list's ``malformed_count`` attribute; no scope path
+    from a record is inspected or acted on.
+    """
+    latest = {}
+    malformed = 0
+    with open(ledger_path, "rb") as ledger:
+        for line in ledger:
+            try:
+                record = json.loads(line.decode("utf-8", errors="strict"))
+                if (not isinstance(record, dict) or not isinstance(record.get("event"), str)
+                        or any(key in record and record[key] is not None
+                               and not isinstance(record[key], str) for key in ("run_id", "path"))):
+                    raise ValueError("not a lifecycle record")
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                malformed += 1
+                continue
+            run_id = record.get("run_id")
+            path = record.get("path")
+            if run_id is None and path is None:
+                continue
+            # Constructor failure can be logged before run_id is attached. Use
+            # the path as the stable key for both that event and later events.
+            key = path if path is not None else ("run_id", run_id)
+            latest[key] = record
+    open_scopes = [
+        {"path": record.get("path"), "run_id": record.get("run_id"),
+         "last_event": record.get("event"), "outcome": record.get("outcome"),
+         "reason": record.get("reason")}
+        for record in latest.values() if record.get("event") != "remove"
+    ]
+    return _UnclosedScopes(open_scopes, malformed_count=malformed)
 
 
 class TempScopeRefused(RuntimeError):
@@ -135,6 +183,59 @@ def _fd_location(descriptor):
 def _kind(mode):
     return ("symlink" if stat.S_ISLNK(mode) else "directory" if stat.S_ISDIR(mode)
             else "file" if stat.S_ISREG(mode) else "special")
+
+
+def _removal_flag_reason(scope: Path, reason: str, relative: str | None = None) -> str:
+    """Name a removal-blocking BSD flag when a failed close left one in scope."""
+    blocking = ("UF_IMMUTABLE", "UF_APPEND", "UF_NOUNLINK", "SF_IMMUTABLE",
+                "SF_APPEND", "SF_NOUNLINK")
+    values = [(name, getattr(stat, name, 0)) for name in blocking]
+    if (not any(value for _name, value in values)
+            or not any(token in reason.upper() for token in ("EPERM", "OPERATION NOT PERMITTED"))):
+        return reason
+    if relative is not None:
+        parts = Path(relative).parts
+        candidate_names = [str(Path(*parts[:index])) for index in range(len(parts), 0, -1)]
+        candidate_names.append(".")
+        candidates = [(name, scope if name == "." else scope / name) for name in candidate_names]
+    else:
+        candidates = []
+    if candidates:
+        for name, path in candidates:
+            try:
+                flags = getattr(path.lstat(), "st_flags", 0)
+            except OSError:
+                continue
+            for flag_name, value in values:
+                if value and flags & value:
+                    return f"{reason}; removal-blocking flag {flag_name} on entry {name}"
+        return reason
+
+    # os.walk does not follow links it encounters, but it does follow a
+    # symlink supplied as its top-level path. Check the top without following
+    # it before starting the fallback scan.
+    try:
+        top = scope.lstat()
+        if stat.S_ISLNK(top.st_mode) or not stat.S_ISDIR(top.st_mode):
+            return reason
+        examined = 0
+        for directory, directories, files in os.walk(scope, followlinks=False):
+            for name in [".", *directories, *files]:
+                if examined >= _REMOVAL_FLAG_SCAN_LIMIT:
+                    return f"{reason}; removal flag scan truncated after {_REMOVAL_FLAG_SCAN_LIMIT} entries"
+                examined += 1
+                path = Path(directory) if name == "." else Path(directory) / name
+                entry = "." if path == scope else str(path.relative_to(scope))
+                try:
+                    flags = getattr(path.lstat(), "st_flags", 0)
+                except OSError:
+                    continue
+                for flag_name, value in values:
+                    if value and flags & value:
+                        return f"{reason}; removal-blocking flag {flag_name} on entry {entry}"
+    except OSError:
+        pass
+    return reason
 
 
 def _root_path(root):
@@ -231,11 +332,27 @@ class OwnedTempScope:
             ledger_info = os.stat(self.ledger)
             self.ledger_identity = (ledger_info.st_dev, ledger_info.st_ino)
         except BaseException as exc:
+            cleanup_interrupt = None
             try:
-                self._event("partial", path=str(self.path), outcome="creation-incomplete",
+                self._event("partial", path=str(self.path), run_id=self.run_id,
+                            outcome="creation-incomplete",
                             reason=f"{type(exc).__name__}: {exc}")
-            except OSError:
+            except BaseException as record_exc:
+                if not isinstance(record_exc, Exception) and cleanup_interrupt is None:
+                    cleanup_interrupt = record_exc
                 log.exception("temporary scope creation left an unrecorded orphan: %s", self.path)
+            # `mkdtemp` has already created an owned directory, even though the
+            # constructor did not finish returning its handle. Attempt the same
+            # guarded close path so a marker/ledger initialization failure is
+            # visible as refused or partial rather than silently abandoned.
+            try:
+                self.close_leaving_residue()
+            except BaseException as close_exc:
+                if not isinstance(close_exc, Exception) and cleanup_interrupt is None:
+                    cleanup_interrupt = close_exc
+                log.exception("could not close an incompletely initialized temporary scope: %s", self.path)
+            if cleanup_interrupt is not None:
+                raise cleanup_interrupt from exc
             if isinstance(exc, KeyboardInterrupt):
                 raise
             raise TempScopeRefused(f"temporary scope creation failed; inspect {self.path}: {exc}") from exc
@@ -486,7 +603,14 @@ class OwnedTempScope:
             elif expected[2] == "file":
                 held = self._hold_file(name, directory_fd, expected, relative)
             try:
-                _remove_entry(name, directory_fd, is_directory)
+                try:
+                    _remove_entry(name, directory_fd, is_directory)
+                except OSError as exc:
+                    refusal = TempScopeRefused(
+                        f"removal failed: {type(exc).__name__}: {exc}"
+                    )
+                    refusal.relative_entry = relative
+                    raise refusal from exc
                 if held is not None:
                     self._check_survivor(held, relative)
             finally:
@@ -602,17 +726,51 @@ class OwnedTempScope:
                     f"removed-unrecorded: the scope was removed but the removal could not be recorded: {exc}"
                 ) from exc
         except TempScopeRefused as exc:
+            plain_reason = str(exc)
+            try:
+                reason = _removal_flag_reason(self.path, plain_reason, getattr(exc, "relative_entry", None))
+            except BaseException:
+                if not failure_recorded:
+                    try:
+                        self._record_failure("partial" if intent else "refused",
+                                             "partial-removal" if intent else "left-for-HITL",
+                                             plain_reason)
+                    except OSError:
+                        log.exception("could not record temporary scope refusal")
+                raise
             if not failure_recorded:
                 try:
                     self._record_failure("partial" if intent else "refused",
-                                         "partial-removal" if intent else "left-for-HITL", str(exc))
+                                         "partial-removal" if intent else "left-for-HITL", reason)
                 except OSError:
                     log.exception("could not record temporary scope refusal")
+            if reason != str(exc):
+                raise TempScopeRefused(reason) from exc
             raise
-        except KeyboardInterrupt:
+        except Exception as exc:
+            plain_reason = f"{type(exc).__name__}: {exc}"
+            try:
+                reason = _removal_flag_reason(self.path, plain_reason)
+            except BaseException:
+                try:
+                    self._record_failure("partial" if intent else "refused",
+                                         "partial-removal" if intent else "left-for-HITL",
+                                         plain_reason)
+                except OSError:
+                    log.exception("could not record temporary scope close failure")
+                raise
+            try:
+                self._record_failure("partial" if intent else "refused",
+                                     "partial-removal" if intent else "left-for-HITL",
+                                     reason)
+            except OSError:
+                log.exception("could not record temporary scope close failure")
+            raise TempScopeRefused(f"temporary scope close failed: {reason}") from exc
+        except BaseException as exc:
+            interrupted = f"{type(exc).__name__} during close"
             try:
                 self._record_failure("partial" if intent else "refused", "interrupted",
-                                     "KeyboardInterrupt during close")
+                                     interrupted)
             except OSError:
                 log.exception("could not record interrupted temporary scope close")
             try:
@@ -621,14 +779,6 @@ class OwnedTempScope:
             except OSError:
                 log.exception("could not record interrupted temporary scope close")
             raise
-        except Exception as exc:
-            try:
-                self._record_failure("partial" if intent else "refused",
-                                     "partial-removal" if intent else "left-for-HITL",
-                                     f"{type(exc).__name__}: {exc}")
-            except OSError:
-                log.exception("could not record temporary scope close failure")
-            raise TempScopeRefused(f"temporary scope close failed: {exc}") from exc
         finally:
             for descriptor in descriptors:
                 os.close(descriptor)

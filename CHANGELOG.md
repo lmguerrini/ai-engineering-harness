@@ -18,6 +18,9 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/sterile.py` copies git state and views as data, mode and times only, so BSD flags on a subject's
+  repository no longer make the scratch copy immutable; a blocked cleanup names the flag that blocked it.
+  `tools/tests/test_sterile_flags.py` pins it.
 - `tools/temp_scope.py` — temporary work is created only under a declared root with a declared ledger,
   verified by identity before cleanup, removed descriptor-relative, and every outcome is recorded
   (removed, residual, partial, refused, interrupted). Automatic cleanup is not enabled by this release.
@@ -208,6 +211,8 @@ each lands:
   `commit_gate.py`, `outgoing_scan.py`, `workspace_report.py`, `artifact_lifecycle.py`, `activity.py` and
   the Mission Control Git reader. Without it they refuse; `pack_pin.py` then reports an unestablished
   identity and `design_record.py` an unresolvable base revision rather than naming the missing scope.
+- `tools/sterile.py`: `SterileRead.discard()` keeps its 2.5.0 signature; `discard_outcome()` is new and
+  returns the recorded cleanup refusal, or None when the scratch was removed.
 - `tools/routing.py`: an observation's `derivation` may now carry `vendor` and `gateway`; a leg declared
   cross-provider is refused when both sides share a **vendor**, whatever gateway served them (`provider` is
   read as the alias of `vendor`), and the refusal names the vendor. **One existing answer changes:**

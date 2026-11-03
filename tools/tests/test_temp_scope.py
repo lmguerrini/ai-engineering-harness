@@ -94,6 +94,28 @@ def test_create_and_close_append_durable_lifecycle_events(tmp_path):
     assert not scope.path.exists()
 
 
+def test_constructor_attempts_close_after_scope_directory_was_created(monkeypatch):
+    real_event = OwnedTempScope._event
+    close_calls = []
+    real_close_leaving = OwnedTempScope.close_leaving_residue
+
+    def fail_create(self, event, **data):
+        if event == "create":
+            raise RuntimeError("injected create-record failure")
+        return real_event(self, event, **data)
+
+    def count_close(self):
+        close_calls.append(self.path)
+        return real_close_leaving(self)
+
+    monkeypatch.setattr(OwnedTempScope, "_event", fail_create)
+    monkeypatch.setattr(OwnedTempScope, "close_leaving_residue", count_close)
+    with pytest.raises(TempScopeRefused):
+        OwnedTempScope()
+    assert len(close_calls) == 1
+    assert _records(Path(os.environ["RP_TEMP_LEDGER"]))[-1]["event"] == "refused"
+
+
 def test_close_records_inventory_and_durable_removing_before_any_removal(monkeypatch):
     scope = OwnedTempScope()
     payload = scope.path / "payload"
@@ -221,6 +243,249 @@ def test_keep_mode_preserves_scope_and_records_kept():
     scope.close(keep=True)
     assert scope.path.is_dir()
     assert _records(Path(os.environ["RP_TEMP_LEDGER"]))[-1]["event"] == "kept"
+
+
+def test_unclosed_scopes_reports_last_events_and_counts_malformed_without_touching_paths(tmp_path):
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text("\n".join(json.dumps(row) for row in (
+        {"event": "create", "run_id": "removed", "path": "/never/open/removed"},
+        {"event": "remove", "run_id": "removed", "path": "/never/open/removed", "outcome": "removed"},
+        {"event": "create", "run_id": "refused", "path": "/never/open/refused"},
+        {"event": "refused", "run_id": "refused", "path": "/never/open/refused",
+         "outcome": "left-for-HITL", "reason": "blocked"},
+        {"event": "create", "run_id": "partial", "path": "/never/open/partial"},
+        {"event": "partial", "run_id": "partial", "path": "/never/open/partial",
+         "outcome": "partial-removal", "reason": "interrupted"},
+        {"event": "create", "run_id": "created", "path": "/never/open/created"},
+    )) + "\nnot-json\n")
+    ledger.write_bytes(ledger.read_bytes() + b"\xff\n")
+    result = temp_scope.unclosed_scopes(ledger)
+    assert result == [
+        {"path": "/never/open/refused", "run_id": "refused", "last_event": "refused",
+         "outcome": "left-for-HITL", "reason": "blocked"},
+        {"path": "/never/open/partial", "run_id": "partial", "last_event": "partial",
+         "outcome": "partial-removal", "reason": "interrupted"},
+        {"path": "/never/open/created", "run_id": "created", "last_event": "create",
+         "outcome": None, "reason": None},
+    ]
+    assert result.malformed_count == 2
+
+
+def test_unclosed_scopes_merges_constructor_partial_and_rejects_bad_fields(tmp_path):
+    ledger = tmp_path / "ledger.jsonl"
+    path = "/never/open/constructor"
+    rows = [
+        {"event": "create", "run_id": "r1", "path": path},
+        {"event": "partial", "path": path, "outcome": "creation-incomplete"},
+        {"event": "create", "run_id": ["not", "hashable"], "path": "/bad1"},
+        {"event": "create", "run_id": "bad", "path": ["not", "a", "path"]},
+    ]
+    ledger.write_bytes(("\n".join(json.dumps(row) for row in rows) + "\n").encode() + b'{"event":"create","path":"\xff"}\n')
+    result = temp_scope.unclosed_scopes(ledger)
+    assert result == [{"path": path, "run_id": None, "last_event": "partial",
+                      "outcome": "creation-incomplete", "reason": None}]
+    assert result.malformed_count == 3
+
+
+def test_removal_flag_scan_tolerates_stat_without_st_flags(tmp_path, monkeypatch):
+    scope = tmp_path / "scope"
+    scope.mkdir()
+    (scope / "entry").write_text("x")
+    monkeypatch.setattr(temp_scope.stat, "UF_IMMUTABLE", 1, raising=False)
+    original_lstat = Path.lstat
+
+    def no_flags(path):
+        info = original_lstat(path)
+        if path.name == "entry":
+            return SimpleNamespace(st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", no_flags)
+    assert temp_scope._removal_flag_reason(scope, "EPERM: denied", "entry") == "EPERM: denied"
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_enrichment_interrupt_records_failure_and_inventory(tmp_path, monkeypatch, interrupt):
+    scope = OwnedTempScope()
+    (scope.path / "entry").write_text("payload")
+    ledger = Path(os.environ["RP_TEMP_LEDGER"])
+
+    def fail_remove(name, dir_fd, is_dir):
+        raise PermissionError(1, "operation not permitted")
+
+    def interrupt_enrichment(*args, **kwargs):
+        raise interrupt("injected enrichment interruption")
+
+    monkeypatch.setattr(temp_scope, "_remove_entry", fail_remove)
+    monkeypatch.setattr(temp_scope, "_removal_flag_reason", interrupt_enrichment)
+    with pytest.raises(interrupt, match="injected enrichment interruption"):
+        scope.close()
+    events = _records(ledger)
+    assert events[-1]["event"] == "partial"
+    assert events[-1]["inventory_file"]
+    assert Path(events[-1]["inventory_file"]).is_file()
+    assert scope.path.is_dir()
+
+
+def test_removal_flag_candidates_skip_os_walk(tmp_path, monkeypatch):
+    scope = tmp_path / "scope"
+    scope.mkdir()
+    (scope / "entry").write_text("x")
+    monkeypatch.setattr(temp_scope.stat, "UF_IMMUTABLE", 1, raising=False)
+
+    def forbidden_walk(*args, **kwargs):
+        pytest.fail("candidate enrichment must not walk the scope")
+
+    monkeypatch.setattr(os, "walk", forbidden_walk)
+    assert temp_scope._removal_flag_reason(scope, "EPERM: denied", "entry") == "EPERM: denied"
+
+
+def test_removal_flag_scan_does_not_follow_symlinked_scope_top(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "scope-link"
+    link.symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(temp_scope.stat, "UF_IMMUTABLE", 1, raising=False)
+
+    def forbidden_walk(*args, **kwargs):
+        pytest.fail("a symlinked scope top must not be walked")
+
+    monkeypatch.setattr(os, "walk", forbidden_walk)
+    assert temp_scope._removal_flag_reason(link, "EPERM: denied") == "EPERM: denied"
+
+
+def test_removal_flag_scan_caps_entries_and_reports_truncation(tmp_path, monkeypatch):
+    scope = tmp_path / "scope"
+    scope.mkdir()
+    names = [f"entry-{index}" for index in range(20)]
+    monkeypatch.setattr(temp_scope.stat, "UF_IMMUTABLE", 1, raising=False)
+    monkeypatch.setattr(temp_scope, "_REMOVAL_FLAG_SCAN_LIMIT", 3)
+    monkeypatch.setattr(os, "walk", lambda *_args, **_kwargs: iter([(str(scope), [], names)]))
+    original_lstat = Path.lstat
+    inspected = []
+
+    def count_lstat(path):
+        if path != scope:
+            inspected.append(path)
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", count_lstat)
+    reason = temp_scope._removal_flag_reason(scope, "EPERM: denied")
+    assert reason == "EPERM: denied; removal flag scan truncated after 3 entries"
+    assert len(inspected) <= 3
+
+
+def test_removal_flag_reason_still_names_blocking_flag_and_entry(tmp_path, monkeypatch):
+    scope = tmp_path / "scope"
+    scope.mkdir()
+    (scope / "entry").write_text("x")
+    monkeypatch.setattr(temp_scope.stat, "UF_IMMUTABLE", 1, raising=False)
+    original_lstat = Path.lstat
+
+    def flagged(path):
+        info = original_lstat(path)
+        if path.name == "entry":
+            return SimpleNamespace(st_mode=info.st_mode, st_flags=1)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", flagged)
+    assert temp_scope._removal_flag_reason(scope, "EPERM: denied", "entry") == (
+        "EPERM: denied; removal-blocking flag UF_IMMUTABLE on entry entry")
+
+
+@pytest.mark.parametrize("interrupt_stage", ["partial-event", "close"])
+def test_constructor_cleanup_propagates_keyboard_interrupt_and_keeps_scope(
+        monkeypatch, interrupt_stage):
+    original_event = OwnedTempScope._event
+    original_close = OwnedTempScope.close_leaving_residue
+    captured = []
+    removed = []
+    close_attempts = []
+
+    def fail_create(self, event, **data):
+        if event == "create":
+            captured.append(self.path)
+            raise RuntimeError("injected constructor failure")
+        if event == "partial" and interrupt_stage == "partial-event":
+            raise KeyboardInterrupt("partial write interrupted")
+        return original_event(self, event, **data)
+
+    def observe_close(self):
+        close_attempts.append(self.path)
+        if interrupt_stage == "close":
+            raise KeyboardInterrupt("cleanup interrupted")
+        return original_close(self)
+
+    monkeypatch.setattr(OwnedTempScope, "_event", fail_create)
+    monkeypatch.setattr(OwnedTempScope, "close_leaving_residue", observe_close)
+    monkeypatch.setattr(temp_scope, "_remove_entry",
+                        lambda name, dir_fd, is_dir: removed.append(name))
+    with pytest.raises(KeyboardInterrupt):
+        OwnedTempScope()
+    assert captured and captured[0].is_dir()
+    assert close_attempts == captured
+    assert not removed
+
+
+@pytest.mark.parametrize("interrupt_stage", ["partial-event", "close"])
+def test_constructor_cleanup_propagates_system_exit_and_keeps_scope(
+        monkeypatch, interrupt_stage):
+    original_event = OwnedTempScope._event
+    captured = []
+    removed = []
+    close_attempts = []
+
+    def fail_create(self, event, **data):
+        if event == "create":
+            captured.append(self.path)
+            raise RuntimeError("injected constructor failure")
+        if event == "partial" and interrupt_stage == "partial-event":
+            raise SystemExit("partial write exited")
+        return original_event(self, event, **data)
+
+    def observe_close(self):
+        close_attempts.append(self.path)
+        if interrupt_stage == "close":
+            raise SystemExit("cleanup exited")
+        return None
+
+    monkeypatch.setattr(OwnedTempScope, "_event", fail_create)
+    monkeypatch.setattr(OwnedTempScope, "close_leaving_residue", observe_close)
+    monkeypatch.setattr(temp_scope, "_remove_entry",
+                        lambda name, dir_fd, is_dir: removed.append(name))
+    with pytest.raises(SystemExit):
+        OwnedTempScope()
+    assert captured and captured[0].is_dir()
+    assert close_attempts == captured
+    assert not removed
+
+
+def test_exception_close_enrichment_interrupt_records_plain_partial_and_inventory(monkeypatch):
+    scope = OwnedTempScope()
+    ledger = Path(os.environ["RP_TEMP_LEDGER"])
+
+    def fail_purge(*args, **kwargs):
+        raise RuntimeError("injected close runtime failure")
+
+    def interrupt_enrichment(*args, **kwargs):
+        raise KeyboardInterrupt("injected enrichment interruption")
+
+    monkeypatch.setattr(OwnedTempScope, "_purge", fail_purge)
+    monkeypatch.setattr(temp_scope, "_removal_flag_reason", interrupt_enrichment)
+    with pytest.raises(KeyboardInterrupt, match="injected enrichment interruption"):
+        scope.close()
+
+    events = [event for event in _records(ledger) if event.get("path") == str(scope.path)]
+    terminal = [event for event in events if event["event"] in {"remove", "remove-with-residual",
+                                                                 "refused", "partial", "kept"}]
+    assert len(terminal) == 1
+    record = terminal[0]
+    assert record["event"] == "partial"
+    assert record["outcome"] == "partial-removal"
+    assert record["reason"] == "RuntimeError: injected close runtime failure"
+    assert record["inventory_file"]
+    assert Path(record["inventory_file"]).is_file()
+    assert scope.path.is_dir()
 
 
 def test_swapped_inode_is_refused(tmp_path):
@@ -546,7 +811,7 @@ def test_creation_ledger_failure_records_orphan_scope(monkeypatch):
     with pytest.raises(TempScopeRefused, match="creation failed"):
         OwnedTempScope()
     events = _records(Path(os.environ["RP_TEMP_LEDGER"]))
-    assert events[-1]["event"] == "partial"
+    assert [event["event"] for event in events[-2:]] == ["partial", "refused"]
     assert Path(events[-1]["path"]).is_dir()
 
 
@@ -1232,7 +1497,7 @@ def test_sterile_discard_refusal_is_recorded_and_does_not_raise(tmp_path, monkey
     monkeypatch.setattr(sterile, "_confirm_head", lambda *a, **k: None)
     read = sterile.build(tmp_path)
     (read.scratch / ".git").mkdir()
-    assert read.discard() is None
+    assert isinstance(read.discard_outcome(), TempScopeRefused)
     assert read.scratch.is_dir()
     assert _records(Path(os.environ["RP_TEMP_LEDGER"]))[-1]["event"] == "refused"
 
