@@ -1088,3 +1088,19 @@ read UNKNOWN on the shared console for days, while the positions were in fact re
 
 **Reverses on:** a quarantined element being found to have contributed to a derived figure — which is the
 class `projection becoming authority`, and a release-blocking defect.
+
+---
+
+## D37 — genuine dormant templates may prove a second seam (RP2.6.0)
+
+**Decided.** Dormant provider templates are kept where they are genuine. A dormant template
+for an Anthropic Console prepaid API route (`templates/providers/console-api-prepaid.dormant.json`)
+is added: billing `prepaid_existing`, `authorised_by: null`, no credential reference, and the Console's
+unverified billing controls left `null`. It routes nothing until a founder activation decision. A template
+for a native command-line worker (Codex CLI) is not added: the protocol vocabulary has no native-CLI
+entry, and D31 makes adding one a Core change. D34's "everything else is deferred" is narrowed by this
+decision for this one dormant template only; no adapter, qualification, or credential is added.
+
+**Founder authority.** 2026-10-26 (the decision to keep dormant provider templates where they are genuine).
+
+**Reverses on:** a founder decision activating or removing the template.

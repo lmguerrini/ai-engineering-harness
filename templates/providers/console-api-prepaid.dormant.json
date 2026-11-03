@@ -1,0 +1,31 @@
+{
+  "schema": "runtime-pack-provider-1",
+  "provider_id": "anthropic-claude-api",
+  "vendor": "anthropic",
+  "gateway": "api.anthropic.com",
+  "surfaces": [
+    { "surface": "claude-code", "client": "claude-code@api.anthropic.com", "protocol": "anthropic-compatible" }
+  ],
+  "adapter": "anthropic-compatible-worker",
+  "credential": {
+    "kind": "subscription_key",
+    "env_file_ref": null,
+    "generic_env_forbidden": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+  },
+  "billing": {
+    "billing_mode": "prepaid_existing",
+    "billing_pool_id": "anthropic-console-prepaid-balance",
+    "windows": ["monthly"],
+    "authorised_by": null,
+    "overage_enabled": null,
+    "auto_topup_enabled": null,
+    "metered_fallback_enabled": null
+  },
+  "capacity_observer": {
+    "source": "human-reading",
+    "freshness_horizon_s": 7200,
+    "command": null
+  },
+  "discovery": null,
+  "private_terms": ["anthropic", "claude"]
+}

@@ -14,10 +14,13 @@ shared account-level pool while another pool stood partly unspent; every failove
 cross-pool routing was being re-implemented outside the pack; projects extended the pack's capacity record
 with the freshness and provenance they needed and the frozen reader refused the record, so the shared console
 showed capacity and coordinator positions UNKNOWN; the only official capacity observer never produced a
-machine reading in the desktop workflow. The founder's decisions are D29–D36.
+machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `templates/providers/console-api-prepaid.dormant.json` — an unauthorised template for a prepaid console
+  balance route (D37): generic key variables are forbidden, and its billing controls and `authorised_by`
+  stay null until verified; it routes nothing.
 - `tools/projection.py` — a unit that already ends in "remaining" is not given a second one.
 - `tools/capacity.py` — every non-dispatching `Decision` names a closed `RefusalClass`; dispatching
   decisions carry none, and a refusal renders one extra line.
@@ -42,10 +45,11 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
   implementation, with its oracles; `docs/RP2.6.0-DESIGN-P0-third-provider-slot.md` — the design it
   falsified and supersedes, kept as history.
 - `docs/RP2.6.0-GATE.md` — the gate record, opened with the session counters D35 authorises.
-- `DECISIONS.md` D29–D36 — billing mode not protocol (D29); independence by vendor on the derivation (D30);
+- `DECISIONS.md` D29–D37 — billing mode not protocol (D29); independence by vendor on the derivation (D30);
   a provider is a declared manifest, no slots, no count (D31); billing safety as Core invariants (D32);
   capacity observability as a must-fix with first-class freshness (D33); one live new provider and a dormant
-  fixture (D34); session counters (D35); quarantining readers whose count blocks (D36).
+  fixture (D34); session counters (D35); quarantining readers whose count blocks (D36); genuine dormant
+  templates may prove a second seam (D37).
 - `tools/provider_manifest.py` — a provider as one declared manifest (`runtime-pack-provider-1`), the
   billing route fingerprint, `routability`, and its CLI.
 - `tools/tests/test_provider_manifest.py` — the suite behind it.

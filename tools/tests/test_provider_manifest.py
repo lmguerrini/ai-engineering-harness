@@ -17,6 +17,7 @@ from errors import IntegrityError, PreconditionError
 
 ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent.parent
 TEMPLATE = ROOT / "templates" / "providers" / "moonshot-kimi-code.dormant.json"
+CLAUDE_TEMPLATE = ROOT / "templates" / "providers" / "console-api-prepaid.dormant.json"
 
 
 def _surface(**overrides):
@@ -132,6 +133,29 @@ def test_the_dormant_templates_digest_is_reachable_the_same_way_an_adapters_is()
     digest = pm.manifest_digest(TEMPLATE)
     assert len(digest) == 64
     assert all(character in "0123456789abcdef" for character in digest)
+
+
+def test_the_dormant_claude_template_is_prepaid_uncredentialled_and_not_routable():
+    manifest = pm.load(CLAUDE_TEMPLATE)
+    assert manifest.schema == pm.SCHEMA
+    assert manifest.vendor == "anthropic"
+    assert manifest.gateway == "api.anthropic.com"
+    assert manifest.private_terms == ("anthropic", "claude")
+    assert manifest.billing.billing_mode == "prepaid_existing"
+    assert manifest.billing.billing_mode != "metered_api"
+    assert manifest.billing.authorised_by is None
+    assert (
+        manifest.billing.overage_enabled,
+        manifest.billing.auto_topup_enabled,
+        manifest.billing.metered_fallback_enabled,
+    ) == (None, None, None)
+    assert manifest.credential.env_file_ref is None
+    assert "ANTHROPIC_API_KEY" in manifest.credential.generic_env_forbidden
+    assert "ANTHROPIC_AUTH_TOKEN" in manifest.credential.generic_env_forbidden
+
+    fp = pm.fingerprint(manifest, environment={})
+    verdict = pm.routability(fp, authorised_pools=(manifest.billing.billing_pool_id,))
+    assert verdict.disposition == pm.NOT_ROUTABLE_UNAUTHORISED
 
 
 # --- O2 / -k refuse ------------------------------------------------------------

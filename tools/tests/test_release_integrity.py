@@ -77,6 +77,19 @@ def _superseded_design_records(manifest) -> frozenset[str]:
     return frozenset(manifest["design_records"]["superseded"])
 
 
+def _frozen_design_records(manifest) -> frozenset[str]:
+    """Superseded design records, plus the authoritative one when it declares
+    itself frozen. Neither is edited to follow a decision recorded after it; a
+    draft authoritative record is still scanned."""
+    import design_record
+
+    records = manifest["design_records"]
+    frozen = set(records["superseded"])
+    if design_record.read(ROOT / records["authoritative"]).frozen:
+        frozen.add(records["authoritative"])
+    return frozenset(frozen)
+
+
 @pytest.fixture(scope="module")
 def manifest():
     return json.loads((ROOT / pack_pin.MANIFEST_NAME).read_text(encoding="utf-8"))
@@ -1041,7 +1054,7 @@ def test_every_pointer_at_the_decision_layer_reaches_the_last_decision(manifest)
             if not path.is_file():
                 continue
             name = str(path.relative_to(ROOT))
-            if name in _superseded_design_records(manifest):
+            if name in _frozen_design_records(manifest):
                 continue
             scanned += 1
             body = path.read_text(encoding="utf-8")

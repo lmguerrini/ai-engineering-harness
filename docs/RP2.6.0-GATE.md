@@ -12,7 +12,7 @@ one normalised capacity observation with first-class freshness, quarantining rea
 function-probe basis, bounded gate waits with a truthful PAUSED state, the sterile scratch repair, a
 read-only-mode oracle over every touched tool, and a rendering-only overview. Design:
 `docs/RP2.6.0-DESIGN-P1-provider-registry-and-billing-safety.md` (frozen at the base revision; P0 is the
-superseded history). Decisions: `DECISIONS.md` D29–D36.
+superseded history). Decisions: `DECISIONS.md` D29–D37.
 
 ## Session-scoped counters (D35, `policy/BUDGETS.md` "Session-scoped authorisation")
 
