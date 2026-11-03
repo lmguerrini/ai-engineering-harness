@@ -329,6 +329,7 @@ def observe(*, run: Callable | None = None, clock: Callable | None = None,
     try:
         measured_volume = Path.home() if volume is None else volume
         capacity = os.statvfs(measured_volume)
+        # f_bavail measures physically free space; purgeable space is deliberately excluded.
         metrics["disk_free_bytes"] = capacity.f_bavail * capacity.f_frsize
         metrics["disk_total_bytes"] = capacity.f_blocks * capacity.f_frsize
         notes.append("storage volume: home" if volume is None
@@ -390,10 +391,11 @@ class Thresholds:
     disk_yellow_exit: float = 150
     disk_red: float = 600
     disk_red_exit: float = 450
-    # Storage defaults are proposals pending a founder decision.
+    # Warning adds advice; below critical, NORMAL/HEAVY defer; every task defers if
+    # free - reserved - margin * estimate < floor. Free is physical statvfs f_bavail * f_frsize, excluding purgeable/"available" space.
     storage_warn_bytes: int = 50 * 1024 ** 3
-    storage_critical_bytes: int = 20 * 1024 ** 3
-    storage_dispatch_floor_bytes: int = 15 * 1024 ** 3
+    storage_critical_bytes: int = 30 * 1024 ** 3
+    storage_dispatch_floor_bytes: int = 30 * 1024 ** 3
     storage_margin: float = 3
     storage_unknown_estimate_bytes: int = 8 * 1024 ** 3
     storage_light_allowance_bytes: int = 256 * 1024 ** 2

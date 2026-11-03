@@ -53,6 +53,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   with or without git; its only write is the requested report. `tools/tests/test_artifact_lifecycle.py`.
 - `tools/machine_admission.py` — observes free and total disk space, reserves each task's estimated disk
   bytes, and defers when storage is short or unknown.
+- `tools/machine_admission.py` — storage admission defaults to a 30 GiB physically free floor and critical
+  value with a 50 GiB warning; purgeable space is not counted.
 - `tools/machine_admission.py` — date-policy rules may name an exact local time, not only a day.
 - `tools/capacity.py` — billing facts that disagree (record, manifest, fingerprint, policy) are refused
   before arithmetic, and a `local` pool with neither a bound manifest nor a route fingerprint is refused

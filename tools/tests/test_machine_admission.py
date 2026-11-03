@@ -1812,6 +1812,59 @@ def test_storage_threshold_order_is_validated(changes):
         ma.Thresholds(**changes)
 
 
+def test_storage_default_thresholds():
+    defaults = ma.Thresholds()
+    assert defaults.storage_warn_bytes == 50 * 1024 ** 3
+    assert defaults.storage_critical_bytes == 30 * 1024 ** 3
+    assert defaults.storage_dispatch_floor_bytes == 30 * 1024 ** 3
+    assert defaults.storage_margin == 3
+    assert defaults.storage_unknown_estimate_bytes == 8 * 1024 ** 3
+    assert defaults.storage_light_allowance_bytes == 256 * 1024 ** 2
+
+
+def test_default_storage_critical_defers_normal_with_zero_estimate():
+    gib = 1024 ** 3
+    result = _admit(_task("NORMAL", est_disk_bytes=0),
+                    _reading(disk_free_bytes=299 * gib // 10))
+    assert (result.verdict, result.reason_class) == ("DEFER", "STORAGE")
+    assert "critical" in result.why
+
+
+def test_default_storage_projection_defers_heavy_at_40_gib():
+    result = _admit(_task("HEAVY", est_disk_bytes=4 * 10 ** 9),
+                    _reading(disk_free_bytes=40 * 1024 ** 3))
+    assert (result.verdict, result.reason_class) == ("DEFER", "STORAGE")
+    assert "estimate=4000000000 bytes" in result.why
+
+
+def test_default_storage_warns_but_admits_heavy_at_45_gib():
+    result = _admit(_task("HEAVY", est_disk_bytes=4 * 10 ** 9),
+                    _reading(disk_free_bytes=45 * 1024 ** 3))
+    assert result.verdict == "ADMIT"
+    assert "STORAGE_WARN" in result.advice
+
+
+def test_default_storage_has_no_warning_at_55_gib():
+    result = _admit(_task("HEAVY", est_disk_bytes=0),
+                    _reading(disk_free_bytes=55 * 1024 ** 3))
+    assert result.verdict == "ADMIT"
+    assert "STORAGE_WARN" not in result.advice
+
+
+def test_default_storage_unknown_heavy_estimate_uses_eight_gib():
+    gib = 1024 ** 3
+    result = _admit(_task("HEAVY"), _reading(disk_free_bytes=50 * gib))
+    assert (result.verdict, result.reason_class) == ("DEFER", "STORAGE")
+    assert f"estimate={8 * gib} bytes" in result.why
+
+
+def test_default_storage_defers_remote_normal_below_critical():
+    result = _admit(_task("NORMAL", est_disk_bytes=0, local_execution=False),
+                    _reading(disk_free_bytes=29 * 1024 ** 3))
+    assert (result.verdict, result.reason_class) == ("DEFER", "STORAGE")
+    assert "critical" in result.why
+
+
 def test_storage_margin_must_be_at_least_one():
     with pytest.raises(ma.IntegrityError):
         ma.Thresholds(storage_margin=0.99)
@@ -1837,12 +1890,12 @@ def test_storage_gate_headroom_floor_and_aggregate_reservations():
     assert (below_floor.verdict, below_floor.reason_class) == ("DEFER", "STORAGE")
     individually_safe = {"resource_class": "NORMAL", "reserved_disk_bytes": 12 * gib}
     aggregate = _admit(_task("NORMAL", est_disk_bytes=gib),
-                       _reading(disk_free_bytes=30 * gib),
+                       _reading(disk_free_bytes=46 * gib),
                        [dict(task_id="one", **individually_safe),
                         dict(task_id="two", **individually_safe)])
     assert (aggregate.verdict, aggregate.reason_class) == ("DEFER", "STORAGE")
-    assert all(f"{number} bytes" in aggregate.why for number in (30 * gib, 24 * gib, gib))
-    single = _admit(_task("NORMAL", est_disk_bytes=gib), _reading(disk_free_bytes=30 * gib),
+    assert all(f"{number} bytes" in aggregate.why for number in (46 * gib, 24 * gib, gib))
+    single = _admit(_task("NORMAL", est_disk_bytes=gib), _reading(disk_free_bytes=46 * gib),
                     [dict(task_id="one", **individually_safe)])
     assert single.verdict == "ADMIT"
 
@@ -1864,24 +1917,24 @@ def test_storage_gate_unknown_reservations_estimates_and_exited_workloads():
         "reserved_disk_bytes": 999 * gib,
     }])
     assert _admit(_task("NORMAL", est_disk_bytes=gib),
-                  _reading(disk_free_bytes=30 * gib), exited).verdict == "ADMIT"
+                  _reading(disk_free_bytes=34 * gib), exited).verdict == "ADMIT"
 
 
 def test_unknown_light_estimate_and_reservation_use_light_allowance():
     mib = 1024 ** 2
     gib = 1024 ** 3
-    estimate = _admit(_task("LIGHT"), _reading(disk_free_bytes=15 * gib + 512 * mib))
+    estimate = _admit(_task("LIGHT"), _reading(disk_free_bytes=30 * gib + 512 * mib))
     assert (estimate.verdict, estimate.reason_class) == ("DEFER", "STORAGE")
     assert "estimate=268435456 bytes" in estimate.why
     without_estimate = _admit(_task("LIGHT", est_disk_bytes=0),
-                              _reading(disk_free_bytes=15 * gib + 512 * mib))
+                              _reading(disk_free_bytes=30 * gib + 512 * mib))
     assert without_estimate.verdict == "ADMIT"
     reservation = ma.active_from([{"task_id": "light", "resource_class": "LIGHT",
                                    "reserved_disk_bytes": ma.UNKNOWN}])
     with_reservation = _admit(_task("LIGHT", est_disk_bytes=100 * mib),
-                              _reading(disk_free_bytes=15 * gib + 512 * mib), reservation)
+                              _reading(disk_free_bytes=30 * gib + 512 * mib), reservation)
     without_reservation = _admit(_task("LIGHT", est_disk_bytes=100 * mib),
-                                 _reading(disk_free_bytes=15 * gib + 512 * mib))
+                                 _reading(disk_free_bytes=30 * gib + 512 * mib))
     assert (with_reservation.verdict, with_reservation.reason_class) == ("DEFER", "STORAGE")
     assert without_reservation.verdict == "ADMIT"
 
@@ -1904,8 +1957,8 @@ def test_storage_gate_unknown_free_warn_critical_and_ordering():
         assert "critical" in result.why
     light_critical_level = _admit(_task("LIGHT", est_disk_bytes=1024 ** 2),
                                   _reading(disk_free_bytes=19 * 1024 ** 3))
-    assert light_critical_level.verdict == "ADMIT"
-    assert "STORAGE_WARN" in light_critical_level.advice
+    assert (light_critical_level.verdict, light_critical_level.reason_class) == (
+        "DEFER", "STORAGE")
     light_too_large = _admit(_task("LIGHT", est_disk_bytes=257 * 1024 ** 2), unknown)
     assert (light_too_large.verdict, light_too_large.reason_class) == (
         "DEFER", "STORAGE_UNKNOWN")
