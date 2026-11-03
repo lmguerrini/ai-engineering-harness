@@ -18,6 +18,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/storage_contract.py` and `tools/artifact_contract.py` — path-free contracts: storage budgets and
+  projections with UNKNOWN kept distinct, and artifact lifecycle states (UNKNOWN by default, never
+  proposable), protections, retention and opaque ids. They perform no filesystem access.
+  `tools/tests/test_storage_contract.py` and `tools/tests/test_artifact_contract.py` are their suites.
 - `tools/sterile.py` copies git state and views as data, mode and times only, so BSD flags on a subject's
   repository no longer make the scratch copy immutable; a blocked cleanup names the flag that blocked it.
   `tools/tests/test_sterile_flags.py` pins it.
