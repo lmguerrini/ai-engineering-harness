@@ -18,6 +18,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/artifact_lifecycle.py` — a report-only inventory of generated artifacts over declared roots,
+  with or without git; its only write is the requested report. `tools/tests/test_artifact_lifecycle.py`.
 - `tools/machine_admission.py` — observes free and total disk space, reserves each task's estimated disk
   bytes, and defers when storage is short or unknown.
 - `tools/machine_admission.py` — date-policy rules may name an exact local time, not only a day.
