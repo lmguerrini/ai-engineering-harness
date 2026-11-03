@@ -37,7 +37,7 @@ import sys
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -911,28 +911,54 @@ def _policy_rules(rules, zone):
     if not isinstance(zone, str) or not isinstance(rules, (list, tuple)):
         raise IntegrityError("date policy zone or rules are invalid")
     try:
-        ZoneInfo(zone)
+        tz = ZoneInfo(zone)
     except (ZoneInfoNotFoundError, ValueError) as error:
         raise IntegrityError("date policy zone must be a named IANA zone") from error
     checked = []
-    dates = set()
+    moments = set()
     for rule in rules:
         _closed(rule, ("from", "classes"), ("from", "classes"), "date rule")
         text = rule["from"]
-        if not isinstance(text, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-            raise IntegrityError("date rule from must fully match YYYY-MM-DD")
+        pattern = r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2})?"
+        if not isinstance(text, str) or not re.fullmatch(pattern, text):
+            raise IntegrityError("date rule from must fully match YYYY-MM-DD or YYYY-MM-DDTHH:MM")
         try:
-            start = date.fromisoformat(text)
+            if "T" in text:
+                parsed = datetime.strptime(text, "%Y-%m-%dT%H:%M")
+            else:
+                parsed = datetime.combine(date.fromisoformat(text), datetime_time.min)
         except ValueError as error:
-            raise IntegrityError("date rule from must be a real date") from error
-        if start in dates:
-            raise IntegrityError("date policy refuses duplicate dates")
-        dates.add(start)
+            raise IntegrityError("date rule from must be a real date and time") from error
+        if not 1900 <= parsed.year <= 2100:
+            raise IntegrityError("date rule year is outside the supported range")
+        date_only = "T" not in text
+        valid = []
+        for _ in range(1441 if date_only else 1):
+            candidates = [parsed.replace(tzinfo=tz, fold=fold) for fold in (0, 1)]
+            try:
+                valid = [candidate for candidate in candidates
+                         if candidate.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None)
+                         == parsed]
+            except (OverflowError, OSError, ValueError) as error:
+                raise IntegrityError("date rule cannot be resolved in its timezone") from error
+            if valid or not date_only:
+                break
+            parsed += timedelta(minutes=1)
+        if not valid:
+            raise IntegrityError("date rule from falls in a nonexistent local time")
+        try:
+            start = min(valid, key=datetime.timestamp)
+            moment = start.timestamp()
+        except (OverflowError, OSError, ValueError) as error:
+            raise IntegrityError("date rule is outside the supported timestamp range") from error
+        if moment in moments:
+            raise IntegrityError("date policy refuses duplicate moments")
+        moments.add(moment)
         classes = rule["classes"]
         if not isinstance(classes, (list, tuple)) or any(value not in CLASSES for value in classes):
             raise IntegrityError("date classes must be a list of known classes")
         checked.append((start, tuple(classes)))
-    return sorted(checked)
+    return sorted(checked, key=lambda item: item[0].timestamp())
 
 
 def date_policy_from(data: dict) -> DatePolicy:
@@ -952,14 +978,13 @@ def _date_allows(policy, resource_class, now):
     rules = _policy_rules(policy.rules, policy.zone)
     applied = ()
     for start, classes in rules:
-        if start <= local.date():
+        if start.timestamp() <= now:
             applied = classes
     if resource_class in applied:
         return True, None
     for start, classes in rules:
-        if start > local.date() and resource_class in classes:
-            next_start = datetime.combine(start, datetime.min.time(), tzinfo=zone)
-            return False, max(0, next_start.timestamp() - now)
+        if start.timestamp() > now and resource_class in classes:
+            return False, max(0, start.timestamp() - now)
     return False, None
 
 

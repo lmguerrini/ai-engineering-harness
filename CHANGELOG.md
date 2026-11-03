@@ -18,6 +18,7 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/machine_admission.py` — date-policy rules may name an exact local time, not only a day.
 - `tools/capacity.py` — billing facts that disagree (record, manifest, fingerprint, policy) are refused
   before arithmetic, and a `local` pool with neither a bound manifest nor a route fingerprint is refused
   unless `cost_policy.pool_modes` declares exactly that mode. New: `capacity.billing_mismatch()`,

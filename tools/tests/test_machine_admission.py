@@ -1031,6 +1031,76 @@ def test_date_boundary_zone_wait_and_gate_order():
     assert _admit(now=very_early).reason_class == "DATE_POLICY"
 
 
+@pytest.mark.parametrize("bad", [
+    "2026-10-30T14", "2026-10-30 14:00", "2026-10-30T24:00", "2026-10-30T14:00:00",
+    "2026-10-30T14:00Z"])
+def test_date_policy_rejects_invalid_local_date_times(bad):
+    """Refuse date-times that are not exactly YYYY-MM-DDTHH:MM local time."""
+    with pytest.raises(ma.IntegrityError):
+        ma.date_policy_from({"rules": [{"from": bad, "classes": ["HEAVY"]}]})
+
+
+def test_date_time_boundary_and_mixed_rules():
+    """Deny HEAVY one second before a timestamped rule and admit it at the instant."""
+    from zoneinfo import ZoneInfo
+    policy = ma.date_policy_from({"rules": [
+        {"from": "2026-10-30T14:00", "classes": ["HEAVY"]},
+        {"from": "2026-10-29", "classes": ["NORMAL"]},
+        {"from": "2026-10-27", "classes": ["LIGHT"]}], "zone": "Europe/Rome"})
+    before = datetime(2026, 10, 30, 13, 59, 59, tzinfo=ZoneInfo("Europe/Rome")).timestamp()
+    at = datetime(2026, 10, 30, 14, 0, tzinfo=ZoneInfo("Europe/Rome")).timestamp()
+    denied = _admit(_task("HEAVY"), now=before, date_policy=policy)
+    assert denied.reason_class == "DATE_POLICY" and denied.reconsider_after_s == 1
+    assert _admit(_task("HEAVY"), now=at, date_policy=policy).verdict == "ADMIT"
+
+
+def test_date_policy_rejects_dst_gap_and_uses_first_overlap():
+    """Refuse a timestamp in a DST gap and resolve an overlap to its first occurrence."""
+    from datetime import timezone
+    with pytest.raises(ma.IntegrityError):
+        ma.date_policy_from({"rules": [{"from": "2026-03-29T02:30", "classes": ["LIGHT"]}]})
+    policy = ma.date_policy_from({"rules": [{"from": "2026-10-25T02:30", "classes": ["LIGHT"]}]})
+    moment = ma._policy_rules(policy.rules, policy.zone)[0][0].timestamp()
+    assert datetime.fromtimestamp(moment, timezone.utc).isoformat() == "2026-10-25T00:30:00+00:00"
+
+
+def test_date_only_gap_resolves_to_first_existing_minute():
+    """Resolve Santiago's skipped midnight to the first valid local instant."""
+    from zoneinfo import ZoneInfo
+    policy = ma.date_policy_from({"zone": "America/Santiago", "rules": [
+        {"from": "2026-09-06", "classes": ["LIGHT"]}]})
+    moment = ma._policy_rules(policy.rules, policy.zone)[0][0]
+    local = moment.astimezone(ZoneInfo("America/Santiago"))
+    assert local.isoformat() == "2026-09-06T01:00:00-03:00"
+
+
+@pytest.mark.parametrize("value", ["0001-01-01", "9999-12-31T23:59"])
+def test_extreme_dates_are_integrity_errors(value):
+    """Reject dates whose timestamp cannot be represented safely."""
+    with pytest.raises(ma.IntegrityError):
+        ma.date_policy_from({"zone": "Europe/Rome", "rules": [
+            {"from": value, "classes": ["LIGHT"]}]})
+
+
+def test_founder_date_policy_fixture():
+    """Exercise the founder's dated policy without external fixture files."""
+    data = {"zone": "Europe/Rome", "rules": [
+        {"from": "2026-10-27", "classes": ["LIGHT"]},
+        {"from": "2026-10-29", "classes": ["LIGHT", "NORMAL"]},
+        {"from": "2026-10-30T14:00", "classes": ["LIGHT", "NORMAL", "HEAVY"]},
+    ]}
+    policy = ma.date_policy_from(data)
+    assert [(rule["from"], rule["classes"]) for rule in policy.rules] == [
+        ("2026-10-27", ["LIGHT"]), ("2026-10-29", ["LIGHT", "NORMAL"]),
+        ("2026-10-30T14:00", ["LIGHT", "NORMAL", "HEAVY"])]
+
+    from zoneinfo import ZoneInfo
+    before = datetime(2026, 10, 30, 13, 59, 59, tzinfo=ZoneInfo("Europe/Rome")).timestamp()
+    at = datetime(2026, 10, 30, 14, 0, tzinfo=ZoneInfo("Europe/Rome")).timestamp()
+    assert not ma._date_allows(policy, "HEAVY", before)[0]
+    assert ma._date_allows(policy, "HEAVY", at)[0]
+
+
 @pytest.mark.parametrize("mode", ["GREEN", "YELLOW", "RED", "CRITICAL"])
 def test_remote_inference_and_separate_local_test(mode):
     """Remote inference admits below CRITICAL while its local test faces mode rules."""
