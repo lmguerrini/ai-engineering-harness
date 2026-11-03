@@ -18,6 +18,7 @@ machine reading in the desktop workflow. The founder's decisions are D29–D36.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/projection.py` — a unit that already ends in "remaining" is not given a second one.
 - `tools/capacity.py` — every non-dispatching `Decision` names a closed `RefusalClass`; dispatching
   decisions carry none, and a refusal renders one extra line.
 - The configuration ownership regression resolves relative origins in Git’s actual working

@@ -1184,8 +1184,11 @@ def _capacity_panel(path: Path) -> Panel:
             liveness = f"{pool.active_workers} active · {freshness}"
             extra = dict(freshness=freshness, billing_mode=pool.billing_mode,
                          provider_id=pool.provider_id)
+        # Whether to append the suffix depends on the unit, not on whether the
+        # pool is observed.
+        remaining_suffix = "" if re.search(r"\bremaining$", pool.unit.rstrip()) else " remaining"
         panel.lines.append(
-            f"{pool.pool_id} [{pool.kind}/{pool.window}]: {remaining} {pool.unit} remaining, "
+            f"{pool.pool_id} [{pool.kind}/{pool.window}]: {remaining} {pool.unit}{remaining_suffix}, "
             f"{liveness}, resets {pool.resets_at or UNKNOWN}, "
             f"observed {pool.observed_at or UNKNOWN}"
         )

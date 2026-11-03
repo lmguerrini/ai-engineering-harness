@@ -229,6 +229,20 @@ def test_a_capacity_declaration_with_no_observations_renders_byte_identically(tm
         _CAPACITY_250_PANEL
 
 
+def test_a_legacy_requests_unit_keeps_its_pool_line_byte_identical(tmp_path):
+    (tmp_path / "CAPACITY.json").write_text(json.dumps({
+        "pools": [{
+            "pool_id": "independent", "kind": "independent", "window": "weekly",
+            "remaining": 340, "unit": "requests", "observed_at": "2026-09-03T00:00:00Z",
+            "resets_at": "2026-09-07T00:00:00Z", "active_workers": 0,
+        }],
+        "reserve": {},
+    }))
+    rendered = projection._capacity_panel(tmp_path / "CAPACITY.json").render()
+    assert ("  independent [independent/weekly]: 340 requests remaining, 0 active, "
+            "resets 2026-09-07T00:00:00Z, observed 2026-09-03T00:00:00Z") in rendered
+
+
 def _observed_capacity(tmp_path, observed_at, *, windows=None):
     """A CAPACITY.json holding one observation-bearing pool, written through the
     model that owns the shape rather than hand-typed JSON a test would drift
@@ -252,6 +266,64 @@ def _observed_capacity(tmp_path, observed_at, *, windows=None):
     (tmp_path / "CAPACITY.json").write_text(json.dumps({
         "pools": [dataclasses.asdict(pool)], "reserve": {"coordinator": 10}}))
     return tmp_path / "CAPACITY.json"
+
+
+def test_shipped_capacity_template_does_not_repeat_remaining(tmp_path):
+    import shutil
+
+    template = __import__("pathlib").Path(projection.__file__).parent.parent / \
+        "templates" / "CAPACITY.json.template"
+    path = tmp_path / "CAPACITY.json"
+    shutil.copyfile(template, path)
+    pool_line = next(line for line in projection._capacity_panel(path).render().splitlines()
+                     if line.startswith("  pool-a ["))
+    assert pool_line.count("percent of the window remaining,") == 1
+
+
+@pytest.mark.parametrize("observed", [False, True], ids=["legacy", "observed"])
+def test_capacity_remaining_suffix_follows_the_trimmed_unit_word_boundary(tmp_path, observed):
+    """Only a case-sensitive, whole-word `remaining` at the trimmed end omits the suffix."""
+    units = (
+        ("requests", "requests remaining,"),
+        ("units", "units remaining,"),
+        ("percent of the window remaining", "percent of the window remaining,"),
+        ("percent of the window remaining  ", "percent of the window remaining  ,"),
+        ("remainingness", "remainingness remaining,"),
+        ("remaining credits", "remaining credits remaining,"),
+        ("tokens remaining", "tokens remaining,"),
+        ("Remaining", "Remaining remaining,"),
+        ("nonremaining", "nonremaining remaining,"),
+        ("units_remaining", "units_remaining remaining,"),
+    )
+    for index, (unit, expected) in enumerate(units):
+        path = tmp_path / f"CAPACITY-{index}.json"
+        if observed:
+            _observed_capacity(tmp_path, 1780000000)
+            path = tmp_path / "CAPACITY.json"
+            record = json.loads(path.read_text(encoding="utf-8"))
+            record["pools"][0]["unit"] = unit
+            path.write_text(json.dumps(record), encoding="utf-8")
+        else:
+            path.write_text(json.dumps({
+                "pools": [{
+                    "pool_id": "legacy", "kind": "independent", "window": "weekly",
+                    "remaining": 340, "unit": unit, "observed_at": "2026-09-03T00:00:00Z",
+                    "resets_at": "2026-09-07T00:00:00Z", "active_workers": 0,
+                }],
+                "reserve": {},
+            }), encoding="utf-8")
+
+        pool_line = next(line for line in projection._capacity_panel(path).render().splitlines()
+                         if line.startswith("  pool-a [") or line.startswith("  legacy ["))
+        assert expected in pool_line
+
+
+def test_pool_from_observation_renders_one_remaining(tmp_path):
+    path = _observed_capacity(tmp_path, 946684800.0)
+    pool_line = next(line for line in projection._capacity_panel(path).render().splitlines()
+                     if line.startswith("  pool-a ["))
+    assert pool_line.count("remaining") == 1
+    assert "remaining remaining" not in pool_line
 
 
 def test_an_observation_bearing_pool_renders_its_windows_and_freshness(tmp_path):
