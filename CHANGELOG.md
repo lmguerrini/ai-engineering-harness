@@ -18,6 +18,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/artifact_lifecycle.py` reads each directory relative to its checked parent with no symlink
+  following and an identity check, and hashes only a regular file whose identity matches the walk, without
+  blocking on a FIFO. A path swapped during the walk is reported as an error with a LOWER_BOUND, never
+  counted or named as part of the root.
 - `tools/artifact_lifecycle.py` also reports allocated bytes (`st_blocks` x 512) per entry, per root and per
   top-level folder, each inode counted once, with `allocated_quality` EXACT or LOWER_BOUND (an unknown,
   unreadable or truncated entry makes it a lower bound). Ranking and classification still use logical

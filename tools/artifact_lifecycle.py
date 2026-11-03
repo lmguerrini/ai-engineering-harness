@@ -338,15 +338,21 @@ def _match_rule(relative: str, rules: list[Document]) -> Document | None:
     return max(pool, key=_specificity)
 
 
-def _sha256_file(path: str | Path) -> str:
-    """Stream a file through SHA-256 in fixed-size blocks."""
+def _sha256_file(path: str | Path, identity: Identity) -> str:
+    """Hash only the regular inode recorded by the walk, without blocking on a FIFO."""
     digest = hashlib.sha256()
-    with open(path, "rb") as stream:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or _identity(metadata) != identity:
+            raise OSError("hash candidate is no longer the recorded regular file")
         while True:
-            block = stream.read(HASH_CHUNK_BYTES)
+            block = os.read(descriptor, HASH_CHUNK_BYTES)
             if not block:
                 break
             digest.update(block)
+    finally:
+        os.close(descriptor)
     return digest.hexdigest()
 
 
@@ -370,7 +376,7 @@ class _Hasher:
             self.unhashed[identity] = size
             return None
         try:
-            digest = _sha256_file(entry["path"])
+            digest = _sha256_file(entry["path"], identity)
         except OSError as exc:
             self.unhashed[identity] = size
             self.errors.append(_error(entry["path"], exc))
@@ -660,6 +666,18 @@ def _entry_name(entry: os.DirEntry[str]) -> str:
     return entry.name
 
 
+class _WalkEntry:
+    """Keep the report path while DirEntry.stat uses the scanned directory fd."""
+
+    def __init__(self, entry: os.DirEntry[str], directory: str) -> None:
+        self.name = entry.name
+        self.path = os.path.join(directory, entry.name)
+        self._entry = entry
+
+    def stat(self, **options: Any) -> os.stat_result:
+        return self._entry.stat(**options)
+
+
 class _Walker:
     """Walks the declared rp roots by lstat, never entering another owner's tree."""
 
@@ -687,7 +705,8 @@ class _Walker:
         self.summary: Document = {}
         self.top_level: dict[str, int] = defaultdict(int)
         self.top_level_allocated: dict[str, int] = defaultdict(int)
-        self.stack: list[tuple[str, str, frozenset[str], _Repository]] = []
+        self.stack: list[tuple[str, str, frozenset[str], _Repository, tuple[Identity, ...]]] = []
+        self.root_fd: int | None = None
         self.repositories: dict[str, set[Identity]] = {}
 
     def walk(self, root: _Root) -> Document:
@@ -708,9 +727,20 @@ class _Walker:
         for identity in root.ancestors:
             inherited |= self.protected.reasons.get(identity, set())
         self.directories.add(root.identity)
-        self.stack = [(root.path, "", frozenset(inherited), repository)]
-        while self.stack and not self.summary["truncated"]:
-            self._read_directory(*self.stack.pop())
+        self.stack = [(root.path, "", frozenset(inherited), repository, ())]
+        try:
+            self.root_fd = os.open(root.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if _identity(os.fstat(self.root_fd)) != root.identity:
+                raise OSError("root directory identity changed before descent")
+            while self.stack and not self.summary["truncated"]:
+                self._read_directory(*self.stack.pop())
+        except OSError as exc:
+            self.errors.append(_error(root.path, exc))
+            self.summary["allocated_quality"] = "LOWER_BOUND"
+        finally:
+            if self.root_fd is not None:
+                os.close(self.root_fd)
+                self.root_fd = None
         self.summary["top_level"] = dict(self.top_level)
         self.summary["top_level_allocated"] = dict(self.top_level_allocated)
         if self.summary["truncated"]:
@@ -729,33 +759,69 @@ class _Walker:
             return _Repository(path, frozenset(), {}, frozenset())
         return _inspect_repository(path, self.git_reader, self.workspace_reader, self.workspaces)
 
+    def _open_directory(
+        self, base: str, identities: tuple[Identity, ...],
+    ) -> tuple[int, bool]:
+        """Reopen a directory from the checked root using at most one extra fd."""
+        current = self.root_fd
+        assert current is not None
+        owned = False
+        try:
+            for name, identity in zip(base.split("/"), identities):
+                next_fd = os.open(
+                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current,
+                )
+                try:
+                    if _identity(os.fstat(next_fd)) != identity:
+                        raise OSError("directory identity changed before descent")
+                except BaseException:
+                    os.close(next_fd)
+                    raise
+                if owned:
+                    os.close(current)
+                current, owned = next_fd, True
+            return current, owned
+        except BaseException:
+            if owned:
+                os.close(current)
+            raise
+
     def _read_directory(
         self, directory: str, base: str, inherited: frozenset[str], repository: _Repository,
+        identities: tuple[Identity, ...],
     ) -> None:
         """Visit the children of one directory in name order, up to max-entries."""
         try:
-            with os.scandir(directory) as scanner:
-                children = sorted(scanner, key=_entry_name)
-        except (OSError, RuntimeError) as exc:
-            self.errors.append(_error(directory, exc))
-            self.summary["allocated_quality"] = "LOWER_BOUND"
-            return
-        for child in children:
-            if self.count >= self.max_entries:
-                self.truncated = True
-                self.summary["truncated"] = True
-                return
-            self.count += 1
-            relative = f"{base}/{child.name}" if base else child.name
+            descriptor, owned = self._open_directory(base, identities)
             try:
-                self._visit(child, relative, inherited, repository)
-            except (OSError, RuntimeError) as exc:
-                self.errors.append(_error(child.path, exc))
-                self.summary["allocated_quality"] = "LOWER_BOUND"
+                with os.scandir(descriptor) as scanner:
+                    children = sorted(
+                        (_WalkEntry(child, directory) for child in scanner), key=_entry_name,
+                    )
+                for child in children:
+                    if self.count >= self.max_entries:
+                        self.truncated = True
+                        self.summary["truncated"] = True
+                        return
+                    self.count += 1
+                    relative = f"{base}/{child.name}" if base else child.name
+                    try:
+                        self._visit(child, relative, inherited, repository, identities)
+                    except (OSError, RuntimeError) as exc:
+                        self.errors.append(_error(child.path, exc))
+                        self.summary["allocated_quality"] = "LOWER_BOUND"
+            finally:
+                if owned:
+                    os.close(descriptor)
+        except (OSError, RuntimeError) as exc:
+            error = _error(directory, exc)
+            error["error"] = f"{directory}: {error['error']}"
+            self.errors.append(error)
+            self.summary["allocated_quality"] = "LOWER_BOUND"
 
     def _visit(
-        self, child: os.DirEntry[str], relative: str, inherited: frozenset[str],
-        repository: _Repository,
+        self, child: _WalkEntry, relative: str, inherited: frozenset[str],
+        repository: _Repository, identities: tuple[Identity, ...],
     ) -> None:
         """Record one directory entry with the protections that apply to it."""
         root = self.root
@@ -826,7 +892,7 @@ class _Walker:
             self.seen[identity] = entry
         elif same_device:
             self.directories.add(identity)
-            self.stack.append((child.path, relative, propagated, repository))
+            self.stack.append((child.path, relative, propagated, repository, identities + (identity,)))
 
     def _skip(self, path: str, reason: str) -> None:
         """Record an entry the walk deliberately did not take."""

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -887,6 +888,9 @@ def _opaque_spy(monkeypatch, opaque):
     real_scandir = os.scandir
 
     def spy(path):
+        if isinstance(path, int):
+            assert al._identity(os.fstat(path)) != al._identity(os.stat(opaque))
+            return real_scandir(path)
         assert not os.path.samefile(path, opaque) and not os.path.samefile(
             os.path.dirname(os.path.realpath(path)), opaque,
         ), f"entered {path}"
@@ -941,11 +945,137 @@ def test_symlink_directories_are_not_entered(tmp_path, inspect_report, monkeypat
     real_scandir = os.scandir
 
     def spy(path):
-        assert Path(path) != outside and Path(path) != root / "link"
+        if isinstance(path, int):
+            assert al._identity(os.fstat(path)) != al._identity(os.stat(outside))
+        else:
+            assert Path(path) != outside and Path(path) != root / "link"
         return real_scandir(path)
 
     monkeypatch.setattr(al.os, "scandir", spy)
     assert inspect_report(document)["entries_scanned"] == 2
+
+
+def test_directory_swap_to_outside_symlink_is_not_entered(
+    tmp_path, inspect_report, monkeypatch,
+):
+    """A swapped child directory cannot redirect descent outside the root."""
+    document, root = _fixture(tmp_path, names=("sub/same", "inside"))
+    outside = tmp_path / "outside"
+    sub = root / "sub"
+    expected_size = sub.stat().st_size + (root / "inside").stat().st_size
+    real_open = os.open
+    swapped = False
+
+    def swap(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if path == "sub" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            sub.rename(outside)
+            sub.symlink_to(outside, target_is_directory=True)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(al.os, "open", swap)
+    result = inspect_report(document, dedup_min_bytes=1)
+    assert swapped
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
+    assert [error["path"] for error in result["errors"]] == [str(sub)]
+    assert result["roots"][0]["size"] == expected_size
+    assert str(sub / "same") not in [
+        path for group in result["dedup_groups"] for path in group["paths"]
+    ]
+
+
+def test_directory_swap_to_different_inode_is_not_entered(
+    tmp_path, inspect_report, monkeypatch,
+):
+    """A regular directory swap is detected by the recorded inode comparison."""
+    document, root = _fixture(tmp_path, names=("sub/inside",))
+    replacement = tmp_path / "replacement"
+    _old(replacement / "outside")
+    sub = root / "sub"
+    real_open = os.open
+    swapped = False
+
+    def swap(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if path == "sub" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            sub.rename(tmp_path / "moved")
+            replacement.rename(sub)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(al.os, "open", swap)
+    result = inspect_report(document)
+    assert swapped
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
+    assert [error["path"] for error in result["errors"]] == [str(sub)]
+    assert str(sub / "outside") not in _paths(result)
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "directory"])
+def test_root_swap_after_resolution_is_not_entered(
+    tmp_path, inspect_report, monkeypatch, replacement,
+):
+    """The root's recorded identity must still name the opened directory."""
+    document, root = _fixture(tmp_path, names=("original",))
+    outside = tmp_path / "outside"
+    if replacement == "directory":
+        outside.mkdir()
+        _old(outside / "outside_file")
+    real_open = os.open
+    real_walk = al._Walker.walk
+    captured_entries = []
+    swapped = False
+
+    def swap(path, flags, *args, **kwargs):
+        nonlocal swapped
+        if path == str(root) and not swapped:
+            swapped = True
+            if replacement == "symlink":
+                root.rename(outside)
+                root.symlink_to(outside, target_is_directory=True)
+            else:
+                root.rename(tmp_path / "moved")
+                outside.rename(root)
+        return real_open(path, flags, *args, **kwargs)
+
+    def capture(self, resolved_root):
+        summary = real_walk(self, resolved_root)
+        captured_entries.extend(self.entries)
+        return summary
+
+    monkeypatch.setattr(al.os, "open", swap)
+    monkeypatch.setattr(al._Walker, "walk", capture)
+    result = inspect_report(document, dedup_min_bytes=1)
+    assert swapped
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
+    assert result["roots"][0]["size"] == 0
+    assert result["entries_scanned"] == 0
+    assert [error["path"] for error in result["errors"]] == [str(root)]
+    assert captured_entries == []
+    assert result["dedup_groups"] == []
+    assert result["proposals"] == []
+    assert str(outside) not in json.dumps(result)
+
+
+def test_failed_root_open_is_recorded_and_lowers_quality(
+    tmp_path, inspect_report, monkeypatch,
+):
+    document, root = _fixture(tmp_path)
+    real_open = os.open
+
+    def fail_root(path, flags, *args, **kwargs):
+        if path == str(root):
+            raise PermissionError("root open denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(al.os, "open", fail_root)
+    result = inspect_report(document)
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
+    assert result["roots"][0]["size"] == 0
+    assert result["entries_scanned"] == 0
+    assert [error["path"] for error in result["errors"]] == [str(root)]
+    assert "root open denied" in result["errors"][0]["error"]
 
 
 def test_symlinks_are_never_proposed(tmp_path, inspect_report):
@@ -989,7 +1119,7 @@ def test_different_filesystem_is_not_entered(tmp_path, inspect_report, monkeypat
             self.scan.close()
 
     def spy(path):
-        assert Path(path) == root
+        assert al._identity(os.fstat(path)) == al._identity(os.stat(root))
         return Scan()
 
     monkeypatch.setattr(al.os, "scandir", spy)
@@ -1016,7 +1146,11 @@ def test_directory_reached_twice_is_walked_once(tmp_path, inspect_report, monkey
             self.scan.close()
 
     def spy(path):
-        return Twice() if Path(path) == root else real_scandir(path)
+        same_root = (
+            al._identity(os.fstat(path)) == al._identity(os.stat(root))
+            if isinstance(path, int) else Path(path) == root
+        )
+        return Twice() if same_root else real_scandir(path)
 
     monkeypatch.setattr(al.os, "scandir", spy)
     result = inspect_report(document)
@@ -1075,6 +1209,116 @@ def test_dedup_hashes_regular_files_only(tmp_path, inspect_report, monkeypatch):
     result = inspect_report(document, dedup_min_bytes=0)
     assert not result["dedup_groups"]
     assert result["hashing"]["hashed_bytes"] == 0
+
+
+def test_fifo_swapped_candidate_is_unreadable_without_blocking(
+    tmp_path, inspect_report, monkeypatch,
+):
+    """A candidate replaced after the walk cannot stall hashing or form a group."""
+    document, root = _fixture(tmp_path, names=("first", "second"))
+    candidate = root / "second"
+    real_deduplicate = al._deduplicate
+
+    def swap_then_deduplicate(*args):
+        candidate.unlink()
+        os.mkfifo(candidate)
+        return real_deduplicate(*args)
+
+    monkeypatch.setattr(al, "_deduplicate", swap_then_deduplicate)
+    outcome = {}
+
+    def run():
+        try:
+            outcome["result"] = inspect_report(document, dedup_min_bytes=1)
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "hashing blocked on a swapped FIFO"
+    if "error" in outcome:
+        raise outcome["error"]
+    result = outcome["result"]
+    assert result["dedup_groups"] == []
+    assert result["hashing"]["not_hashed_bytes"] == 8
+    assert [item["path"] for item in result["errors"]] == [str(candidate)]
+
+
+def test_hash_rejects_candidate_through_swapped_parent(
+    tmp_path, inspect_report, monkeypatch,
+):
+    """A same-byte file reached through a swapped parent is a different inode."""
+    document, root = _fixture(tmp_path, names=("first", "parent/second"))
+    parent = root / "parent"
+    candidate = parent / "second"
+    outside = tmp_path / "outside"
+    _old(outside / "second")
+    assert al._identity(os.stat(candidate)) != al._identity(os.stat(outside / "second"))
+    real_deduplicate = al._deduplicate
+
+    def swap_then_deduplicate(*args):
+        parent.rename(tmp_path / "moved")
+        parent.symlink_to(outside, target_is_directory=True)
+        return real_deduplicate(*args)
+
+    monkeypatch.setattr(al, "_deduplicate", swap_then_deduplicate)
+    result = inspect_report(document, dedup_min_bytes=1)
+    assert result["hashing"]["not_hashed_bytes"] == 8
+    assert result["hashing"]["hashed_bytes"] == 8
+    assert any(error["path"] == str(candidate) for error in result["errors"])
+    assert result["dedup_groups"] == []
+    assert str(outside / "second") not in json.dumps(result)
+
+
+def test_hash_rejects_fifo_even_with_matching_recorded_identity(tmp_path):
+    """The inode check alone does not turn a FIFO into a hashable file."""
+    candidate = tmp_path / "pipe"
+    os.mkfifo(candidate)
+    outcome = {}
+
+    def run():
+        try:
+            outcome["digest"] = al._sha256_file(candidate, al._identity(os.lstat(candidate)))
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "hashing blocked on a FIFO"
+    assert isinstance(outcome.get("error"), OSError)
+    assert "recorded regular file" in str(outcome["error"])
+
+
+def test_deep_walk_keeps_descriptors_bounded(tmp_path, inspect_report, monkeypatch):
+    """Hundreds of levels finish exactly with a bounded peak fd count."""
+    if not Path("/dev/fd").is_dir():
+        pytest.skip("fd inventory is unavailable")
+    document, root = _fixture(tmp_path, names=())
+    directory = root
+    for _ in range(405):
+        directory = directory / "d"
+        directory.mkdir()
+    before = len(os.listdir("/dev/fd"))
+    peak = before
+    real_open = os.open
+
+    def sample_open(path, flags, *args, **kwargs):
+        nonlocal peak
+        descriptor = real_open(path, flags, *args, **kwargs)
+        if flags & os.O_DIRECTORY:
+            peak = max(peak, len(os.listdir("/dev/fd")))
+        return descriptor
+
+    monkeypatch.setattr(al.os, "open", sample_open)
+    result = inspect_report(document, no_git=True)
+    after = len(os.listdir("/dev/fd"))
+    assert result["roots"][0]["allocated_quality"] == "EXACT"
+    assert result["entries_scanned"] == 405
+    assert result["errors"] == []
+    assert peak <= before + 8
+    assert after == before
 
 
 def test_hardlinks_are_one_entry_counted_once(tmp_path, inspect_report):
@@ -1147,7 +1391,7 @@ def test_missing_st_blocks_is_unknown_and_lower_bound(tmp_path, inspect_report, 
     original = al._Walker._visit
     walkers = []
 
-    def visit(self, child, relative, inherited, repository):
+    def visit(self, child, relative, inherited, repository, identities):
         walkers.append(self)
         if child.name == "unknown":
             metadata = child.stat(follow_symlinks=False)
@@ -1162,7 +1406,7 @@ def test_missing_st_blocks_is_unknown_and_lower_bound(tmp_path, inspect_report, 
                 name=child.name, path=child.path,
                 stat=lambda **kwargs: without_blocks,
             )
-        return original(self, child, relative, inherited, repository)
+        return original(self, child, relative, inherited, repository, identities)
 
     monkeypatch.setattr(al._Walker, "_visit", visit)
     result = inspect_report(document)
@@ -1386,9 +1630,9 @@ def test_superseded_replacement_is_hashed_once_across_dedup_and_proposal(
     hashed = []
     real = al._sha256_file
 
-    def spy(path):
+    def spy(path, identity):
         hashed.append(Path(path).name)
-        return real(path)
+        return real(path, identity)
 
     monkeypatch.setattr(al, "_sha256_file", spy)
     proposal = inspect_report(document, dedup_min_bytes=1)["proposals"][0]
@@ -1750,7 +1994,12 @@ def test_unreadable_directory_is_recorded_not_swallowed(tmp_path, inspect_report
     real_scandir = os.scandir
 
     def spy(path):
-        if Path(path) == root / "locked":
+        locked_identity = al._identity(os.stat(root / "locked"))
+        scanned_identity = (
+            al._identity(os.fstat(path)) if isinstance(path, int)
+            else al._identity(os.stat(path))
+        )
+        if scanned_identity == locked_identity:
             raise PermissionError("denied")
         return real_scandir(path)
 
@@ -1759,6 +2008,7 @@ def test_unreadable_directory_is_recorded_not_swallowed(tmp_path, inspect_report
     assert _paths(result) == {str(root / "old")}
     assert [item["path"] for item in result["errors"]] == [str(root / "locked")]
     assert "PermissionError" in result["errors"][0]["error"]
+    assert str(root / "locked") in result["errors"][0]["error"]
     assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
 
 
@@ -1805,7 +2055,7 @@ def test_unhashable_file_is_recorded_and_counted_unhashed(tmp_path, inspect_repo
     """A file that cannot be read while hashing is reported, not dropped."""
     document, root = _fixture(tmp_path, names=("first", "second"))
 
-    def refuse(path):
+    def refuse(path, identity):
         raise PermissionError("denied")
 
     monkeypatch.setattr(al, "_sha256_file", refuse)
@@ -2319,7 +2569,7 @@ ESCAPE_ATTRIBUTES = frozenset({
     "__dict__", "__builtins__", "__globals__", "__getattribute__", "__subclasses__",
 })
 FORBIDDEN_MODULES = frozenset({"subprocess", "tempfile"})
-READ_FLAGS = frozenset({"O_RDONLY", "O_NONBLOCK", "O_NOFOLLOW", "O_CLOEXEC"})
+READ_FLAGS = frozenset({"O_RDONLY", "O_NONBLOCK", "O_NOFOLLOW", "O_CLOEXEC", "O_DIRECTORY"})
 OPEN_MODULES = frozenset({
     "os", "io", "builtins", "gzip", "bz2", "lzma", "codecs", "tarfile", "zipfile",
 })
