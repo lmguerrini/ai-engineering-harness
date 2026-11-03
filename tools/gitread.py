@@ -691,7 +691,6 @@ def _run(
                 arguments, transport_operand,
             )
         arguments = (arguments[0], "--upload-pack=git-upload-pack", *arguments[1:])
-    command = ("git", *arguments)
     if (local_backend and caller_arguments[0] != "config"
             and not _COMPOSING_SUBMODULE_READ.get()):
         # The composition is orchestration *above* the single launch boundary:
@@ -800,7 +799,11 @@ def _run(
                              reason=str(exc)) from exc
         raise
     decoding = {"errors": "surrogateescape"} if text else {}
+    # Bound before resolution so a failure inside it is still reported by the
+    # handlers below as a refusal naming the command, never as an unbound name.
+    command = ("git", *arguments)
     try:
+        command = (sterile.resolve_git_binary(read.environment).path, *arguments)
         if local_backend:
             assert barrier is not None and trace is not None
             result = _launch_local(

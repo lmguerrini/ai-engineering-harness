@@ -240,6 +240,11 @@ each lands:
   the Mission Control Git reader.
 - `tools/sterile.py`: `SterileRead.discard()` keeps its 2.5.0 signature; `discard_outcome()` is new and
   returns the recorded cleanup refusal, or None when the scratch was removed.
+- `tools/gitread.py` and `tools/sterile.py` launch git by absolute path, chosen without starting any helper:
+  an absolute `RP_GIT` naming an executable called `git` wins (an invalid one is refused, never ignored);
+  otherwise `git` on the launch `PATH`. On macOS, when that is the `/usr/bin/git` shim, the git of
+  `DEVELOPER_DIR`, of the `xcode-select` link, or of the Command Line Tools is used instead, and the shim
+  only when none exists. `sterile.resolve_git_binary` reports the choice and how it was made.
 - `tools/routing.py`: an observation's `derivation` may now carry `vendor` and `gateway`; a leg declared
   cross-provider is refused when both sides share a **vendor**, whatever gateway served them (`provider` is
   read as the alias of `vendor`), and the refusal names the vendor. **One existing answer changes:**

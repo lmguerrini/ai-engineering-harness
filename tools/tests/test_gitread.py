@@ -11,6 +11,7 @@ import os
 import random
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -20,6 +21,234 @@ import gitread
 from submodule_no_child import compose as _compose
 from submodule_no_child import has_gitlinks as _has_gitlinks
 from errors import GitRefusal
+
+
+def _fake_git(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("fake git\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_git_binary_override_accepts_a_resolved_executable(tmp_path, monkeypatch):
+    import sterile
+
+    target = _fake_git(tmp_path / "bin" / "git")
+    alias = tmp_path / "alias"
+    alias.symlink_to(target)
+    monkeypatch.setattr(sterile.shutil, "which", lambda *_args, **_kwargs: None)
+    chosen = sterile.resolve_git_binary({"RP_GIT": str(alias), "PATH": ""})
+    assert (chosen.path, chosen.source) == (str(target), "override")
+
+
+@pytest.mark.parametrize("bad", ["empty", "relative", "missing", "not-executable", "wrong-basename",
+                                 "git-named-link-to-other"])
+def test_git_binary_invalid_override_refuses_without_path_fallback(tmp_path, monkeypatch, bad):
+    import sterile
+
+    target = tmp_path / "bin" / "git"
+    if bad == "empty":
+        override = ""
+    elif bad == "git-named-link-to-other":
+        link = tmp_path / "links" / "git"
+        link.parent.mkdir()
+        link.symlink_to(_fake_git(tmp_path / "bin" / "sh"))
+        override = str(link)
+    elif bad == "relative":
+        override = "relative/git"
+    elif bad == "missing":
+        override = str(target)
+    elif bad == "not-executable":
+        _fake_git(target).chmod(0o644)
+        override = str(target)
+    else:
+        override = str(_fake_git(tmp_path / "bin" / "other"))
+
+    def no_fallback(*_args, **_kwargs):
+        pytest.fail("invalid RP_GIT fell back to PATH")
+
+    monkeypatch.setattr(sterile.shutil, "which", no_fallback)
+    with pytest.raises(GitRefusal) as caught:
+        sterile.resolve_git_binary({"RP_GIT": override, "PATH": str(tmp_path)})
+    assert "RP_GIT" in caught.value.cause
+    assert caught.value.detail["RP_GIT"] == override
+
+
+def test_git_binary_path_and_environment_changes(tmp_path, monkeypatch):
+    import sterile
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    first = _fake_git(tmp_path / "first" / "git")
+    second = _fake_git(tmp_path / "second" / "git")
+    one = sterile.resolve_git_binary({"PATH": str(first.parent)})
+    two = sterile.resolve_git_binary({"PATH": str(second.parent)})
+    overridden = sterile.resolve_git_binary({"PATH": str(first.parent), "RP_GIT": str(second)})
+    assert (one.path, one.source) == (str(first), "path")
+    assert (two.path, two.source) == (str(second), "path")
+    assert (overridden.path, overridden.source) == (str(second), "override")
+
+
+def test_git_binary_path_resolves_symlink(tmp_path, monkeypatch):
+    import sterile
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    target = _fake_git(tmp_path / "actual" / "git")
+    path_dir = tmp_path / "path"
+    path_dir.mkdir()
+    (path_dir / "git").symlink_to(target)
+    assert sterile.resolve_git_binary({"PATH": str(path_dir)}) == (
+        sterile.GitBinaryResolution(str(target), "path")
+    )
+
+
+@pytest.mark.parametrize("chosen", [
+    "developer-dir", "xcode-select-link", "command-line-tools", "shim-fallback",
+])
+def test_git_binary_darwin_shim_selection_order(tmp_path, monkeypatch, chosen):
+    import sterile
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sterile.shutil, "which", lambda name, path: "/usr/bin/git")
+    developer = _fake_git(tmp_path / "developer" / "usr" / "bin" / "git")
+    selected = _fake_git(tmp_path / "selected" / "usr" / "bin" / "git")
+    command_line_tools = _fake_git(tmp_path / "clt" / "usr" / "bin" / "git")
+    link = tmp_path / "xcode_select_link"
+    link.symlink_to(selected.parents[2])
+    monkeypatch.setattr(sterile, "_XCODE_SELECT_LINK", str(link))
+    monkeypatch.setattr(sterile, "_COMMAND_LINE_TOOLS_GIT", str(command_line_tools))
+    def no_process(*_args, **_kwargs):
+        pytest.fail("binary resolution launched a process")
+    monkeypatch.setattr(subprocess, "run", no_process)
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    environment = {"PATH": str(tmp_path), "DEVELOPER_DIR": str(developer.parents[2])}
+    if chosen != "developer-dir":
+        environment["DEVELOPER_DIR"] = "relative/developer"
+    if chosen in {"command-line-tools", "shim-fallback"}:
+        link.unlink()
+    if chosen == "shim-fallback":
+        command_line_tools.chmod(0o644)
+    answer = sterile.resolve_git_binary(environment)
+    expected = {
+        "developer-dir": str(developer),
+        "xcode-select-link": str(selected),
+        "command-line-tools": str(command_line_tools),
+        "shim-fallback": "/usr/bin/git",
+    }
+    assert (answer.path, answer.source) == (expected[chosen], chosen)
+
+
+def test_git_binary_non_darwin_skips_shim_logic_and_never_launches(tmp_path, monkeypatch):
+    import sterile
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sterile.shutil, "which", lambda name, path: "/usr/bin/git")
+
+    def no_process(*_args, **_kwargs):
+        pytest.fail("binary resolution launched a process")
+
+    monkeypatch.setattr(sterile.os, "readlink", no_process)
+    monkeypatch.setattr(subprocess, "run", no_process)
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    assert sterile.resolve_git_binary({"PATH": "", "DEVELOPER_DIR": str(tmp_path)}) == (
+        sterile.GitBinaryResolution("/usr/bin/git", "path")
+    )
+
+
+def test_git_binary_developer_dir_change_is_not_cached(tmp_path, monkeypatch):
+    import sterile
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sterile.shutil, "which", lambda name, path: "/usr/bin/git")
+    first = _fake_git(tmp_path / "first" / "usr" / "bin" / "git")
+    second = _fake_git(tmp_path / "second" / "usr" / "bin" / "git")
+    environment = {"PATH": str(tmp_path), "DEVELOPER_DIR": str(first.parents[2])}
+    assert sterile.resolve_git_binary(environment).path == str(first)
+    environment["DEVELOPER_DIR"] = str(second.parents[2])
+    assert sterile.resolve_git_binary(environment).path == str(second)
+
+
+def test_git_binary_absolute_path_passes_instrument_launch(tmp_path, monkeypatch):
+    import instrument
+    import sterile
+
+    binary = _fake_git(tmp_path / "bin" / "git")
+    calls = []
+
+    def capture(command, **_kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(instrument.subprocess, "run", capture)
+    instrument.launch((str(binary), "--version"), radius=sterile.BLAST_RADIUS)
+    assert calls == [[str(binary), "--version"]]
+
+
+@pytest.mark.parametrize("verb", ["update-index", "rev-parse"])
+def test_sterile_git_launches_use_resolved_binary(tmp_path, monkeypatch, verb):
+    import sterile
+
+    binary = _fake_git(tmp_path / "bin" / "git")
+    environment = {"PATH": str(binary.parent)}
+    calls = []
+
+    def capture(command, **_kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="head\n", stderr="")
+
+    monkeypatch.setattr(sterile.instrument, "launch", capture)
+    if verb == "update-index":
+        sterile._refresh_constructed_index(tmp_path, tmp_path, environment, tmp_path, 1)
+    else:
+        sterile._confirm_head(tmp_path, tmp_path, environment, tmp_path, "head", True, 1)
+    assert calls == [(str(binary), verb, "--refresh" if verb == "update-index" else "HEAD")]
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_gitread_git_launches_use_resolved_binary(repo, tmp_path, monkeypatch, local):
+    import sterile
+
+    binary = _fake_git(tmp_path / "bin" / "git")
+    read = sterile.build(repo)
+    read.environment["RP_GIT"] = str(binary)
+    commands = []
+
+    def capture(command, **_kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *_args, **_kwargs: read)
+    if local:
+        monkeypatch.setattr(gitread, "_launch_local", capture)
+        token = gitread._COMPOSING_SUBMODULE_READ.set(True)
+    else:
+        monkeypatch.setattr(gitread, "_uses_local_backend", lambda *_args: False)
+        monkeypatch.setattr(gitread.instrument, "launch", capture)
+    try:
+        assert gitread._run(repo, "status", "--porcelain") == ""
+    finally:
+        if local:
+            gitread._COMPOSING_SUBMODULE_READ.reset(token)
+    assert commands == [(str(binary), "status", "--porcelain")]
+
+
+def test_an_os_error_while_resolving_git_is_a_refusal_not_an_unbound_name(repo, monkeypatch):
+    import sterile
+
+    read = sterile.build(repo)
+
+    def unreadable(_environment):
+        raise PermissionError("path lookup denied")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *_args, **_kwargs: read)
+    monkeypatch.setattr(gitread.sterile, "resolve_git_binary", unreadable)
+    token = gitread._COMPOSING_SUBMODULE_READ.set(True)
+    try:
+        with pytest.raises(GitRefusal) as caught:
+            gitread._run(repo, "status", "--porcelain")
+    finally:
+        gitread._COMPOSING_SUBMODULE_READ.reset(token)
+    assert caught.value.cause == "git invocation could not be started"
+    assert caught.value.detail["command"] == "git status --porcelain"
 
 
 def _git(repo, *args, env=None):
@@ -4002,6 +4231,8 @@ def test_a_local_read_creates_no_child(tmp_path):
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
 def test_barrier_scope_closes_when_discard_raises(tmp_path, repo, monkeypatch, failure):
     class Read:
+        environment = dict(os.environ)
+
         def discard(self):
             raise failure("injected discard failure")
 
@@ -4143,7 +4374,7 @@ def test_the_standing_transport_refusal_reaches_the_read(tmp_path, monkeypatch):
         )
 
     def stop_before_transport(command, **kwargs):
-        if command[:2] == ("git", "ls-remote"):
+        if Path(command[0]).name == "git" and command[1] == "ls-remote":
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         return real_launch(command, **kwargs)
 
@@ -4668,7 +4899,7 @@ def test_ls_remote_origin_is_byte_identical_and_uses_a_positional_separator(
     real_launch = gitread.instrument.launch
 
     def capture(command, **_kwargs):
-        if command[:2] != ("git", "ls-remote"):
+        if Path(command[0]).name != "git" or command[1] != "ls-remote":
             return real_launch(command, **_kwargs)
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
@@ -4676,7 +4907,8 @@ def test_ls_remote_origin_is_byte_identical_and_uses_a_positional_separator(
     monkeypatch.setattr(gitread.instrument, "launch", capture)
     assert gitread._run(reader, "ls-remote", "origin", "HEAD", text=False) == b""
     assert commands == [
-        ("git", "ls-remote", "--upload-pack=git-upload-pack", "--", str(remote), "HEAD"),
+        (gitread.sterile.resolve_git_binary(os.environ).path, "ls-remote",
+         "--upload-pack=git-upload-pack", "--", str(remote), "HEAD"),
     ]
 
 

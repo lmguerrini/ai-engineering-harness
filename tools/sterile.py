@@ -51,6 +51,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,6 +68,8 @@ __all__ = [
     "config_as_data",
     "config_records_as_data",
     "nested_repository_paths",
+    "GitBinaryResolution",
+    "resolve_git_binary",
 ]
 
 
@@ -166,6 +169,69 @@ BLAST_RADIUS = BlastRadius(
         "subject did not write, and building one means writing files somewhere"
     ),
 )
+
+
+_XCODE_SELECT_LINK = "/var/db/xcode_select_link"
+_COMMAND_LINE_TOOLS_GIT = "/Library/Developer/CommandLineTools/usr/bin/git"
+
+
+@dataclass(frozen=True)
+class GitBinaryResolution:
+    """The absolute Git executable selected for one launch environment."""
+
+    path: str
+    source: str
+
+
+def _regular_executable(path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode) and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def resolve_git_binary(environment: dict[str, str]) -> GitBinaryResolution:
+    """Resolve Git without launching a helper; never reuse another environment's choice.
+
+    An invalid RP_GIT is a refusal. On macOS, an unavailable direct binary
+    leaves the system shim available and explicitly reports that fallback.
+    """
+    if "RP_GIT" in environment:
+        override = environment["RP_GIT"]
+        if not os.path.isabs(override):
+            raise GitRefusal("RP_GIT must be an absolute path", RP_GIT=override)
+        resolved = os.path.realpath(override)
+        if not os.path.isfile(resolved):
+            raise GitRefusal("RP_GIT must name an existing regular file", RP_GIT=override)
+        if not os.access(resolved, os.X_OK):
+            raise GitRefusal("RP_GIT must name an executable file", RP_GIT=override)
+        if os.path.basename(resolved) != "git":
+            raise GitRefusal("RP_GIT must resolve to a file named git", RP_GIT=override)
+        return GitBinaryResolution(resolved, "override")
+
+    found = shutil.which("git", path=environment.get("PATH", os.defpath))
+    if found is None:
+        raise GitRefusal("git could not be found on the launch PATH", PATH=environment.get("PATH", ""))
+    resolved = os.path.realpath(found)
+    if sys.platform != "darwin" or resolved != "/usr/bin/git":
+        return GitBinaryResolution(resolved, "path")
+
+    developer = environment.get("DEVELOPER_DIR")
+    if developer and os.path.isabs(developer):
+        candidate = os.path.join(developer, "usr", "bin", "git")
+        if _regular_executable(candidate):
+            return GitBinaryResolution(os.path.realpath(candidate), "developer-dir")
+    try:
+        selected = os.readlink(_XCODE_SELECT_LINK)
+    except OSError:
+        selected = ""
+    if selected and os.path.isabs(selected):
+        candidate = os.path.join(selected, "usr", "bin", "git")
+        if _regular_executable(candidate):
+            return GitBinaryResolution(os.path.realpath(candidate), "xcode-select-link")
+    if _regular_executable(_COMMAND_LINE_TOOLS_GIT):
+        return GitBinaryResolution(os.path.realpath(_COMMAND_LINE_TOOLS_GIT), "command-line-tools")
+    return GitBinaryResolution(resolved, "shim-fallback")
 
 
 def _git_directory(subject: Path) -> Path:
@@ -1521,7 +1587,8 @@ def _refresh_constructed_index(subject: Path, gitdir: Path, environment: dict, c
     """
     try:
         refreshed = instrument.launch(
-            ("git", "update-index", "--refresh"), radius=BLAST_RADIUS, cwd=str(cwd),
+            (resolve_git_binary(environment).path, "update-index", "--refresh"),
+            radius=BLAST_RADIUS, cwd=str(cwd),
             env=environment, capture_output=True, text=True, check=False, timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
@@ -1571,7 +1638,8 @@ def _confirm_head(subject: Path, gitdir: Path, environment: dict, cwd: Path,
     """
     try:
         probe = instrument.launch(
-            ("git", "rev-parse", "HEAD"), radius=BLAST_RADIUS, cwd=str(cwd), env=environment,
+            (resolve_git_binary(environment).path, "rev-parse", "HEAD"),
+            radius=BLAST_RADIUS, cwd=str(cwd), env=environment,
             capture_output=True, text=True, check=False, timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
