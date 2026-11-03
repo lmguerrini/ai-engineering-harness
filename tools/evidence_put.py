@@ -172,12 +172,32 @@ def put(evidence_dir: str | Path, source: str | Path) -> str:
         # open, not about the one that was written.
         _verify_mode(destination, FILE_MODE, what="the evidence entry")
     except Exception as exc:
-        scope.record_event("kept-after-failure", temp_path=str(temporary),
-                           location="owned-scope" if same_filesystem else "destination-directory")
-        scope.close(keep=same_filesystem)
+        failure = (exc if isinstance(exc, IntegrityError) else
+                   IntegrityError("evidence cannot be written durably", path=str(destination), error=str(exc)))
+        cleanup_errors = []
+        cleanup_interrupt = None
+        try:
+            scope.record_event("kept-after-failure", temp_path=str(temporary),
+                               location="owned-scope" if same_filesystem else "destination-directory")
+        except BaseException as record_exc:
+            if isinstance(record_exc, Exception):
+                cleanup_errors.append(record_exc)
+            else:
+                cleanup_interrupt = record_exc
+        try:
+            scope.close(keep=same_filesystem)
+        except BaseException as close_exc:
+            if isinstance(close_exc, Exception):
+                cleanup_errors.append(close_exc)
+            elif cleanup_interrupt is None:
+                cleanup_interrupt = close_exc
+        if cleanup_interrupt is not None:
+            raise cleanup_interrupt from failure
+        for cleanup_exc in cleanup_errors:
+            failure.add_note(f"temporary file kept at {temporary}; scope ledger or close failed: {cleanup_exc}")
         if isinstance(exc, IntegrityError):
             raise
-        raise IntegrityError("evidence cannot be written durably", path=str(destination), error=str(exc)) from exc
+        raise failure from exc
     except KeyboardInterrupt:
         scope.close_interrupted(temp_path=str(temporary))
         raise

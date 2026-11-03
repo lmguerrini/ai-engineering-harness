@@ -1357,6 +1357,54 @@ def test_creation_ledger_failure_records_orphan_scope(monkeypatch):
     assert Path(events[-1]["path"]).is_dir()
 
 
+def test_identity_failure_after_mkdtemp_records_creation_incomplete(tmp_path, monkeypatch):
+    root = tmp_path / "scopes"
+    root.mkdir()
+    ledger = tmp_path / "ledger.jsonl"
+    created = []
+    original = OwnedTempScope._identity
+
+    def fail_identity(path):
+        if path.name.startswith("o3-"):
+            created.append(path)
+            raise OSError("injected identity failure")
+        return original(path)
+
+    monkeypatch.setattr(OwnedTempScope, "_identity", staticmethod(fail_identity))
+    with pytest.raises(OSError, match="injected identity failure"):
+        OwnedTempScope(root=root, ledger=ledger, prefix="o3-")
+    assert len(created) == 1 and created[0].is_dir()
+    assert any(row["event"] == "partial" and row.get("outcome") == "creation-incomplete"
+               and row.get("path") == str(created[0]) for row in _records(ledger))
+
+
+@pytest.mark.parametrize("failure", ["leaf-open", "root-identity"])
+def test_default_leaf_failure_records_creation_incomplete(tmp_path, monkeypatch, failure):
+    directory = _default_env(monkeypatch, tmp_path)
+    root = directory / "scopes"
+    original_open = temp_scope.os.open
+    original_root_path = temp_scope._root_path
+
+    def fail_open(path, flags, *args, **kwargs):
+        if failure == "leaf-open" and isinstance(path, str) and path.startswith("default-scope-"):
+            raise OSError("injected leaf open failure")
+        return original_open(path, flags, *args, **kwargs)
+
+    def fail_root_path(path):
+        if failure == "root-identity" and Path(path) == root and list(root.glob("default-scope-*")):
+            raise OSError("injected root identity failure")
+        return original_root_path(path)
+
+    monkeypatch.setattr(temp_scope.os, "open", fail_open)
+    monkeypatch.setattr(temp_scope, "_root_path", fail_root_path)
+    with pytest.raises((OSError, TempScopeRefused), match="injected .* failure"):
+        OwnedTempScope(prefix="default-scope-")
+    leaves = list(root.glob("default-scope-*"))
+    assert len(leaves) == 1 and leaves[0].is_dir()
+    assert any(row["event"] == "partial" and row.get("outcome") == "creation-incomplete"
+               and row.get("path") == str(leaves[0]) for row in _records(directory / "ledger.jsonl"))
+
+
 def test_evidence_and_capacity_temp_writes_stay_under_scope(tmp_path, monkeypatch):
     seen = []
     real = temp_scope._remove_entry

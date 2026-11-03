@@ -1,6 +1,8 @@
 """evidence_put: content-addressed write-then-reference, and its refusal."""
 
 import hashlib
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -8,9 +10,75 @@ from pathlib import Path
 import pytest
 
 import evidence_put
+import temp_scope
+from temp_scope import OwnedTempScope, TempScopeRefused
 from errors import IntegrityError
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent
+
+
+def test_failed_put_closes_scope_when_event_append_refuses(tmp_path, monkeypatch):
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"evidence")
+    scopes = []
+
+    def fail_event(self, event, **data):
+        scopes.append(self)
+        raise TempScopeRefused("injected ledger refusal")
+
+    real_verify = evidence_put._verify_mode
+
+    def fail_verify(path, mode, *, what):
+        if what == "the evidence entry":
+            raise IntegrityError("injected evidence verification failure")
+        return real_verify(path, mode, what=what)
+
+    monkeypatch.setattr(OwnedTempScope, "record_event", fail_event)
+    monkeypatch.setattr(evidence_put, "_verify_mode", fail_verify)
+    with pytest.raises(IntegrityError, match="injected evidence verification failure") as raised:
+        evidence_put.put(tmp_path / "evidence", source)
+    assert "injected ledger refusal" in " ".join(getattr(raised.value, "__notes__", []))
+    assert len(scopes) == 1 and scopes[0].closed
+    assert raised.value.__cause__ is None
+    assert raised.value.cause == "injected evidence verification failure"
+    assert len(list(scopes[0].path.glob(".*.tmp-*"))) == 1
+    ledger = Path(os.environ["RP_TEMP_LEDGER"])
+    events = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert any(row["event"] == "kept" and row.get("run_id") == scopes[0].run_id
+               for row in events)
+
+
+def test_failed_put_names_kept_file_when_both_ledger_appends_fail(tmp_path, monkeypatch):
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"evidence")
+    scopes = []
+    original_append = temp_scope._append
+    original_verify = evidence_put._verify_mode
+
+    def fail_event(self, event, **data):
+        scopes.append(self)
+        raise OSError("event append failed")
+
+    def fail_kept(path, record):
+        if record["event"] == "kept":
+            raise OSError("close append failed")
+        return original_append(path, record)
+
+    def fail_verify(path, mode, *, what):
+        if what == "the evidence entry":
+            raise IntegrityError("verification failed", path=str(path))
+        return original_verify(path, mode, what=what)
+
+    monkeypatch.setattr(OwnedTempScope, "record_event", fail_event)
+    monkeypatch.setattr(temp_scope, "_append", fail_kept)
+    monkeypatch.setattr(evidence_put, "_verify_mode", fail_verify)
+    with pytest.raises(IntegrityError, match="verification failed") as raised:
+        evidence_put.put(tmp_path / "evidence", source)
+    kept = list(scopes[0].path.glob(".*.tmp-*"))
+    assert len(kept) == 1 and kept[0].is_file() and scopes[0].closed
+    assert raised.value.detail["path"] == str(kept[0])
+    notes = " ".join(raised.value.__notes__)
+    assert str(kept[0]) in notes and "event append failed" in notes and "close append failed" in notes
 
 
 def test_digest_round_trips(tmp_path):

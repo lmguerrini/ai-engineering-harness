@@ -401,17 +401,20 @@ def _prepare_default_root(root):
     os.close(_open_default_chain(root))
 
 
-def _create_default_scope(root, prefix):
+def _create_default_scope(root, prefix, ledger, run_id):
     """Create under the verified root descriptor and pin the new leaf identity."""
     if os.sep in prefix or (os.altsep and os.altsep in prefix):
         raise TempScopeRefused("temporary scope prefix must be a single name")
     descriptor = _open_default_chain(root)
+    created = None
     try:
         identity = os.fstat(descriptor)
         for _ in range(100):
             name = prefix + uuid.uuid4().hex
+            candidate = root / name
             try:
                 os.mkdir(name, 0o700, dir_fd=descriptor)
+                created = candidate
                 break
             except FileExistsError:
                 continue
@@ -429,13 +432,31 @@ def _create_default_scope(root, prefix):
             leaf_identity = (leaf.st_dev, leaf.st_ino)
         finally:
             os.close(leaf_fd)
+        path = root / name
+        _, current = _root_path(root)
+        if current != (identity.st_dev, identity.st_ino):
+            raise TempScopeRefused("default temporary root changed during scope creation")
+        closing_descriptor = descriptor
+        descriptor = None
+        os.close(closing_descriptor)
+        return path, leaf_identity
+    except BaseException as exc:
+        if created is not None:
+            try:
+                _prepare_default_root(root)
+                _check_default_ledger(ledger)
+                _append(ledger, {"event": "partial", "time": time.time(), "path": str(created),
+                                 "run_id": run_id, "outcome": "creation-incomplete",
+                                 "reason": f"{type(exc).__name__}: {exc}"}, private=True)
+            except BaseException:
+                log.exception("default temporary scope creation left an unrecorded orphan: %s", created)
+        raise
     finally:
-        os.close(descriptor)
-    path = root / name
-    _, current = _root_path(root)
-    if current != (identity.st_dev, identity.st_ino):
-        raise TempScopeRefused("default temporary root changed during scope creation")
-    return path, leaf_identity
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                log.exception("could not close default temporary root descriptor")
 
 
 def _check_default_ledger(ledger):
@@ -550,20 +571,30 @@ class OwnedTempScope:
         self.run_id = str(uuid.uuid4())
         self.created_at = time.time()
         if source == "default":
-            self.path, created_identity = _create_default_scope(self.root, prefix)
+            self.path, created_identity = _create_default_scope(self.root, prefix, self.ledger, self.run_id)
         else:
             self.path = Path(tempfile.mkdtemp(dir=self.root, prefix=prefix))
-        self.identity = self._identity(self.path)
-        self.closed = False
-        self.ledger_identity = None
-        self._registered_symlinks = {}
-        self._sealed = {}
-        self._rows = []
-        self._rows_complete = False
-        self._inventory_file = None
-        self._residuals = []
-        self._unchecked = 0
-        self._root_location = None
+        try:
+            self.closed = False
+            self._refusal_recorded = False
+            self.ledger_identity = None
+            self._registered_symlinks = {}
+            self._sealed = {}
+            self._rows = []
+            self._rows_complete = False
+            self._inventory_file = None
+            self._residuals = []
+            self._unchecked = 0
+            self._root_location = None
+            self.identity = self._identity(self.path)
+        except BaseException as exc:
+            try:
+                self._event("partial", path=str(self.path), run_id=self.run_id,
+                            outcome="creation-incomplete",
+                            reason=f"{type(exc).__name__}: {exc}")
+            except BaseException:
+                log.exception("temporary scope creation left an unrecorded orphan: %s", self.path)
+            raise
         marker = {"dev": self.identity[0], "ino": self.identity[1], "pid": self.pid,
                   "run_id": self.run_id, "created_at": self.created_at}
         try:
@@ -928,6 +959,7 @@ class OwnedTempScope:
             extra["inventory_file"] = saved
         self._event(event, path=str(self.path), pid=self.pid, run_id=self.run_id,
                     outcome=outcome, reason=reason, **extra)
+        self._refusal_recorded = True
 
     def close(self, *, keep=False):
         if self.closed:

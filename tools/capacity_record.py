@@ -314,12 +314,31 @@ def write(
             handle.write(json.dumps(document, indent=2) + "\n")
         os.replace(temporary, destination)
     except OSError as exc:
-        scope.record_event("kept-after-failure", temp_path=temporary,
-                           location="owned-scope" if same_filesystem else "destination-directory")
-        scope.close(keep=same_filesystem)
-        raise IntegrityError(
+        failure = IntegrityError(
             "the capacity record could not be written",
-            path=str(destination), error=type(exc).__name__) from exc
+            path=str(destination), error=type(exc).__name__)
+        cleanup_errors = []
+        cleanup_interrupt = None
+        try:
+            scope.record_event("kept-after-failure", temp_path=temporary,
+                               location="owned-scope" if same_filesystem else "destination-directory")
+        except BaseException as record_exc:
+            if isinstance(record_exc, Exception):
+                cleanup_errors.append(record_exc)
+            else:
+                cleanup_interrupt = record_exc
+        try:
+            scope.close(keep=same_filesystem)
+        except BaseException as close_exc:
+            if isinstance(close_exc, Exception):
+                cleanup_errors.append(close_exc)
+            elif cleanup_interrupt is None:
+                cleanup_interrupt = close_exc
+        if cleanup_interrupt is not None:
+            raise cleanup_interrupt from failure
+        for cleanup_exc in cleanup_errors:
+            failure.add_note(f"temporary file kept at {temporary}; scope ledger or close failed: {cleanup_exc}")
+        raise failure from exc
     except KeyboardInterrupt:
         scope.close_interrupted(temp_path=temporary)
         raise

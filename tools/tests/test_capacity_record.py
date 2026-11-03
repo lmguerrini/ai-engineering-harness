@@ -24,6 +24,8 @@ import pytest
 import capacity
 import capacity_record
 import resource_observation
+import temp_scope
+from temp_scope import OwnedTempScope
 from errors import IntegrityError
 
 #: The tool as a subprocess sees it, derived from the module rather than from
@@ -34,6 +36,62 @@ TOOL = ROOT / "tools" / "capacity_record.py"
 #: A fixed moment, so a verdict here is about the reading and never about when
 #: the suite happened to run.
 _NOW = 1789000000.0
+
+
+def test_failed_write_closes_scope_when_event_append_refuses(tmp_path, monkeypatch):
+    scopes = []
+
+    def fail_event(self, event, **data):
+        scopes.append(self)
+        raise OSError("injected ledger append failure")
+
+    def fail_replace(*args):
+        raise OSError("injected replace failure")
+
+    monkeypatch.setattr(OwnedTempScope, "record_event", fail_event)
+    monkeypatch.setattr(capacity_record.os, "replace", fail_replace)
+    pool = capacity.Pool(pool_id="p", remaining=10, unit="requests",
+                         observed_at="2026-09-03T04:00:00Z")
+    with pytest.raises(IntegrityError, match="capacity record could not be written") as raised:
+        capacity_record.write(tmp_path / "CAPACITY.json", pools=[pool], reserve=None,
+                              written_by="test", now=_NOW)
+    assert "injected ledger append failure" in " ".join(getattr(raised.value, "__notes__", []))
+    assert isinstance(raised.value.__cause__, OSError)
+    assert "injected replace failure" in str(raised.value.__cause__)
+    assert len(scopes) == 1 and scopes[0].closed
+    assert len(list(scopes[0].path.glob("*.tmp"))) == 1
+    ledger = pathlib.Path(os.environ["RP_TEMP_LEDGER"])
+    events = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert any(row["event"] == "kept" and row.get("run_id") == scopes[0].run_id
+               for row in events)
+
+
+def test_failed_write_names_kept_file_when_both_ledger_appends_fail(tmp_path, monkeypatch):
+    scopes = []
+    original_append = temp_scope._append
+
+    def fail_event(self, event, **data):
+        scopes.append(self)
+        raise OSError("event append failed")
+
+    def fail_kept(path, record):
+        if record["event"] == "kept":
+            raise OSError("close append failed")
+        return original_append(path, record)
+
+    monkeypatch.setattr(OwnedTempScope, "record_event", fail_event)
+    monkeypatch.setattr(temp_scope, "_append", fail_kept)
+    monkeypatch.setattr(capacity_record.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("write failed")))
+    pool = capacity.Pool(pool_id="p", remaining=10, unit="requests",
+                         observed_at="2026-09-03T04:00:00Z")
+    with pytest.raises(IntegrityError) as raised:
+        capacity_record.write(tmp_path / "CAPACITY.json", pools=[pool], reserve=None,
+                              written_by="test", now=_NOW)
+    kept = list(scopes[0].path.glob("*.tmp"))
+    assert len(kept) == 1 and kept[0].is_file() and scopes[0].closed
+    assert isinstance(raised.value.__cause__, OSError) and "write failed" in str(raised.value.__cause__)
+    notes = " ".join(raised.value.__notes__)
+    assert str(kept[0]) in notes and "event append failed" in notes and "close append failed" in notes
 
 
 def _quota_document(observed_at=_NOW - 60, windows=None):

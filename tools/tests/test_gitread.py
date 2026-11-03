@@ -21,6 +21,7 @@ import gitread
 from submodule_no_child import compose as _compose
 from submodule_no_child import has_gitlinks as _has_gitlinks
 from errors import GitRefusal
+from temp_scope import OwnedTempScope, TempScopeRefused
 
 
 def _fake_git(path):
@@ -4232,6 +4233,9 @@ def test_a_local_read_creates_no_child(tmp_path):
 def test_barrier_scope_closes_when_discard_raises(tmp_path, repo, monkeypatch, failure):
     class Read:
         environment = dict(os.environ)
+        gitdir = repo / ".git"
+        worktree = None
+        scratch = tmp_path
 
         def discard(self):
             raise failure("injected discard failure")
@@ -4244,8 +4248,12 @@ def test_barrier_scope_closes_when_discard_raises(tmp_path, repo, monkeypatch, f
 
     monkeypatch.setattr(gitread.sterile, "build", lambda *args, **kwargs: Read())
     monkeypatch.setattr(gitread, "_launch_local", launch)
-    with _pytest.raises(failure, match="injected discard failure"):
-        gitread._run(repo, "status", "--porcelain")
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *args, **kwargs: False)
+    if failure is KeyboardInterrupt:
+        with _pytest.raises(KeyboardInterrupt, match="injected discard failure"):
+            gitread._run(repo, "status", "--porcelain")
+    else:
+        assert gitread._run(repo, "status", "--porcelain") == "ok\n"
 
     assert len(barriers) == 1
     barrier = barriers[0]
@@ -4253,7 +4261,331 @@ def test_barrier_scope_closes_when_discard_raises(tmp_path, repo, monkeypatch, f
     ledger = Path(os.environ["RP_TEMP_LEDGER"])
     events = [json.loads(line) for line in ledger.read_text().splitlines()]
     barrier_events = [event for event in events if event.get("path") == str(barrier)]
-    assert barrier_events[-1]["event"] == "remove"
+    assert any(event["event"] == "remove" for event in barrier_events)
+    if failure is RuntimeError:
+        assert any(event["event"] == "cleanup-refused" for event in barrier_events)
+        assert barrier_events[-1]["event"] == "remove"
+
+
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt])
+def test_discard_failure_preserves_read_refusal_and_closes_barrier(
+        tmp_path, repo, monkeypatch, failure):
+    refusal = _GitRefusal("injected read refusal")
+    barriers = []
+
+    class Read:
+        environment = dict(os.environ)
+
+        def discard(self):
+            raise failure("injected discard failure")
+
+    def launch(_command, *, barrier, **_kwargs):
+        barriers.append(Path(barrier))
+        raise refusal
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *args, **kwargs: Read())
+    monkeypatch.setattr(gitread, "_launch_local", launch)
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *args, **kwargs: False)
+    if failure is KeyboardInterrupt:
+        with _pytest.raises(KeyboardInterrupt, match="injected discard failure") as raised:
+            gitread._run(repo, "status", "--porcelain")
+        assert raised.value.__context__ is refusal
+    else:
+        with _pytest.raises(_GitRefusal) as raised:
+            gitread._run(repo, "status", "--porcelain")
+        assert raised.value is refusal
+        assert "injected discard failure" in " ".join(getattr(refusal, "__notes__", []))
+    assert len(barriers) == 1 and not barriers[0].exists()
+    ledger = Path(os.environ["RP_TEMP_LEDGER"])
+    events = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert any(event["event"] == "remove" and event.get("path") == str(barriers[0])
+               for event in events)
+
+
+def test_discard_failure_is_attached_to_nonzero_git_refusal(repo, monkeypatch):
+    class Read:
+        environment = dict(os.environ)
+
+        def discard(self):
+            raise TempScopeRefused("injected discard ledger refusal")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *args, **kwargs: Read())
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *args, **kwargs: False)
+    monkeypatch.setattr(gitread, "_launch_local", lambda *args, **kwargs:
+                        subprocess.CompletedProcess([], 1, stdout="", stderr="git failed"))
+    with _pytest.raises(_GitRefusal, match="git invocation failed") as raised:
+        gitread._run(repo, "status", "--porcelain")
+    assert "injected discard ledger refusal" in " ".join(raised.value.__notes__)
+
+
+@pytest.mark.parametrize("read_outcome", ["answer", "refusal", "error", "interrupt"])
+@pytest.mark.parametrize("discard_outcome", ["ok", "oserror", "refused", "interrupt"])
+@pytest.mark.parametrize("close_failure", [OSError, TempScopeRefused, SystemExit])
+def test_barrier_close_failure_preserves_read_outcome_and_records_cleanup(
+        repo, monkeypatch, read_outcome, discard_outcome, close_failure):
+    read_failure = {"refusal": _GitRefusal("read refusal"),
+                    "error": ValueError("read error"),
+                    "interrupt": KeyboardInterrupt("read interrupt")}.get(read_outcome)
+    closes = []
+    barrier = []
+
+    class Read:
+        environment = dict(os.environ)
+        gitdir = repo / ".git"
+        worktree = None
+        scratch = repo
+
+        def discard(self):
+            if discard_outcome == "oserror":
+                raise OSError("discard failed")
+            if discard_outcome == "refused":
+                raise TempScopeRefused("discard refused")
+            if discard_outcome == "interrupt":
+                raise KeyboardInterrupt("discard interrupted")
+
+    def launch(*args, **kwargs):
+        barrier.append(Path(kwargs["barrier"]))
+        if read_failure:
+            raise read_failure
+        return subprocess.CompletedProcess([], 0, stdout="answer", stderr="")
+
+    def close(self):
+        closes.append(self.path)
+        raise close_failure("barrier close failed")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *a, **k: Read())
+    monkeypatch.setattr(gitread, "_launch_local", launch)
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *a, **k: False)
+    monkeypatch.setattr(OwnedTempScope, "close_leaving_residue", close)
+    if discard_outcome == "interrupt":
+        with _pytest.raises(KeyboardInterrupt, match="discard interrupted") as raised:
+            gitread._run(repo, "status", "--porcelain")
+        if read_failure:
+            assert raised.value.__cause__ is read_failure
+    elif read_failure:
+        with _pytest.raises(type(read_failure)) as raised:
+            gitread._run(repo, "status", "--porcelain")
+        assert raised.value is read_failure
+        assert "barrier close failed" in " ".join(getattr(read_failure, "__notes__", []))
+    else:
+        assert gitread._run(repo, "status", "--porcelain") == "answer"
+    assert closes == barrier
+    events = [json.loads(line) for line in Path(os.environ["RP_TEMP_LEDGER"]).read_text().splitlines()]
+    assert any(row["event"] == "cleanup-refused" and row.get("path") == str(barrier[0])
+               and "barrier close failed" in row["reason"] for row in events)
+
+
+def test_successful_read_refuses_when_cleanup_cannot_be_recorded(repo, monkeypatch):
+    class Read:
+        environment = dict(os.environ)
+        gitdir = repo / ".git"
+        worktree = None
+        scratch = repo
+
+        def discard(self):
+            raise TempScopeRefused("discard refused")
+
+    def fail_record(self, event, **data):
+        if event == "cleanup-refused":
+            raise OSError("ledger unavailable")
+        return original_record(self, event, **data)
+
+    original_record = OwnedTempScope.record_event
+    monkeypatch.setattr(OwnedTempScope, "record_event", fail_record)
+    monkeypatch.setattr(gitread.sterile, "build", lambda *a, **k: Read())
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *a, **k: False)
+    monkeypatch.setattr(gitread, "_launch_local", lambda *a, **k:
+                        subprocess.CompletedProcess([], 0, stdout="answer", stderr=""))
+    with _pytest.raises(_GitRefusal, match="cleanup refusal could not be recorded") as raised:
+        gitread._run(repo, "status", "--porcelain")
+    assert "discard refused" in raised.value.detail["reason"]
+
+
+def test_transport_discard_refusal_with_failed_ledger_append_is_git_refusal(repo, monkeypatch):
+    scope = OwnedTempScope(prefix="transport-discard-")
+
+    class Read:
+        environment = dict(os.environ)
+        cwd = repo
+        gitdir = repo / ".git"
+        worktree = None
+        scratch = scope.path
+
+        def discard_outcome(self):
+            return TempScopeRefused("transport discard refused")
+
+    read = Read()
+    read.scope = scope
+
+    def fail_record(self, event, **data):
+        if self is scope and event == "cleanup-refused":
+            raise OSError("transport ledger unavailable")
+        return original_record(self, event, **data)
+
+    original_record = OwnedTempScope.record_event
+    monkeypatch.setattr(OwnedTempScope, "record_event", fail_record)
+    monkeypatch.setattr(gitread.sterile, "build", lambda *a, **k: read)
+    monkeypatch.setattr(gitread.instrument, "launch", lambda *a, **k:
+                        subprocess.CompletedProcess([], 0, stdout="answer", stderr=""))
+    with _pytest.raises(_GitRefusal, match="cleanup refusal could not be recorded") as raised:
+        gitread._run(repo, "ls-remote", str(repo))
+    assert raised.value.detail["scope"] == str(scope.path)
+    assert "transport discard refused" in raised.value.detail["reason"]
+    assert scope.path.is_dir()
+
+
+def test_discard_refusal_does_not_reopen_removed_barrier(repo, monkeypatch):
+    read_scope = OwnedTempScope(prefix="refused-read-")
+    (read_scope.path / ".git").mkdir()
+
+    class Read:
+        environment = dict(os.environ)
+        gitdir = repo / ".git"
+        worktree = None
+        scratch = read_scope.path
+
+        def discard_outcome(self):
+            return read_scope.close_leaving_residue()
+
+    read = Read()
+    read.scope = read_scope
+    barriers = []
+
+    def launch(_command, *, barrier, **_kwargs):
+        barriers.append(Path(barrier))
+        return subprocess.CompletedProcess([], 0, stdout="answer", stderr="")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *a, **k: read)
+    monkeypatch.setattr(gitread, "_launch_local", launch)
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *a, **k: False)
+    assert gitread._run(repo, "status", "--porcelain") == "answer"
+
+    ledger = Path(os.environ["RP_TEMP_LEDGER"])
+    events = [json.loads(line) for line in ledger.read_text().splitlines()]
+    read_events = [event["event"] for event in events if event.get("path") == str(read_scope.path)]
+    barrier_events = [event["event"] for event in events if event.get("path") == str(barriers[0])]
+    assert read_events.count("refused") == 1
+    assert read_events.count("cleanup-refused") == 0
+    assert barrier_events[-1] == "remove"
+    from temp_scope import unclosed_scopes
+    unclosed = unclosed_scopes(ledger)
+    assert {row["path"] for row in unclosed} == {str(read_scope.path)}
+    assert {row["path"] for row in unclosed} == {
+        str(path) for path in (read_scope.path, barriers[0]) if path.exists()
+    }
+
+
+@pytest.mark.parametrize("failing_events", [{"refused"}, {"refused", "cleanup-refused"}])
+def test_refused_removal_with_failed_refused_append_is_never_unrecorded(
+        repo, monkeypatch, failing_events):
+    import temp_scope
+    read_scope = OwnedTempScope(prefix="unrecorded-read-")
+    (read_scope.path / ".git").mkdir()
+
+    class Read:
+        environment = dict(os.environ)
+        gitdir = repo / ".git"
+        worktree = None
+        scratch = read_scope.path
+
+        def discard_outcome(self):
+            return read_scope.close_leaving_residue()
+
+    read = Read()
+    read.scope = read_scope
+    original_append = temp_scope._append
+
+    def append(ledger, record, **kwargs):
+        if record.get("path") == str(read_scope.path) and record["event"] in failing_events:
+            raise OSError("ledger append unavailable")
+        return original_append(ledger, record, **kwargs)
+
+    monkeypatch.setattr(temp_scope, "_append", append)
+    monkeypatch.setattr(gitread.sterile, "build", lambda *a, **k: read)
+    monkeypatch.setattr(gitread, "_launch_local", lambda *a, **k:
+                        subprocess.CompletedProcess([], 0, stdout="answer", stderr=""))
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *a, **k: False)
+    ledger = Path(os.environ["RP_TEMP_LEDGER"])
+    if "cleanup-refused" in failing_events:
+        with _pytest.raises(_GitRefusal, match="cleanup refusal could not be recorded"):
+            gitread._run(repo, "status", "--porcelain")
+    else:
+        assert gitread._run(repo, "status", "--porcelain") == "answer"
+    assert read_scope.path.exists()
+    events = [json.loads(line) for line in ledger.read_text().splitlines()]
+    read_events = [event["event"] for event in events if event.get("path") == str(read_scope.path)]
+    assert "refused" not in read_events
+    if "cleanup-refused" not in failing_events:
+        assert read_events.count("cleanup-refused") == 1
+
+
+@pytest.mark.parametrize("read_outcome", ["answer", "refusal", "interrupt"])
+@pytest.mark.parametrize("discard_outcome", ["ok", "error", "interrupt"])
+def test_barrier_close_interrupt_chains_in_flight_outcome(
+        repo, monkeypatch, read_outcome, discard_outcome):
+    read_failure = {"refusal": _GitRefusal("read refused"),
+                    "interrupt": KeyboardInterrupt("read interrupted")}.get(read_outcome)
+    discard_failure = (OSError("discard failed") if discard_outcome == "error" else
+                       KeyboardInterrupt("discard interrupted") if discard_outcome == "interrupt" else None)
+    closes = []
+
+    class Read:
+        environment = dict(os.environ)
+
+        def discard(self):
+            if discard_failure:
+                raise discard_failure
+            return None
+
+    def launch(*args, **kwargs):
+        if read_failure:
+            raise read_failure
+        return subprocess.CompletedProcess([], 0, stdout="answer", stderr="")
+
+    def close(self):
+        closes.append(self.path)
+        raise KeyboardInterrupt("close interrupted")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *a, **k: Read())
+    monkeypatch.setattr(gitread, "_launch_local", launch)
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *a, **k: False)
+    monkeypatch.setattr(OwnedTempScope, "close_leaving_residue", close)
+    with _pytest.raises(KeyboardInterrupt, match="close interrupted") as raised:
+        gitread._run(repo, "status", "--porcelain")
+    assert raised.value.__cause__ is (discard_failure if discard_outcome == "interrupt" else read_failure)
+    if discard_outcome == "interrupt":
+        assert discard_failure.__cause__ is read_failure
+    if discard_outcome == "error":
+        assert "discard failed" in " ".join(raised.value.__notes__)
+    assert len(closes) == 1
+
+
+def test_returned_barrier_refusal_is_ledgered(repo, monkeypatch):
+    barrier = []
+
+    class Read:
+        environment = dict(os.environ)
+        gitdir = repo / ".git"
+        worktree = None
+        scratch = repo
+
+        def discard(self):
+            return None
+
+    def close(self):
+        barrier.append(self.path)
+        return TempScopeRefused("returned barrier refusal")
+
+    monkeypatch.setattr(gitread.sterile, "build", lambda *a, **k: Read())
+    monkeypatch.setattr(gitread, "has_gitlinks", lambda *a, **k: False)
+    monkeypatch.setattr(gitread, "_launch_local", lambda *a, **k:
+                        subprocess.CompletedProcess([], 0, stdout="answer", stderr=""))
+    monkeypatch.setattr(OwnedTempScope, "close_leaving_residue", close)
+    assert gitread._run(repo, "status", "--porcelain") == "answer"
+    events = [json.loads(line) for line in Path(os.environ["RP_TEMP_LEDGER"]).read_text().splitlines()]
+    assert len(barrier) == 1
+    assert any(row["event"] == "cleanup-refused" and row.get("path") == str(barrier[0])
+               and "returned barrier refusal" in row["reason"] for row in events)
 
 
 def test_a_public_overlay_delegates_trace2_event(tmp_path):

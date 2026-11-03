@@ -17,10 +17,12 @@ defining property is that it cannot.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import shutil
 import subprocess
+import sys
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -820,6 +822,13 @@ def _run(
                 cwd=str(read.cwd), capture_output=True, check=False,
                 timeout=timeout, text=text, input=input_value, env=read.environment, **decoding,
             )
+        if result.returncode != 0:
+            # Construct the read refusal before cleanup, so a cleanup failure
+            # cannot replace it with a different outcome.
+            raise GitRefusal(
+                "git invocation failed", command=" ".join(command), returncode=result.returncode,
+                stderr=_decode(result.stderr), stdout=_decode(result.stdout)[:4000],
+            )
     except subprocess.TimeoutExpired as exc:
         raise GitRefusal(
             "git invocation timed out", command=" ".join(command), timeout=timeout,
@@ -833,20 +842,87 @@ def _run(
         # asks for zero residual scratch and this is where that is kept true.
         # A refusal to remove either scope is recorded in the ledger and the
         # residue is left in place; it never replaces the read's own answer.
+        read_error = sys.exception()
+        cleanup_errors = []
+        cleanup_interrupt = None
         try:
-            read.discard()
-        finally:
-            if temporary is not None:
-                temporary.close_leaving_residue()
-    if result.returncode != 0:
-        # Some Git commands report their finding on stdout and signal it with a
-        # non-zero exit — `diff --check` is the one that matters here. A refusal
-        # that carried only stderr threw that finding away, leaving the caller
-        # knowing something was wrong and not what.
-        raise GitRefusal(
-            "git invocation failed", command=" ".join(command), returncode=result.returncode,
-            stderr=_decode(result.stderr), stdout=_decode(result.stdout)[:4000],
-        )
+            outcome = (read.discard_outcome() if hasattr(read, "discard_outcome")
+                       else read.discard())
+            if isinstance(outcome, BaseException):
+                cleanup_errors.append(("read discard", outcome))
+        except KeyboardInterrupt as exc:
+            cleanup_interrupt = exc
+            if read_error is not None:
+                cleanup_interrupt.__cause__ = read_error
+        except BaseException as exc:
+            cleanup_errors.append(("read discard", exc))
+        # A discard refusal belongs to the read's scope. If the read has no
+        # scope (as in a failed construction), the barrier is still open here;
+        # record against it before its terminal remove.
+        record_failures = {}
+        for operation, cleanup_exc in cleanup_errors:
+            read_scope = getattr(read, "scope", None)
+            scope = (read_scope if read_scope is not None and
+                     (not read_scope.closed or read_scope.path.exists()) else temporary)
+            if (scope is read_scope and isinstance(cleanup_exc, TempScopeRefused)
+                    and scope.closed and scope.path.exists()
+                    and getattr(scope, "_refusal_recorded", False)):
+                # OwnedTempScope.close already recorded this refusal; when its
+                # own append failed, it is recorded here instead.
+                continue
+            try:
+                if scope is None:
+                    raise TempScopeRefused("no owned scope can record the cleanup refusal")
+                scope.record_event("cleanup-refused", operation=operation,
+                                   reason=f"{type(cleanup_exc).__name__}: {cleanup_exc}")
+            except BaseException as exc:
+                record_failures[operation] = (scope, exc)
+        if temporary is not None:
+            try:
+                outcome = temporary.close_leaving_residue()
+                if isinstance(outcome, BaseException):
+                    cleanup_errors.append(("barrier close", outcome))
+            except KeyboardInterrupt as exc:
+                for operation, cleanup_exc in cleanup_errors:
+                    detail = f"temporary {operation} failed: {cleanup_exc}"
+                    exc.add_note(detail)
+                    if read_error is not None:
+                        read_error.add_note(detail)
+                raise exc from (cleanup_interrupt or read_error)
+            except BaseException as exc:
+                cleanup_errors.append(("barrier close", exc))
+        for operation, cleanup_exc in cleanup_errors:
+            detail = f"temporary {operation} failed: {cleanup_exc}"
+            if read_error is not None:
+                read_error.add_note(detail)
+            if cleanup_interrupt is not None:
+                cleanup_interrupt.add_note(detail)
+            if operation == "read discard":
+                scope, record_exc = record_failures.get(operation, (None, None))
+            else:
+                scope = temporary
+                try:
+                    if scope is None or not scope.path.exists():
+                        raise TempScopeRefused("no open barrier can record the cleanup refusal")
+                    scope.record_event("cleanup-refused", operation=operation,
+                                       reason=f"{type(cleanup_exc).__name__}: {cleanup_exc}")
+                    record_exc = None
+                except BaseException as exc:
+                    record_exc = exc
+            if isinstance(record_exc, KeyboardInterrupt):
+                exc = record_exc
+                raise exc from (cleanup_interrupt or read_error)
+            if record_exc is not None:
+                evidence = f"{detail}; ledger record failed: {record_exc}"
+                if read_error is not None:
+                    read_error.add_note(evidence)
+                elif cleanup_interrupt is not None:
+                    cleanup_interrupt.add_note(evidence)
+                else:
+                    raise GitRefusal("temporary cleanup refusal could not be recorded",
+                                     reason=evidence, scope=str(scope.path) if scope is not None else "(none)") from record_exc
+        if cleanup_interrupt is not None:
+            raise cleanup_interrupt from read_error
     return _restore_subject_paths(result.stdout, read, repository, arguments=tuple(arguments))
 
 
