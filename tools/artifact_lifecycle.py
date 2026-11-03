@@ -9,6 +9,13 @@ Other owners' trees are not entered. A ``walk: false`` root is only checked for
 existence and for free space. Its size is reported as not measured, because a
 directory's own inode size says nothing about its contents.
 
+Allocated bytes use each entry's ``st_blocks * 512`` when available. APFS
+cloned extents may be counted for each clone, making per-file allocation an
+upper bound on unique physical use for clones, not unique physical recovery.
+``EXACT`` means every entry the walk enters was measured (other owners' roots
+and other filesystems are not entered); missing block counts, truncation, or
+walk errors make its allocation a ``LOWER_BOUND``.
+
 ## Protections win
 
 Automatic protections are applied before any rule and nothing can lift them:
@@ -679,6 +686,7 @@ class _Walker:
         self.root: _Root | None = None
         self.summary: Document = {}
         self.top_level: dict[str, int] = defaultdict(int)
+        self.top_level_allocated: dict[str, int] = defaultdict(int)
         self.stack: list[tuple[str, str, frozenset[str], _Repository]] = []
         self.repositories: dict[str, set[Identity]] = {}
 
@@ -687,10 +695,12 @@ class _Walker:
         self.root = root
         self.summary = {
             "path": root.path, "owner": root.specification["owner"], "walk": True,
-            "size": 0, "reason": None, "scanned": True, "truncated": False,
-            "top_level": {}, "skipped": [],
+            "size": 0, "allocated": 0, "allocated_quality": "EXACT",
+            "reason": None, "scanned": True, "truncated": False,
+            "top_level": {}, "top_level_allocated": {}, "skipped": [],
         }
         self.top_level = defaultdict(int)
+        self.top_level_allocated = defaultdict(int)
         repository = self._inspect(root.path)
         inherited = set(repository.reasons)
         if _is_bare_repository(root.path):
@@ -702,8 +712,10 @@ class _Walker:
         while self.stack and not self.summary["truncated"]:
             self._read_directory(*self.stack.pop())
         self.summary["top_level"] = dict(self.top_level)
+        self.summary["top_level_allocated"] = dict(self.top_level_allocated)
         if self.summary["truncated"]:
             self.summary["reason"] = TRUNCATED_REASON
+            self.summary["allocated_quality"] = "LOWER_BOUND"
         return self.summary
 
     def _inspect(self, path: str) -> _Repository:
@@ -726,6 +738,7 @@ class _Walker:
                 children = sorted(scanner, key=_entry_name)
         except (OSError, RuntimeError) as exc:
             self.errors.append(_error(directory, exc))
+            self.summary["allocated_quality"] = "LOWER_BOUND"
             return
         for child in children:
             if self.count >= self.max_entries:
@@ -738,6 +751,7 @@ class _Walker:
                 self._visit(child, relative, inherited, repository)
             except (OSError, RuntimeError) as exc:
                 self.errors.append(_error(child.path, exc))
+                self.summary["allocated_quality"] = "LOWER_BOUND"
 
     def _visit(
         self, child: os.DirEntry[str], relative: str, inherited: frozenset[str],
@@ -785,17 +799,29 @@ class _Walker:
         if existing is not None:
             self._merge_link(existing, child.path, classification, reasons)
             return
+        try:
+            allocated = metadata.st_blocks * 512
+        except AttributeError:
+            allocated = "UNKNOWN"
         entry = {
             "path": child.path, "relative": relative, "root": root.path,
             "owner": root.specification["owner"], "class": classification, "rule": rule,
-            "size": metadata.st_size, "changed": changed, "directory": is_directory,
+            "size": metadata.st_size, "allocated": allocated,
+            "changed": changed, "directory": is_directory,
             "symlink": stat.S_ISLNK(metadata.st_mode), "regular": stat.S_ISREG(metadata.st_mode),
             "identity": identity, "protected": reasons, "links": [],
             "nlink": metadata.st_nlink,
         }
         self.entries.append(entry)
         self.summary["size"] += metadata.st_size
-        self.top_level[relative.split("/", 1)[0]] += metadata.st_size
+        folder = relative.split("/", 1)[0]
+        self.top_level[folder] += metadata.st_size
+        if allocated == "UNKNOWN":
+            self.summary["allocated_quality"] = "LOWER_BOUND"
+            self.top_level_allocated[folder] += 0
+        else:
+            self.summary["allocated"] += allocated
+            self.top_level_allocated[folder] += allocated
         if not is_directory:
             self.seen[identity] = entry
         elif same_device:
@@ -1140,8 +1166,9 @@ def _opaque_summary(root: _Root) -> Document:
     """Summary of a walk:false root, which is never measured or entered."""
     return {
         "path": root.path, "owner": root.specification["owner"], "walk": False,
-        "size": None, "reason": NOT_MEASURED_REASON, "scanned": False, "truncated": False,
-        "top_level": {}, "skipped": [],
+        "size": None, "allocated": None, "allocated_quality": None,
+        "reason": NOT_MEASURED_REASON, "scanned": False, "truncated": False,
+        "top_level": {}, "top_level_allocated": {}, "skipped": [],
     }
 
 
@@ -1149,8 +1176,9 @@ def _unscanned_summary(root: _Root) -> Document:
     """Summary of a walked root that a truncated scan never reached."""
     return {
         "path": root.path, "owner": root.specification["owner"], "walk": True,
-        "size": None, "reason": NOT_SCANNED_REASON, "scanned": False, "truncated": False,
-        "top_level": {}, "skipped": [],
+        "size": None, "allocated": None, "allocated_quality": None,
+        "reason": NOT_SCANNED_REASON, "scanned": False, "truncated": False,
+        "top_level": {}, "top_level_allocated": {}, "skipped": [],
     }
 
 
@@ -1209,10 +1237,20 @@ def _render(result: Document, top: int = 50) -> str:
             f"{item['free']} bytes free ({item['free_percent']}%)"
         )
     lines.append("Roots:")
+    lines.append("  Ranking and classification use logical size; allocated bytes are informational.")
     for root in result["roots"]:
-        lines.append(f"  {root['path']}: {_size_text(root['size'], root['reason'])}")
+        allocated = _size_text(root["allocated"], root["reason"])
+        quality = f" ({root['allocated_quality']})" if root["allocated_quality"] else ""
+        lines.append(
+            f"  {root['path']}: logical {_size_text(root['size'], root['reason'])}; "
+            f"allocated {allocated}{quality}"
+        )
         for name, size in sorted(root["top_level"].items()):
-            lines.append(f"    {name}: {size} bytes")
+            lower_bound = " (lower bound)" if root["allocated_quality"] == "LOWER_BOUND" else ""
+            lines.append(
+                f"    {name}: logical {size} bytes; "
+                f"allocated {root['top_level_allocated'][name]} bytes{lower_bound}"
+            )
     counts = ", ".join(
         f"{name}={count}" for name, count in sorted(result["classification_counts"].items())
     )

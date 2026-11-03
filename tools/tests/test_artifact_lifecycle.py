@@ -78,6 +78,29 @@ def _paths(result):
     return {proposal["path"] for proposal in result["proposals"]}
 
 
+def test_existing_json_report_matches_preallocation_fixture(
+    tmp_path, inspect_report, monkeypatch,
+):
+    """All pre-existing JSON keys and values match a pre-change fixture report."""
+    document, root = _fixture(tmp_path, names=())
+    _old(root / "one.bin", b"old data")
+    _old(root / "two.bin", b"other data")
+    monkeypatch.setattr(al, "_disk_status", lambda *args: {
+        "representative_root": str(root), "status": "OK", "free": 100,
+        "free_percent": 50,
+    })
+    result = json.loads(json.dumps(inspect_report(document, no_git=True, dedup_min_bytes=1)))
+    for summary in result["roots"]:
+        for key in ("allocated", "allocated_quality", "top_level_allocated"):
+            summary.pop(key)
+    result["disk_status"] = {"<device>": next(iter(result["disk_status"].values()))}
+    canonical = json.dumps(result, sort_keys=True, separators=(",", ":"))
+    canonical = canonical.replace(str(root), "<root>")
+    assert hashlib.sha256(canonical.encode()).hexdigest() == (
+        "dd1737d217f123b17a616ed1ce2739d43941ea359e69cf6b035cc0bf723dac64"
+    )
+
+
 def _reasons(result, path):
     return next(item["reasons"] for item in result["protections"] if item["path"] == str(path))
 
@@ -831,8 +854,12 @@ def test_walk_false_root_reports_no_size_and_says_why(tmp_path, inspect_report):
     """A directory's own inode size is not a measurement of its contents."""
     document, root = _fixture(tmp_path, names=("hidden/big",))
     document["roots"][0]["walk"] = False
-    summary = inspect_report(document)["roots"][0]
+    result = inspect_report(document)
+    summary = result["roots"][0]
     assert summary["size"] is None
+    assert summary["allocated"] is None
+    assert summary["allocated_quality"] is None
+    assert summary["top_level_allocated"] == {}
     assert summary["reason"] == "not measured (other owner)"
     assert summary["walk"] is False
 
@@ -1054,6 +1081,7 @@ def test_hardlinks_are_one_entry_counted_once(tmp_path, inspect_report):
     """Two names for one inode are one file for sizes, groups and recoverable bytes."""
     document, root = _fixture(tmp_path, names=("a.bin",))
     os.link(root / "a.bin", root / "b.bin")
+    allocated = os.stat(root / "a.bin").st_blocks * 512
     result = inspect_report(document, dedup_min_bytes=1)
     assert result["roots"][0]["size"] == 8
     assert not result["dedup_groups"]
@@ -1061,6 +1089,94 @@ def test_hardlinks_are_one_entry_counted_once(tmp_path, inspect_report):
     assert result["recoverable_bytes_by_risk"] == {"LOW": 8, "MEDIUM": 0, "HIGH": 0}
     assert [proposal["path"] for proposal in result["proposals"]] == [str(root / "a.bin")]
     assert result["proposals"][0]["linked_paths"] == [str(root / "b.bin")]
+    if allocated == 0:
+        pytest.skip("filesystem reports zero allocated blocks for an 8-byte file, so a double count is invisible")
+    assert result["roots"][0]["allocated"] == allocated
+    assert result["roots"][0]["top_level_allocated"] == {"a.bin": allocated}
+    assert result["roots"][0]["allocated_quality"] == "EXACT"
+
+
+def test_hardlink_across_two_roots_is_counted_once(tmp_path, inspect_report):
+    """The inode identity map spans walked roots for both byte measures."""
+    document, root = _fixture(tmp_path, names=("a.bin",))
+    other = tmp_path / "other"
+    other.mkdir()
+    os.link(root / "a.bin", other / "b.bin")
+    document["roots"].append({"path": str(other), "owner": "rp", "walk": True})
+    result = inspect_report(document)
+    summaries = result["roots"]
+    allocated = os.stat(root / "a.bin").st_blocks * 512
+    assert sum(item["size"] for item in summaries) == 8
+    assert sum(item["allocated"] for item in summaries) == allocated
+
+
+def test_sparse_file_reports_allocated_bytes_separately(tmp_path, inspect_report):
+    """A large sparse logical size does not inflate the allocation measurement."""
+    document, root = _fixture(tmp_path, names=())
+    path = root / "sparse.bin"
+    with path.open("wb") as stream:
+        stream.truncate(50 * 1024 * 1024)
+        stream.seek(0)
+        stream.write(b"x")
+    os.utime(path, (NOW - 3 * DAY,) * 2)
+    allocated = os.stat(path).st_blocks * 512
+    if allocated >= 1024 * 1024:
+        pytest.skip("filesystem did not preserve the sparse file (allocated at least 1 MiB)")
+    result = inspect_report(document)
+    summary = result["roots"][0]
+    assert summary["size"] == 50 * 1024 * 1024
+    assert summary["allocated"] == allocated
+    assert summary["allocated"] < 1024 * 1024
+    assert summary["top_level_allocated"] == {"sparse.bin": summary["allocated"]}
+    assert summary["allocated_quality"] == "EXACT"
+    rendered = al._render(result)
+    assert (
+        f"  {root}: logical {summary['size']} bytes; "
+        f"allocated {summary['allocated']} bytes (EXACT)"
+    ) in rendered.splitlines()
+    assert (
+        f"    sparse.bin: logical {summary['size']} bytes; "
+        f"allocated {summary['top_level_allocated']['sparse.bin']} bytes"
+    ) in rendered.splitlines()
+    assert "Ranking and classification use logical size; allocated bytes are informational." in rendered
+
+
+def test_missing_st_blocks_is_unknown_and_lower_bound(tmp_path, inspect_report, monkeypatch):
+    """An absent block count is never treated as a measured zero."""
+    document, root = _fixture(tmp_path, names=("known", "unknown"))
+    original = al._Walker._visit
+    walkers = []
+
+    def visit(self, child, relative, inherited, repository):
+        walkers.append(self)
+        if child.name == "unknown":
+            metadata = child.stat(follow_symlinks=False)
+            fields = (
+                "st_dev", "st_ino", "st_mode", "st_size", "st_mtime", "st_ctime",
+                "st_nlink",
+            )
+            without_blocks = SimpleNamespace(**{
+                field: getattr(metadata, field) for field in fields
+            })
+            child = SimpleNamespace(
+                name=child.name, path=child.path,
+                stat=lambda **kwargs: without_blocks,
+            )
+        return original(self, child, relative, inherited, repository)
+
+    monkeypatch.setattr(al._Walker, "_visit", visit)
+    result = inspect_report(document)
+    summary = result["roots"][0]
+    entries = {entry["relative"]: entry for entry in walkers[0].entries}
+    assert entries["unknown"]["allocated"] == "UNKNOWN"
+    assert entries["known"]["allocated"] == os.stat(root / "known").st_blocks * 512
+    assert summary["allocated"] == entries["known"]["allocated"]
+    assert summary["allocated_quality"] == "LOWER_BOUND"
+    assert summary["top_level_allocated"]["unknown"] == 0
+    assert (
+        f"    unknown: logical {summary['top_level']['unknown']} bytes; "
+        "allocated 0 bytes (lower bound)"
+    ) in al._render(result).splitlines()
 
 
 def test_hardlink_with_a_never_propose_name_protects_every_name(tmp_path, inspect_report):
@@ -1369,6 +1485,11 @@ def test_truncation_is_explicit_and_bounded(tmp_path, inspect_report):
     assert len(result["proposals"]) == 2
     assert result["truncated_roots"] == [str(root)]
     assert result["roots"][0]["reason"] == al.TRUNCATED_REASON
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
+    assert any(
+        line.startswith(f"  {root}: logical ") and "(LOWER_BOUND)" in line
+        for line in al._render(result).splitlines()
+    )
 
 
 def test_exact_entry_cap_without_omission_is_not_truncated(tmp_path, inspect_report):
@@ -1377,6 +1498,7 @@ def test_exact_entry_cap_without_omission_is_not_truncated(tmp_path, inspect_rep
     result = inspect_report(document, max_entries=2)
     assert result["truncated"] is False
     assert result["truncated_roots"] == []
+    assert result["roots"][0]["allocated_quality"] == "EXACT"
 
 
 def _two_filesystems(monkeypatch):
@@ -1429,6 +1551,9 @@ def test_roots_not_reached_by_a_truncated_walk_are_listed_as_unscanned(
     assert result["truncated_roots"] == [str(root)]
     assert result["unscanned_roots"] == [str(other)]
     assert result["roots"][1]["size"] is None
+    assert result["roots"][1]["allocated"] is None
+    assert result["roots"][1]["allocated_quality"] is None
+    assert result["roots"][1]["top_level_allocated"] == {}
     assert result["roots"][1]["reason"] == al.NOT_SCANNED_REASON
 
 
@@ -1634,6 +1759,23 @@ def test_unreadable_directory_is_recorded_not_swallowed(tmp_path, inspect_report
     assert _paths(result) == {str(root / "old")}
     assert [item["path"] for item in result["errors"]] == [str(root / "locked")]
     assert "PermissionError" in result["errors"][0]["error"]
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
+
+
+def test_chmod_unreadable_directory_lowers_allocation_quality(tmp_path, inspect_report):
+    """A failed descent leaves a root's allocation incomplete."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("permission bits do not stop the superuser from reading the directory")
+    document, root = _fixture(tmp_path, names=("locked/inside", "old"))
+    locked = root / "locked"
+    locked.chmod(0o000)
+    try:
+        result = inspect_report(document)
+    finally:
+        locked.chmod(0o700)
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
+    assert result["roots"][0]["size"] == os.stat(locked).st_size + 8
+    assert [item["path"] for item in result["errors"]] == [str(locked)]
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("loop"), OSError("vanished")])
@@ -1656,6 +1798,7 @@ def test_a_failure_on_one_entry_is_recorded_and_the_walk_goes_on(
     assert _paths(result) == {str(root / "good")}
     assert [item["path"] for item in result["errors"]] == [str(root / "bad")]
     assert type(failure).__name__ in result["errors"][0]["error"]
+    assert result["roots"][0]["allocated_quality"] == "LOWER_BOUND"
 
 
 def test_unhashable_file_is_recorded_and_counted_unhashed(tmp_path, inspect_report, monkeypatch):

@@ -18,6 +18,10 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
 
+- `tools/artifact_lifecycle.py` also reports allocated bytes (`st_blocks` x 512) per entry, per root and per
+  top-level folder, each inode counted once, with `allocated_quality` EXACT or LOWER_BOUND (an unknown,
+  unreadable or truncated entry makes it a lower bound). Ranking and classification still use logical
+  size; APFS clones are counted per file, so allocation is not unique physical recovery.
 - `tools/provider_state.py` — reads an adapter-published runtime inventory
   (`runtime-pack-provider-state-1`): NOT_INSTALLED, UNAVAILABLE, QUOTA_EXHAUSTED, REFUSED, AVAILABLE or
   UNKNOWN per configuration, with UNQUALIFIED derived from the qualification grade. It only opens the
