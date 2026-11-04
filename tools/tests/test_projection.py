@@ -286,6 +286,25 @@ def test_a_legacy_requests_unit_keeps_its_pool_line_byte_identical(tmp_path):
             "resets 2026-09-07T00:00:00Z, observed 2026-09-03T00:00:00Z") in rendered
 
 
+@pytest.mark.parametrize("resets_at, observed_at, expected_reset, expected_observed", [
+    (0, 0.0, "UNKNOWN", "UNKNOWN"),
+    (123, 456.5, 123, 456.5),
+    ("0", "2026-09-03T04:00Z", "0", "2026-09-03T04:00Z"),
+])
+def test_legacy_pool_zero_time_is_unknown_without_changing_other_times(
+        tmp_path, resets_at, observed_at, expected_reset, expected_observed):
+    path = tmp_path / "CAPACITY.json"
+    path.write_text(json.dumps({"pools": [{
+        "pool_id": "independent", "kind": "independent", "window": "weekly",
+        "remaining": "UNKNOWN", "resets_at": resets_at, "observed_at": observed_at,
+    }]}), encoding="utf-8")
+    panel = projection._capacity_panel(path)
+    assert f"resets {expected_reset}, observed {expected_observed}" in panel.render()
+    cell = next(c for c in panel.cells if c.label == "capacity independent")
+    assert cell.fields["resets"] == str(expected_reset)
+    assert cell.fields["observed"] == str(expected_observed)
+
+
 def test_nonfinite_legacy_pool_times_render_unknown(tmp_path):
     path = tmp_path / "CAPACITY.json"
     path.write_text(json.dumps({"pools": [{

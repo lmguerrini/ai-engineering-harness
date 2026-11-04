@@ -881,6 +881,15 @@ def test_hidden_capacity_warnings_are_named_in_the_count_and_trailing_lines_keep
     assert lines[14] == "7 more warnings are not shown, 6 of them capacity record warnings"
 
 
+def test_hidden_capacity_and_native_notes_have_separate_exact_counts():
+    lines = live_dashboard._bounded_warnings(
+        [f"cap{n}" for n in range(17)] + [f"native{n}" for n in range(4)] + ["worker"],
+        16, capacity_first=17, native_first=4)
+    assert lines[-1] == ("7 more warnings are not shown, "
+                         "2 of them capacity record warnings, "
+                         "4 of them native observation notes")
+
+
 def test_capacity_quarantines_crowded_out_by_worker_warnings_are_still_counted(tmp_path):
     """Worker warnings that fill the project's warning bound cannot hide the
     capacity quarantines: they are listed first, and the overflow is counted."""
@@ -2761,6 +2770,15 @@ def test_absent_native_evidence_is_no_rows_and_no_warning(tmp_path):
     project = _snap(registry)["projects"][0]
     assert project["resources"] == []  # no known quota, not zero, not a warning
     assert not any("resource_observations" in w for w in project["warnings"])
+
+
+def test_hidden_native_notes_with_no_capacity_file_are_named_native(tmp_path):
+    registry = _observations_registry(tmp_path, ["unreadable"] * 20, name="native-notes")
+    assert not (tmp_path / "native-notes" / "CAPACITY.json").exists()
+    warnings = _snap(registry)["projects"][0]["warnings"]
+    assert len(warnings) == 16
+    assert warnings[-1] == "3 more warnings are not shown, 3 of them native observation notes"
+    assert "capacity record warnings" not in warnings[-1]
 
 
 def test_a_resource_observations_field_that_is_not_a_list_is_named(tmp_path):

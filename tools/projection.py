@@ -1167,10 +1167,10 @@ def _capacity_panel(path: Path) -> Panel:
         # Legacy pool timestamps are numbers or text, and only those two shapes
         # are displayed. A number that is not finite, text that spells one
         # ("nan", "inf"), and any other shape (a list, a mapping, a bool) carry
-        # no printable time and read UNKNOWN; finite numbers and other text keep
-        # their old rendering.
+        # no printable time and read UNKNOWN; nonzero finite numbers and other
+        # text keep their old rendering.
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return UNKNOWN if _finite(value) is None else value
+            return UNKNOWN if _finite(value) is None else value or UNKNOWN
         if not isinstance(value, str):
             return UNKNOWN
         try:

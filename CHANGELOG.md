@@ -146,7 +146,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   invocation, `--keep-existing` that refuses rather than drop a pool it could not read, and `check` with
   per-element quarantine (D36) and per-pool freshness (S0-C4).
 - `tools/projection.py` — the capacity panel renders every window of an observation-bearing pool with its
-  freshness and age, and a 2.5.0-shaped record exactly as before.
+  freshness and age, and a 2.5.0-shaped record exactly as before. Numeric zero in a legacy pool time renders
+  UNKNOWN.
 - `templates/CAPACITY.json.template` — a valid record that reads STALE by construction.
 - `tools/tests/test_capacity_record.py` — the writer's round trip, quarantine, refusal and no-write oracles.
 - `tools/live_dashboard.py` — the opt-in live Dashboard's transport and snapshot adapter, new in this line
@@ -164,8 +165,9 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   denominator is established, a `CAPACITY.json` that is present but unreadable stays a visible refusal with
   empty rows, and the coordinator's published `evidence.resource_observations` records supply window rows
   only where that file's absence is positively established by its own metadata, never inferred from a read
-  that failed. One observer thread and one cache serve every client, re-deriving only when a declared source
-  signature changes, a declared deadline crosses or a bounded floor elapses, with every read bounded
+  that failed. Omitted native observation notes are counted under their own label. One observer thread and one
+  cache serve every client, re-deriving only when a declared source signature changes, a declared deadline
+  crosses or a bounded floor elapses, with every read bounded
   (`--registry` required; `--port`, `--interval`, `--stale-after`, `--derive-floor`, `--once`, `--html`).
   Nothing existing reads it: projects, pins, records and the global companions are unchanged until a
   coordinator points it at a registry.

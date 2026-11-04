@@ -228,15 +228,16 @@ _OPENAT_NOFOLLOW_SUPPORTED = (
 # --- small shared helpers -------------------------------------------------------------
 
 
-def _bounded_warnings(warnings, limit: int, *, trailing=(), capacity_first: int = 0) -> list[str]:
+def _bounded_warnings(warnings, limit: int, *, trailing=(), capacity_first: int = 0,
+                      native_first: int = 0) -> list[str]:
     """At most `limit` warning lines, and never a silent drop.
 
     The snapshot's warning arrays are bounded by contract. When there are more
     warnings than the bound, one slot says how many were not shown, so a reader
     can tell a short list from a truncated one. `trailing` lines always keep
-    their slots at the end. The first `capacity_first` warnings are capacity
-    record warnings: they come first, and any of them that do not fit are named
-    as such in the count, so a quarantined pool is never hidden behind a
+    their slots at the end. Capacity record warnings and native observation
+    notes occupy the first `capacity_first` and next `native_first` slots;
+    hidden counts name each source, so a source note is never hidden behind a
     generic number.
     """
     lines = [_clip(w) for w in warnings]
@@ -247,9 +248,12 @@ def _bounded_warnings(warnings, limit: int, *, trailing=(), capacity_first: int 
     kept = lines[:room - 1]
     omitted = len(lines) - len(kept)
     hidden_capacity = max(0, capacity_first - len(kept))
+    hidden_native = max(0, capacity_first + native_first - max(len(kept), capacity_first))
     note = f"{omitted} more warnings are not shown"
     if hidden_capacity:
         note += f", {hidden_capacity} of them capacity record warnings"
+    if hidden_native:
+        note += f", {hidden_native} of them native observation notes"
     return kept + [note] + tail
 
 
@@ -1716,7 +1720,7 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
 
     reading = _progress_reading(record, entry.root, now_epoch, warnings)
     resources = _resource_rows(entry.root, cache, now_epoch)
-    # Capacity record warnings are listed first (see `_bounded_warnings`).
+    # Source notes are listed first (see `_bounded_warnings`).
 
     blockers: list[dict] = []
     if record is not None:
@@ -1854,7 +1858,10 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
         "resources": resources,
         "warnings": _bounded_warnings(list(cache.capacity_warnings) + warnings, 16,
                                       trailing=trailing,
-                                      capacity_first=len(cache.capacity_warnings)),
+                                      capacity_first=(len(cache.capacity_warnings)
+                                                      if cache.capacity_stats[0] != "absent" else 0),
+                                      native_first=(len(cache.capacity_warnings)
+                                                    if cache.capacity_stats[0] == "absent" else 0)),
     }
 
 
