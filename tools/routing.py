@@ -1550,6 +1550,8 @@ def eligibility_report(
     #: element the caller could not read is capacity UNKNOWN for the row whose
     #: manifest names it — neither an absent pool nor a reading — and the row
     #: carries the sentence rather than a bare id, so the coordinator reads WHY.
+    #: A raw unreadable element can also be supplied as a value; its sentence
+    #: and provider identity are then read here from that element.
     quarantined_pools: "Mapping[str, str] | None" = None,
     #: The project's cost policy (D32), supplied by `--project`. When present it
     #: is AUTHORITATIVE for this report: its `authorised_pools` are THE pools
@@ -1592,7 +1594,41 @@ def eligibility_report(
     # "declared by plan-b, plan-b" states two declarations where the project
     # made one.
     manifests = _distinct_manifests(tuple(manifests))
-    pools = tuple(capacity_pools)
+    pools = []
+    quarantined = {}
+    unusable_provider_identity = False
+    for entry in capacity_pools:
+        if isinstance(entry, capacity.Pool):
+            pools.append(entry)
+            continue
+        pool, refusal = _read_capacity_pool_entry(entry)
+        if refusal is None:
+            pools.append(pool)
+        else:
+            if _unusable_provider_identity(entry):
+                unusable_provider_identity = True
+            if isinstance(entry, dict):
+                pool_id = entry.get("pool_id")
+                if isinstance(pool_id, str) and pool_id.strip():
+                    quarantined.setdefault(pool_id, refusal)
+    if isinstance(quarantined_pools, Mapping):
+        for pool_id, entry in quarantined_pools.items():
+            if isinstance(entry, dict):
+                pool, refusal = _read_capacity_pool_entry(entry)
+                if refusal is None:
+                    pools.append(pool)
+                else:
+                    if "provider_id" not in entry or _unusable_provider_identity(entry):
+                        unusable_provider_identity = True
+                    quarantined.setdefault(pool_id, refusal)
+            else:
+                raw_entry = getattr(entry, "entry", None)
+                # A sentence alone says why reading failed, but cannot establish
+                # that this element belonged to any particular provider.
+                if (not isinstance(raw_entry, dict) or "provider_id" not in raw_entry
+                        or _unusable_provider_identity(raw_entry)):
+                    unusable_provider_identity = True
+                quarantined.setdefault(pool_id, entry)
     if cost_policy is not None:
         # THE POLICY IS AUTHORITATIVE (D32), not an input to be unioned with
         # the caller's: a project's pinned policy authorises exactly the pools
@@ -1600,7 +1636,7 @@ def eligibility_report(
         # pool reads as an authorised one. The pools `routability` is asked
         # about are therefore REPLACED here, in one place, by the policy's own.
         authorised_pools = tuple(cost_policy.authorised_pools)
-    quarantined = dict(quarantined_pools) if quarantined_pools else {}
+    pools = tuple(pools)
     graded = qualification.qualifications_from_observations(observations_path)
     if runtime_states is not None:
         runtime_states = (dict(runtime_states) if isinstance(runtime_states, Mapping)
@@ -1932,8 +1968,15 @@ def eligibility_report(
         # above has already refused it on availability (a report dispatches
         # nothing, so it can never establish what CRITICAL requires), and
         # "dispatch serially" after a refusal would be advice to act on one.
-        if capacity_unknown and purpose != CRITICAL:
+        if capacity_unknown and purpose != CRITICAL and not (
+                unusable_provider_identity and not carried):
             reasons.append("capacity UNKNOWN: dispatch serially")
+        if unusable_provider_identity and not carried:
+            eligible = False
+            reasons.append(
+                f"refusal class: {capacity.RefusalClass.BILLING_POLICY}: a quarantined capacity "
+                "element has no usable provider_id and cannot be ruled out for this route"
+            )
 
         # EVERY REASON A ROW CARRIES crosses `_bounded_reason` once, here,
         # where the row is assembled — this module's own prose, `routability`'s
@@ -2025,6 +2068,16 @@ def _refuse_repeated_capacity_keys(pairs: list) -> dict:
             )
         seen.add(key)
     return dict(pairs)
+
+
+def _unusable_provider_identity(entry: object) -> bool:
+    if not isinstance(entry, dict) or "provider_id" not in entry:
+        return False
+    try:
+        capacity.Pool(pool_id="identity-check", provider_id=entry["provider_id"])
+    except IntegrityError:
+        return True
+    return False
 
 
 def _read_capacity_pool_entry(entry: object) -> "tuple[object, str | None]":
@@ -2294,6 +2347,7 @@ def _eligibility_cli(args) -> int:
     capacity_notes = []
     quarantine_sentences = []
     quarantined_pools = {}
+    quarantined_entries = []
     if args.capacity:
         try:
             payload = _json.loads(
@@ -2322,10 +2376,11 @@ def _eligibility_cli(args) -> int:
                 continue
             capacity_notes.append(refusal)
             quarantine_sentences.append(refusal)
+            quarantined_entries.append(entry)
             if isinstance(entry, dict):
                 pool_id = entry.get("pool_id")
                 if isinstance(pool_id, str) and pool_id.strip():
-                    quarantined_pools.setdefault(pool_id, refusal)
+                    quarantined_pools.setdefault(pool_id, entry)
         # AN ID THE DOCUMENT CARRIES TWICE is named here as well as in the row
         # that joins it: the report refuses the reading, and the reader that
         # held the document says so at its own level, so the note exists even
@@ -2350,7 +2405,7 @@ def _eligibility_cli(args) -> int:
         report = eligibility_report(
             observations_path, task_class=args.task_class, purpose=args.purpose,
             require_distinct_vendor=args.require_distinct_vendor, subject=subject,
-            manifests=manifests, capacity_pools=capacity_pools,
+            manifests=manifests, capacity_pools=capacity_pools + quarantined_entries,
             authorised_pools=args.authorised_pools, environment=environment,
             quarantined_pools=quarantined_pools or None, now=args.now,
             cost_policy=cost_policy,

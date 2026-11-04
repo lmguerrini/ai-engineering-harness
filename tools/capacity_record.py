@@ -195,6 +195,16 @@ def _load(path: str | Path, *, max_bytes: int | None = None) -> object:
         ) from exc
 
 
+class _QuarantineSentence(str):
+    def __new__(cls, sentence: str, entry: object):
+        value = str.__new__(cls, sentence)
+        value.entry = entry
+        return value
+
+    def __reduce__(self):
+        return type(self), (str(self), self.entry)
+
+
 def _pools_from(document: object) -> tuple[list[capacity.Pool], list[str]]:
     """The document's readable pools, and one sentence per entry that is not.
 
@@ -217,7 +227,8 @@ def _pools_from(document: object) -> tuple[list[capacity.Pool], list[str]]:
             # THIS entry — an unknown key, an unparsable timestamp, a billing
             # mode nobody declared — becomes a sentence while the other entries
             # still load.
-            quarantined.append(f"pool entry {index}{named} could not be read: {_sentence(exc)}")
+            quarantined.append(_QuarantineSentence(
+                f"pool entry {index}{named} could not be read: {_sentence(exc)}", entry))
     return pools, quarantined
 
 

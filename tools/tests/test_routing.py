@@ -1349,7 +1349,8 @@ def test_not_routable_a_quarantined_pool_is_capacity_unknown_with_the_sentence(t
     assert row.pool is None
     assert any(f"the capacity observation for pool vendor-a-membership was quarantined: "
                f"{sentence}" in reason for reason in row.reasons)
-    assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row.reasons)
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in row.reasons)
 
 
 def test_not_routable_an_absent_pool_now_carries_the_serial_caution(tmp_path):
@@ -1401,7 +1402,7 @@ def test_cli_eligibility_a_quarantined_element_reaches_the_row_and_the_json(tmp_
     assert any("was quarantined" in reason for reason in payload["rows"][0]["reasons"]), (
         "the row still read its pool as merely absent"
     )
-    assert any("capacity UNKNOWN: dispatch serially" in reason
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
                for reason in payload["rows"][0]["reasons"])
     # N1: the quarantined sentences are a field, not prose to re-derive.
     assert len(payload["quarantined"]) == 1
@@ -2457,7 +2458,8 @@ def _written_capacity(tmp_path, pools):
     return record
 
 
-def _eligibility_json(tmp_path, capsys, capacity_document, *, pool_id="vendor-a-membership"):
+def _eligibility_json(tmp_path, capsys, capacity_document, *, pool_id="vendor-a-membership",
+                      manifest_mapping=None):
     """`routing.py --eligibility` over one capacity document, at the pinned
     moment, as the JSON a coordinator consumes. The environment flag forwards
     this process's variable NAMES only, which is what a manifest's billing
@@ -2465,7 +2467,7 @@ def _eligibility_json(tmp_path, capsys, capacity_document, *, pool_id="vendor-a-
     NOT_ROUTABLE_UNKNOWN regardless of capacity."""
     log = _confirmed_log(tmp_path)
     manifest_path = tmp_path / "manifest.json"
-    manifest_path.write_text(json.dumps(_manifest_mapping()), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest_mapping or _manifest_mapping()), encoding="utf-8")
     status = routing._cli(["--eligibility", "--observations", str(log), "--task-class", "T",
                            "--manifest", str(manifest_path), "--authorised-pool", pool_id,
                            "--environment-from-current-process",
@@ -2692,6 +2694,229 @@ def test_the_new_fields_are_type_checked_and_named_in_the_quarantine(tmp_path, c
             f"the wrong type in {field} was not named: {sentence}"
         )
         assert "declares key(s)" not in sentence
+
+
+@pytest.mark.parametrize("provider_id", [None, "", "   ", "\u200b", 42, False, [], float("nan")])
+def test_unusable_provider_identity_refuses_eligibility_without_a_readable_pool(
+        tmp_path, capsys, provider_id):
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [{
+        "pool_id": "vendor-a-membership", "remaining": 100, "unit": "req",
+        "observed_at": _pinned_iso(_PINNED_NOW - 60),
+        "billing_mode": "subscription", "provider_id": provider_id,
+    }]}), encoding="utf-8")
+    payload = _eligibility_json(tmp_path, capsys, capacity_doc)
+    row = payload["rows"][0]
+    assert row["routability"] == provider_manifest.ROUTABLE
+    assert row["pool"] is None and row["eligible"] is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in row["reasons"])
+    assert not any("dispatch serially" in reason for reason in row["reasons"])
+    assert len(payload["quarantined"]) == 1
+    assert payload["quarantined"][0] in payload["notes"]
+    assert "was quarantined" in " ".join(row["reasons"])
+
+
+@pytest.mark.parametrize("pool_id", ["another-pool", None])
+def test_unusable_provider_identity_cannot_be_ruled_out_without_a_matching_pool_id(
+        tmp_path, capsys, pool_id):
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [{
+        "pool_id": pool_id, "provider_id": "\u200b",
+    }]}), encoding="utf-8")
+    payload = _eligibility_json(tmp_path, capsys, capacity_doc)
+    row = payload["rows"][0]
+    assert row["eligible"] is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in row["reasons"])
+    assert len(payload["quarantined"]) == 1
+
+
+@pytest.mark.parametrize("provider_id", [None, "", "   ", "\u200b", 42, False, [], float("nan")])
+@pytest.mark.parametrize("source", ["mapping", "capacity_list"])
+def test_api_refuses_unusable_provider_identity_in_plain_capacity_inputs(
+        tmp_path, provider_id, source):
+    log = _confirmed_log(tmp_path)
+    entry = {"pool_id": "vendor-a-membership", "provider_id": provider_id}
+    kwargs = ({"capacity_pools": [entry]} if source == "capacity_list" else
+              {"quarantined_pools": {"vendor-a-membership": entry}})
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={}, **kwargs)
+    row = report.rows[0]
+    assert row.routability == provider_manifest.ROUTABLE
+    assert row.pool is None and row.eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in row.reasons)
+    assert not any("dispatch serially" in reason for reason in row.reasons)
+
+
+def test_api_plain_capacity_inputs_keep_valid_and_legacy_identity_outcomes(tmp_path):
+    log = _confirmed_log(tmp_path)
+    common = dict(task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+                  authorised_pools=["vendor-a-membership"], environment={})
+    valid_quarantine = routing.eligibility_report(
+        log, quarantined_pools={"vendor-a-membership": {
+            "pool_id": "vendor-a-membership", "provider_id": "vendor-a-plan",
+            "remaining": -1}}, **common)
+    assert valid_quarantine.rows[0].eligible is True
+    assert valid_quarantine.rows[0].pool is None
+    legacy = routing.eligibility_report(
+        log, capacity_pools=[{"pool_id": "vendor-a-membership",
+                              "remaining": 100, "observed_at": _pinned_iso(_PINNED_NOW - 60)}],
+        now=_PINNED_NOW, **common)
+    assert legacy.rows[0].eligible is True
+    assert legacy.rows[0].pool is not None
+
+
+def test_api_readable_own_pool_keeps_verdict_beside_plain_unusable_element(tmp_path):
+    log = _confirmed_log(tmp_path)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW,
+        capacity_pools=[_native_pool(age_s=60),
+                        {"pool_id": "another-pool", "provider_id": None}])
+    assert report.rows[0].eligible is True
+    assert report.rows[0].pool is not None
+
+
+def test_api_refuses_unusable_identity_from_capacity_record_quarantine(tmp_path):
+    import capacity_record
+
+    log = _confirmed_log(tmp_path)
+    record = tmp_path / "CAPACITY.json"
+    record.write_text(json.dumps({"pools": [
+        {"pool_id": "vendor-a-membership", "provider_id": None}]}), encoding="utf-8")
+    pools, quarantined = capacity_record.read_pools(record, now=_PINNED_NOW)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        capacity_pools=pools, quarantined_pools={"vendor-a-membership": quarantined[0]})
+    assert report.rows[0].eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in report.rows[0].reasons)
+
+
+@pytest.mark.parametrize("pool_id", ["provider_id", "pool_id", "remaining"])
+def test_api_capacity_record_quarantine_with_field_named_pool_id_refuses_unusable_identity(
+        tmp_path, pool_id):
+    import capacity_record
+
+    log = _confirmed_log(tmp_path)
+    record = tmp_path / "CAPACITY.json"
+    record.write_text(json.dumps({"pools": [
+        {"pool_id": pool_id, "provider_id": None}]}), encoding="utf-8")
+    pools, quarantined = capacity_record.read_pools(record, now=_PINNED_NOW)
+    assert pools == [] and len(quarantined) == 1
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        capacity_pools=pools, quarantined_pools={pool_id: quarantined[0]})
+    row = report.rows[0]
+    assert row.routability == provider_manifest.ROUTABLE
+    assert row.pool is None and row.eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in row.reasons)
+    assert report.quarantined == (quarantined[0],)
+
+
+@pytest.mark.parametrize("pool_id", ["provider_id", "pool_id", "remaining"])
+def test_api_field_named_pool_id_with_valid_identity_keeps_eligible_outcome(
+        tmp_path, pool_id):
+    import capacity_record
+
+    log = _confirmed_log(tmp_path)
+    record = tmp_path / "CAPACITY.json"
+    record.write_text(json.dumps({"pools": [
+        {"pool_id": pool_id, "provider_id": "vendor-a-plan", "remaining": -1}]}),
+        encoding="utf-8")
+    pools, quarantined = capacity_record.read_pools(record, now=_PINNED_NOW)
+    assert pools == [] and len(quarantined) == 1
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        capacity_pools=pools, quarantined_pools={pool_id: quarantined[0]})
+    assert report.rows[0].eligible is True
+    assert report.quarantined == (quarantined[0],)
+
+
+def test_api_refuses_unusable_identity_without_a_pool_id(tmp_path):
+    log = _confirmed_log(tmp_path)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        quarantined_pools={"provider_id": None})
+    assert report.rows[0].eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in report.rows[0].reasons)
+
+
+def test_api_sentence_only_quarantine_without_raw_identity_refuses_unrelated_row(tmp_path):
+    log = _confirmed_log(tmp_path)
+    sentence = "pool another-pool could not be read: remaining is negative"
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        quarantined_pools={"another-pool": sentence})
+    assert report.rows[0].eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in report.rows[0].reasons)
+    assert report.quarantined == (sentence,)
+
+
+def test_api_unreadable_quarantined_raw_element_without_provider_id_refuses(tmp_path):
+    log = _confirmed_log(tmp_path)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        quarantined_pools={"another-pool": {"pool_id": "another-pool", "remaining": -1}})
+    assert report.rows[0].eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in report.rows[0].reasons)
+    assert len(report.quarantined) == 1
+
+
+def test_readable_own_pool_keeps_its_verdict_beside_an_unusable_identity(tmp_path, capsys):
+    from dataclasses import asdict
+
+    good = asdict(_native_pool(age_s=60))
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [good]}), encoding="utf-8")
+    baseline = _eligibility_json(tmp_path, capsys, capacity_doc)["rows"][0]
+    capacity_doc.write_text(json.dumps({"pools": [good, {
+        "pool_id": "another-pool", "provider_id": None,
+    }]}), encoding="utf-8")
+    payload = _eligibility_json(tmp_path, capsys, capacity_doc)
+    assert payload["rows"][0] == baseline
+    assert len(payload["quarantined"]) == 1
+
+
+def test_legacy_pool_without_provider_id_keeps_its_readable_eligible_verdict(
+        tmp_path, capsys):
+    capacity_doc = tmp_path / "capacity.json"
+    capacity_doc.write_text(json.dumps({"pools": [{
+        "pool_id": "vendor-a-membership", "remaining": 100, "unit": "req",
+        "observed_at": _pinned_iso(_PINNED_NOW - 60),
+    }]}), encoding="utf-8")
+    payload = _eligibility_json(tmp_path, capsys, capacity_doc)
+    assert payload["quarantined"] == []
+    row = payload["rows"][0]
+    assert row["pool"]["freshness"] == "FRESH" and row["eligible"] is True
+
+
+@pytest.mark.parametrize("unusable", [False, True])
+def test_metered_route_stays_billing_refused_with_or_without_unusable_identity(
+        tmp_path, capsys, unusable):
+    capacity_doc = tmp_path / "capacity.json"
+    pools = [{"pool_id": "another-pool", "provider_id": None}] if unusable else []
+    capacity_doc.write_text(json.dumps({"pools": pools}), encoding="utf-8")
+    payload = _eligibility_json(
+        tmp_path, capsys, capacity_doc,
+        manifest_mapping=_manifest_mapping(billing_overrides={"billing_mode": "metered_api"}))
+    row = payload["rows"][0]
+    assert row["routability"] == routing.NOT_ROUTABLE_BILLING
+    assert row["eligible"] is False
+    assert len(payload["quarantined"]) == int(unusable)
 
 
 def test_an_element_still_quarantines_a_key_no_reader_implements(tmp_path, capsys):
@@ -3521,7 +3746,7 @@ def test_a_long_quarantine_sentence_is_bounded_where_a_row_echoes_it(tmp_path):
     """A caller's quarantine sentence rides a row's reason verbatim; a
     four-thousand-character one must read bounded — cut visibly, never
     stripped — while the quarantine EVIDENCE keeps the whole sentence and the
-    caution beside it keeps its meaning."""
+    refusal beside it keeps its meaning."""
     log = _confirmed_log(tmp_path)
     manifest = _provider_manifest()
     sentence = "s" * 4000
@@ -3536,7 +3761,8 @@ def test_a_long_quarantine_sentence_is_bounded_where_a_row_echoes_it(tmp_path):
     assert len(echo) < 512 and echo.endswith("…")
     assert len(report.render()) < 6000
     assert report.quarantined == (sentence,), "the evidence sentence itself was trimmed"
-    assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row.reasons)
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in row.reasons)
 
 
 def test_the_cli_bounds_a_huge_pool_id_in_the_human_render_and_keeps_the_join_key(
