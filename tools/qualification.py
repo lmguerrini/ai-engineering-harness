@@ -302,7 +302,7 @@ def identity_from_configuration(text: str) -> ConfigurationIdentity:
             # THE SAME BOUNDARY AS EVERY OTHER DIMENSION. `surface` and
             # `pool_id` are the two keys this function reads for itself rather
             # than taking from `parse_configuration`, and they carried their own
-            # inline copy of the rule — so the RP2.4.1 repair that gave the
+            # inline copy of the rule — so the shared normaliser that gave the
             # packed string and the structured mapping one normaliser left a
             # THIRD path, and `surface=un_known` completed an identity and
             # graded `confirmed` through it. Found by an independent reading of
@@ -359,7 +359,7 @@ def identity_from_observation(row: dict) -> ConfigurationIdentity:
         # leaves the dimension `UNKNOWN` and the identity incomplete — the answer
         # that loses nothing.
         # NORMALISED THROUGH THE SAME BOUNDARY AS THE STRING, and this is the
-        # whole of the RP2.4.1 R3 repair. The mapping used to be carried
+        # identity-normalisation boundary. The mapping used to be carried
         # verbatim, so `effort: "unknown"` — the honest answer an adapter writes
         # when the surface did not report one — arrived as the literal string
         # `"unknown"`, which is not the `UNKNOWN` sentinel `incompleteness`

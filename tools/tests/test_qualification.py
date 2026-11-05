@@ -525,7 +525,7 @@ def test_a_structured_identity_field_nothing_reads_is_refused(tmp_path):
     assert "nothing reads" in str(caught.value)
 
 
-# --- RP2.4.1 R3: one normalisation boundary for every identity ingestion path ---
+# --- One normalisation boundary for every identity ingestion path ---
 
 @pytest.mark.parametrize("spelling", [
     "unknown", "UNKNOWN", "Unknown", "  unknown  ", "un_known", "un-known", "UN KNOWN", "",

@@ -1428,7 +1428,7 @@ def test_a_quiet_day_keeps_its_place_in_the_week_and_the_day(with_repository):
 
 
 def test_the_number_a_month_cell_actually_prints_is_the_reading(with_pushed_repository):
-    """T1 and T3. Every earlier agreement test read `data-local`, which the
+    """Every earlier agreement test read `data-local`, which the
     renderer copies verbatim from the reading — so a mutant that made the
     *combined* mode return `local + remote` printed the sum in every visible
     cell and the whole suite stayed green, and a mutant that emptied `<em>`
@@ -1488,7 +1488,7 @@ def test_the_number_a_month_cell_actually_prints_is_the_reading(with_pushed_repo
 
 
 def test_an_hour_bar_is_drawn_from_the_number_beside_it(with_repository):
-    """T2. The earlier test read the tooltip — `N local, M represented` — which
+    """The earlier test read the tooltip — `N local, M represented` — which
     the renderer writes from the reading and the bar geometry never touches. A
     mutant taking the bar heights from the represented series while leaving the
     tooltip truthful survived the whole suite.

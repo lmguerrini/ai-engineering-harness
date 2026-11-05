@@ -521,7 +521,7 @@ def test_no_rehearsal_reaches_silent_idle_with_work_outstanding(tmp_path):
     assert State.SILENT_IDLE not in lifecycle
 
 
-# --- RP2.4.1 O9: the design bar, through the real capability-open path -------
+# --- The design bar through the real capability-open path -------
 
 _MATERIAL_DESIGN = """# DESIGN — CAP-01
 
@@ -604,7 +604,7 @@ def _rehearsal_project(tmp_path):
 
 
 def test_a_material_capability_needs_a_material_design_through_the_real_path(tmp_path):
-    """O9. The whole of RP2.4.1 R1 and R2, composed, at the transition.
+    """Required strength and record provenance compose at the transition.
 
     Both reproduced blockers were found through this path and neither was
     visible in a unit of it: a capability honestly opened MATERIAL reached

@@ -1204,7 +1204,7 @@ def test_an_object_typed_commit_with_no_message_separator_is_refused(tmp_path, m
         gitread.commit_messages(tmp_path, "HEAD")
 
 
-# --- RP2.4.1 B1/B3/B4: what a read may execute, and what it may answer about ---
+# --- What a read may execute, and what it may answer about ---
 
 
 def test_a_repository_with_no_filter_still_reads(tmp_path):
@@ -1267,7 +1267,7 @@ def test_the_public_composition_signature_has_no_acceptance_fault_switch():
     assert "fault" not in inspect.signature(_compose).parameters
 
 
-# --- RP2.4.1: every configuration source Git applies, and every verb bound -----
+# --- Every configuration source Git applies, and every verb bound -----
 
 def _worktree_config_repo(tmp_path, name, program):
     """A repository declaring a filter in `config.worktree` rather than `config`."""
@@ -4064,7 +4064,7 @@ def test_a_git_file_status_does_not_report_its_own_transient_index_lock(tmp_path
     assert not (actual / "index.lock").exists()
 
 
-# R1/R2/R3 — repairs that preserve the frozen floor ---------------------------------
+# repairs that preserve the frozen floor ---------------------------------
 
 def test_the_constructed_index_refreshes_even_without_a_view(tmp_path, monkeypatch):
     """A copied index has copied stat data even when its tree is the subject.

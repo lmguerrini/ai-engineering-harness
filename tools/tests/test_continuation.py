@@ -449,7 +449,7 @@ def test_two_blockers_covering_half_the_work_each_stop_the_run():
 
 def test_a_blocker_that_leaves_work_uncovered_still_does_not_stop_the_run():
     """The bound, and the defect the union repair could have reintroduced: the
-    round-2 finding was a scoped blocker silencing what it did not name."""
+    failure was a scoped blocker silencing what it did not name."""
     record = ContinuationRecord(
         capability="cap", updated_at=continuation.now(), actionable=("a", "b", "c"),
         blockers=(Blocker(kind="human", detail="a person decides a", hitl_row=2, blocks=("a",)),),

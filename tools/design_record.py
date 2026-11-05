@@ -52,7 +52,7 @@ ROUTINE = "ROUTINE"
 MATERIAL = "MATERIAL"
 CHANGE_CLASSES = (TRIVIAL, ROUTINE, MATERIAL)
 
-#: The classes are a LADDER, not three labels. RP2.4.1 R1: a record may be as
+#: The classes form a ladder: a record may be as
 #: strong as the work requires or stronger, never weaker. Ranked here rather
 #: than compared by name at each caller, because a comparison written twice is
 #: two answers to one question waiting to disagree.
@@ -134,7 +134,7 @@ class DesignRecord:
         settle.
 
         `required_class` is the strength the OPENING AUTHORITY demands, and it
-        is the whole of the RP2.4.1 R1 repair. 2.4.0 asked this record only
+        is the required-strength check. 2.4.0 asked this record only
         whether it stated what ITS OWN class requires, so a record declaring
         itself TRIVIAL — which requires nothing — satisfied a capability its
         caller had honestly declared MATERIAL, and the readiness report said
@@ -242,7 +242,7 @@ class DesignRecord:
             # this design preceded the work; with no repository nothing can
             # answer that, and returning here reported DESIGN FROZEN for a
             # record first committed afterwards. The CLI defaulted the
-            # repository to None, so the whole RP2.4.1 provenance check was
+            # repository to None, so the provenance check was
             # unreachable through an ordinary command line. Found by an
             # independent reading of that repair.
             if mutation_begins_at:
@@ -306,7 +306,7 @@ class DesignRecord:
     def _provenance_problems(self, mutation_begins_at: str, repository) -> list:
         """Whether the RECORD ITSELF existed, unchanged, before the work began.
 
-        RP2.4.1 R2. Everything above this establishes ancestry between two
+        Everything above this establishes ancestry between two
         revisions the record NAMES. None of it asks when the record's own bytes
         came into being — so a design written today, naming a base that predates
         an implementation that already shipped, reported DESIGN FROZEN. An

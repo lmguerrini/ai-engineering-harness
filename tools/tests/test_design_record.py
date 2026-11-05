@@ -398,7 +398,7 @@ def test_the_report_says_as_much_about_an_empty_record_as_a_full_one(repo):
 
 
 def test_a_design_frozen_on_a_branch_that_never_led_to_the_work_is_refused(repo):
-    """T6. Every test of the freeze binding exercised `base == mutation_begins_at`
+    """Every test of the freeze binding exercised `base == mutation_begins_at`
     and none exercised the strict-ancestor property the packet, the changelog,
     D25 and the skill all state. The implementation was right; nothing held it
     there, and deleting the comparison left the suite green."""
@@ -424,7 +424,7 @@ def test_a_design_frozen_on_a_branch_that_never_led_to_the_work_is_refused(repo)
 
 
 def test_declaring_a_change_trivial_cannot_bypass_a_project_that_requires_a_design(repo):
-    """T7. A project that declares `requires.design: true` has said the question
+    """A project that declares `requires.design: true` has said the question
     is unconditional. A caller answering `TRIVIAL` must not be able to retract
     that on the project's behalf — the honest bound is a project that never
     declared one, not one that did."""
@@ -476,7 +476,7 @@ def test_a_design_frozen_before_the_work_still_passes_in_every_spelling(repo):
 
     The design is committed BEFORE the work commit, which is the sequence the
     gate exists to require. It used to be written afterwards and left
-    uncommitted, and passed anyway — which is the RP2.4.1 R2 defect standing
+    uncommitted, and passed anyway — which leaves the provenance defect standing
     inside the test written to show the gate was not a blanket refusal.
     """
     base = _head(repo)
@@ -496,7 +496,7 @@ def test_a_design_frozen_before_the_work_still_passes_in_every_spelling(repo):
             f"a design frozen before the work was refused when the work was named {spelling!r}")
 
 
-# --- RP2.4.1 R1/R2: required strength, and provenance of the record itself ----
+# --- required strength, and provenance of the record itself ----
 
 def _commit(where, message="work"):
     _git(where, "add", "-A")
@@ -505,7 +505,7 @@ def _commit(where, message="work"):
 
 
 def test_a_weaker_record_does_not_satisfy_a_stronger_requirement(repo):
-    """O1/O10. The reproduced R1 scenario, at the boundary that owns it.
+    """The required-strength scenario, at the boundary that owns it.
 
     A record that declares itself TRIVIAL states nothing, by design. 2.4.0 let
     that nothing satisfy a requirement its own caller had declared MATERIAL,
@@ -564,7 +564,7 @@ def test_a_record_committed_before_mutation_is_accepted(repo):
 
 
 def test_a_record_committed_after_mutation_is_refused(repo):
-    """O4. The reproduced R2 scenario.
+    """The record-provenance scenario.
 
     Ancestry between two claimed revisions was all 2.4.0 established, so a
     record written today, naming a base that predates the work, reported
@@ -643,7 +643,7 @@ def test_every_spelling_of_the_mutation_revision_agrees(repo):
 # --- the branches the second reading found uncovered -------------------------
 
 def test_a_requested_binding_with_no_repository_is_refused(repo):
-    """The RP2.4.1 provenance check was unreachable from an ordinary command
+    """The provenance check was unreachable from an ordinary command
     line: `problems()` returned before checking when no repository was given,
     and the CLI defaulted one to None. A caller asking to be told whether the
     design preceded the work must be told, or told that it cannot be."""

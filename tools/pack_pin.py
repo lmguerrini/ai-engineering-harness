@@ -94,7 +94,7 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 
-#: RP2.4.1 R4. Every Git read this module makes goes through `gitread`, which
+#: Every Git read this module makes goes through `gitread`, which
 #: neutralises the configuration keys whose values Git executes and refuses the
 #: ones it has no named closure for. `gitread` said it did this "for *every*
 #: invocation rather than at the call sites somebody remembered", and this
@@ -475,7 +475,7 @@ def verify_pin(
             f"the digest covers {actual_count} files, the manifest records {recorded_count}"
         )
 
-    # RP2.4.1 R5. THE ONE FILE THE DIGEST CANNOT COVER.
+    # The manifest is the one file the digest cannot cover.
     #
     # `PACK_MANIFEST.json` is excluded from its own digest of necessity — it
     # records that digest — and 2.4.0 compared it to nothing else. So every

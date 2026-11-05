@@ -61,7 +61,7 @@ DEFAULT_READ = "default-read"
 #: that absence is discovered here rather than assumed.
 CANDIDATE_MODES = ("--version", "--check", "--status", "--dry-run")
 
-#: This release's touched set (T8 brief), deliberately not the whole
+#: This release's touched set for read-only modes, deliberately not the whole
 #: toolbelt: the founder bounded it to what 2.6.0 adds or changes, and a
 #: repository-wide sweep would test tools nobody asked this release about.
 #: Each is listed only if it has a `__main__` block, i.e. is a CLI at all —

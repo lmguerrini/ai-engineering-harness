@@ -520,7 +520,7 @@ def test_nothing_the_qualified_baseline_refused_is_accepted_except_the_one_inten
 
 # --- an absolute property, not a differential ---------------------------------
 #
-# Four round-3 repairs — the leading-whitespace class, an empty scope `()`, a
+# Four parser cases — the leading-whitespace class, an empty scope `()`, a
 # doubled `!!`, and two scope groups `(a)(b)` — could each be reverted with the
 # whole suite still green. An audit found it by mutation rather than by reading,
 # and the reason none of the existing tests could see it is instructive:
@@ -591,7 +591,7 @@ _HYPHENATED_ONLY_TAIL = "X-Custom-Header: value"    # hyphenated, not a token
 
 @pytest.mark.parametrize("tail", [_TOKEN_ONLY_TAIL, _HYPHENATED_ONLY_TAIL])
 def test_a_trailer_on_a_body_bullet_is_refused_however_the_bullet_is_spaced(tail):
-    """Where round 4's first blocker lived: the bullet-marker group had been
+    """The bullet-marker group had been
     narrowed from ``\\s`` to ``[ \\t]``, so a Unicode space after the dash hid the
     token. The differential never looked at the body at all."""
     escaped = []

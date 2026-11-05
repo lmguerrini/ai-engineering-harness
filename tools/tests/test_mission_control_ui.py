@@ -240,7 +240,16 @@ def test_timeline_and_secondary_copy_rules_are_view_local() -> None:
     assert ".timeline-entry small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}" in css
     assert ".timeline-method>summary" in css and ".about-readings>summary" in css
     assert ".capability-secondary" in css and ".decision-next" in css
-    assert "--gap:" not in re.search(r"/\* Local secondary headings, compact disclosures and timeline\.[\s\S]*", css).group(0)
+    local_selectors = (
+        ".capability-secondary", ".directory-mission .capability-secondary",
+        ".metric-summary .capability-secondary", ".about-readings,.timeline-method",
+        ".decision-next", ".blocker-detail", ".activity-timeline",
+        ".timeline-entry b", ".timeline-entry small",
+    )
+    for selector in local_selectors:
+        rules = re.findall(r"(?:^|\})\s*" + re.escape(selector) + r"\{([^}]*)\}", css, re.MULTILINE)
+        assert rules, f"missing local rule for {selector}"
+        assert all("--gap:" not in rule for rule in rules), f"spacing token in {selector}"
 
 
 def test_transport_is_single_authority_in_source() -> None:

@@ -997,7 +997,7 @@ def test_mutation_ignoring_routability_fails_the_not_routable_oracle(tmp_path, m
     assert honest.rows[0].disposition == routing.NOT_ROUTABLE_UNAUTHORISED, (
         "fixture is inert: the unauthorised route did not read as NOT_ROUTABLE_UNAUTHORISED"
     )
-    # T2 round 3, R8: the SAME mutation aimed one level deeper. The disposition
+    # The same mutation aimed one level deeper. The disposition
     # word is not the verdict — `eligible` is decided in `eligibility`, and a
     # mutant that ignores routability in BOTH places flips an unauthorised row
     # to eligible while every disposition-watching oracle still passes. The
@@ -1196,7 +1196,7 @@ def test_a_report_with_an_unknown_purpose_is_refused_before_any_row(tmp_path):
 
 
 # =============================================================================
-# T2 round 2, B1 — vendor canonicalisation is fail-closed
+# vendor canonicalisation is fail-closed
 # =============================================================================
 
 
@@ -1265,7 +1265,7 @@ def test_cli_eligibility_refuses_a_non_slug_subject_vendor(tmp_path, capsys):
 
 
 # =============================================================================
-# T2 round 2, R1 — a routability outside the vocabulary is not a route
+# a routability outside the vocabulary is not a route
 # =============================================================================
 
 
@@ -1299,7 +1299,7 @@ def test_not_routable_a_disposition_value_outside_the_vocabulary_is_not_routable
 
 
 # =============================================================================
-# T2 round 2, R2 — a verdict reached by supposing says so
+# a verdict reached by supposing says so
 # =============================================================================
 
 
@@ -1333,7 +1333,7 @@ def test_not_routable_a_row_that_supposed_availability_says_so_in_json_and_rende
 
 
 # =============================================================================
-# T2 round 2, R3 — a quarantined pool is capacity UNKNOWN, with its sentence
+# a quarantined pool is capacity UNKNOWN, with its sentence
 # =============================================================================
 
 
@@ -1410,7 +1410,7 @@ def test_cli_eligibility_a_quarantined_element_reaches_the_row_and_the_json(tmp_
 
 
 # =============================================================================
-# T2 round 2, R4 — the environment flag forwards NAMES only (test gap)
+# the environment flag forwards NAMES only (test gap)
 # =============================================================================
 
 
@@ -1455,7 +1455,7 @@ def test_not_routable_environment_from_current_process_forwards_names_only(
 
 
 # =============================================================================
-# T2 round 2, R5/R6 — same-vendor ambiguity, and a fallback row that tells the truth
+# same-vendor ambiguity, and a fallback row that tells the truth
 # =============================================================================
 
 
@@ -1511,7 +1511,7 @@ def test_not_routable_a_vendor_fallback_row_names_the_manifests_that_do_declare_
 
 
 # =============================================================================
-# T2 round 2, R7 — a reading dated in the future cannot be aged
+# a reading dated in the future cannot be aged
 # =============================================================================
 
 
@@ -1533,7 +1533,7 @@ def test_not_routable_a_future_dated_capacity_reading_is_unknown_and_cannot_be_a
 
 
 # =============================================================================
-# T2 round 2, R8 — echoed input renders as one bounded line
+# echoed input renders as one bounded line
 # =============================================================================
 
 
@@ -1570,7 +1570,7 @@ def test_cli_eligibility_renders_hostile_pool_ids_as_one_bounded_line_each(tmp_p
 
 
 # =============================================================================
-# T2 round 2, N2 — the dead CRITICAL line under UNKNOWN freshness, removed on proof
+# the dead CRITICAL line under UNKNOWN freshness, removed on proof
 # =============================================================================
 
 
@@ -1595,7 +1595,7 @@ def test_not_routable_critical_over_an_unknowable_pool_is_refused_on_availabilit
 
 
 # =============================================================================
-# T2 round 3, B1 — the OBSERVED family decides the vendor, never a declaration
+# the OBSERVED family decides the vendor, never a declaration
 # =============================================================================
 
 
@@ -1662,7 +1662,7 @@ def test_vendor_a_cased_family_matches_a_manifest_declared_in_lowercase(tmp_path
 
 
 # =============================================================================
-# T2 round 3, B2 — every echoed field is bounded, however hostile the input
+# every echoed field is bounded, however hostile the input
 # =============================================================================
 
 
@@ -1794,13 +1794,13 @@ def test_cli_eligibility_bounds_a_long_vendor_an_independence_sentence_and_a_uni
 
 
 # =============================================================================
-# T2 round 3, R1 / R2 — the slug grammar and NFKC are pinned, not incidental
+# the slug grammar and NFKC are pinned, not incidental
 # =============================================================================
 
 
 @pytest.mark.parametrize("spelling", ["vendor--a", "vendor-a-", "-vendor-a"])
 def test_vendor_a_degenerate_hyphen_spelling_is_refused_as_not_a_slug(spelling):
-    """R1: a grammar that accepts a run of hyphens or a trailing one reads
+    """A grammar that accepts a run of hyphens or a trailing one reads
     `vendor--a` as a clean vendor DISTINCT from `vendor-b`, and the leg passes.
     The refusal must say the slug requirement, not merely that independence
     failed."""
@@ -1815,7 +1815,7 @@ def test_vendor_a_degenerate_hyphen_spelling_is_refused_as_not_a_slug(spelling):
 
 @pytest.mark.parametrize("spelling", ["ｖendor-a", "ｖｅｎｄｏｒ－ａ"])
 def test_vendor_full_width_spellings_fold_onto_the_one_vendor(spelling):
-    """R2: without NFKC a full-width spelling fails the slug grammar and reads
+    """Without NFKC a full-width spelling fails the slug grammar and reads
     as a misspelling, silently passing `vendor-a` by as a non-slug instead of
     recognising it. Two spellings of one vendor are one vendor, and the
     refusal says exactly that."""
@@ -1829,7 +1829,7 @@ def test_vendor_full_width_spellings_fold_onto_the_one_vendor(spelling):
 
 
 # =============================================================================
-# T2 round 3, R3 — a duplicate pool id is an ambiguous reading, never list order
+# a duplicate pool id is an ambiguous reading, never list order
 # =============================================================================
 
 
@@ -1888,7 +1888,7 @@ def test_cli_eligibility_treats_a_quarantine_with_a_surviving_duplicate_as_ambig
 
 
 # =============================================================================
-# T2 round 3, R5 — the pool reader drops nothing silently
+# the pool reader drops nothing silently
 # =============================================================================
 
 
@@ -1940,7 +1940,7 @@ def test_cli_eligibility_refuses_a_capacity_document_that_repeats_a_key(tmp_path
 
 
 # =============================================================================
-# T2 round 3, R6 — one manifest declaring a client twice is ONE manifest
+# one manifest declaring a client twice is ONE manifest
 # =============================================================================
 
 
@@ -1965,7 +1965,7 @@ def test_not_routable_one_manifest_declaring_the_client_on_two_surfaces_is_refus
 
 
 # =============================================================================
-# T2 round 3, R7 — a refusal names what the element lacked or was, never Python's words
+# a refusal names what the element lacked or was, never Python's words
 # =============================================================================
 
 
@@ -2019,7 +2019,7 @@ def test_an_observation_line_that_is_not_an_object_is_refused_in_routing_words(
 
 
 # =============================================================================
-# T2 round 3, N1 — a pinned `now` makes a report byte-reproducible
+# a pinned `now` makes a report byte-reproducible
 # =============================================================================
 
 
@@ -2238,7 +2238,7 @@ def test_cli_eligibility_keeps_the_real_clock_and_a_finite_pin(tmp_path, capsys)
 
 
 # =============================================================================
-# T2 round 3, N3 — where the client IS declared, at other vendors, say so
+# where the client IS declared, at other vendors, say so
 # =============================================================================
 
 

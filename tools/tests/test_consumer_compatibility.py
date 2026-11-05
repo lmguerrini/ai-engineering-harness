@@ -37,7 +37,7 @@ def _commit_manifest_if_changed(root):
     """Leave the manifest committed, the way a frozen release's manifest is.
 
     The recomputed digest used to be left in the working tree, which models a
-    release half cut rather than one a project could pin. RP2.4.1 R5 compares
+    release half cut rather than one a project could pin. The pin check compares
     the manifest with the commit it claims to come from, and this fixture was
     the only thing giving that comparison something to say. Conditional because
     for one of these fixtures the recomputation is a no-op, and `git commit`
@@ -93,7 +93,7 @@ def release(tmp_path_factory):
     (root / pack_pin.MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
     # COMMITTED, because a frozen release's manifest is. The recomputed digest
     # used to be left in the working tree, which models a release half cut
-    # rather than one a project could pin: RP2.4.1 R5 compares the manifest with
+    # rather than one a project could pin: the pin check compares the manifest with
     # the commit it claims to come from, and this fixture was the only reason
     # that comparison had anything to say. Re-committing the manifest does not
     # move the digest, which excludes it.
@@ -289,7 +289,7 @@ def test_a_pin_to_an_unqualified_release_verifies_and_is_still_not_ready(
     BUILT AS ITS OWN RELEASE rather than by editing the shared one in place.
     The state used to be flipped in the module-scoped fixture's working tree and
     flipped back in a `finally`, which models nothing: a release's state is a
-    committed fact, and RP2.4.1 R5 now compares the manifest with the commit it
+    committed fact, and the pin check now compares the manifest with the commit it
     claims to come from. `_build_release` already takes the state, which is what
     that parameter is for.
     """

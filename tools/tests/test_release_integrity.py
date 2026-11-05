@@ -1279,7 +1279,7 @@ def test_the_documented_pin_field_set_is_the_one_the_verifier_requires():
     offenders = []
     #: `PACK_MANIFEST.json` included. It is the machine-readable identity
     #: document a consuming project is directed to read, and it was the one
-    #: surface of four that the round-1 repair missed — found by round 3, in the
+    #: surface of four stale figures found in the
     #: field the repair itself had added.
     for name in ("README.md", "templates/PILOT_RUN_PROJECT_BOOTSTRAP.md",
                  "templates/PROJECT.yaml.template", "PACK_MANIFEST.json"):
@@ -1801,7 +1801,7 @@ def test_no_document_states_a_pathmatch_divergence_figure_of_its_own(manifest):
 def test_the_gate_record_qualification_figures_are_measured(manifest):
     """Every number in the gate record's qualification section, against reality.
 
-    Round 2 of the closure audits found *four* stale figures in this one section
+    The closure audit found *four* stale figures in this one section
     — the suite count twice, the falsification count and the delta — all written
     fresh in the repair commit and all carried from the revision before it. Both
     auditors reached the same conclusion independently: **every number this
