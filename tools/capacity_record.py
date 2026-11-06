@@ -177,7 +177,7 @@ def _load(path: str | Path, *, max_bytes: int | None = None) -> object:
     try:
         text = (Path(path).read_text(encoding="utf-8") if max_bytes is None
                 else _read_capped(Path(path), max_bytes))
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=_refuse_repeated_keys)
     except IntegrityError:
         raise
     except OSError as exc:
@@ -193,6 +193,18 @@ def _load(path: str | Path, *, max_bytes: int | None = None) -> object:
             "the capacity record is nested beyond what this reader will follow",
             path=str(path), error=type(exc).__name__
         ) from exc
+
+
+def _refuse_repeated_keys(pairs: list) -> dict:
+    seen: set[str] = set()
+    for key, _value in pairs:
+        if key in seen:
+            named = (key if key.isascii() and key.isidentifier() and len(key) <= 40
+                     else f"<key of {len(key)} characters>")
+            raise IntegrityError("the capacity record repeats a JSON key",
+                                 found=named)
+        seen.add(key)
+    return dict(pairs)
 
 
 class _QuarantineSentence(str):
@@ -216,10 +228,20 @@ def _pools_from(document: object) -> tuple[list[capacity.Pool], list[str]]:
     quarantined: list[str] = []
     if not isinstance(document, dict) or not isinstance(document.get("pools"), list):
         return pools, ["the capacity record carries no pools list, so no pool could be read"]
+    counts: dict[str, int] = {}
+    for entry in document["pools"]:
+        if isinstance(entry, dict) and isinstance(entry.get("pool_id"), str):
+            pool_id = entry["pool_id"]
+            counts[pool_id] = counts.get(pool_id, 0) + 1
     for index, entry in enumerate(document["pools"], start=1):
         named = ""
         if isinstance(entry, dict) and isinstance(entry.get("pool_id"), str):
             named = f" (pool_id {_key_name(entry['pool_id'])})"
+            if counts[entry["pool_id"]] > 1:
+                quarantined.append(_QuarantineSentence(
+                    f"pool entry {index}{named} has a duplicate pool_id; the ambiguous reading "
+                    "is refused, never resolved by list order", entry))
+                continue
         try:
             pools.append(capacity.Pool(**entry))
         except Exception as exc:

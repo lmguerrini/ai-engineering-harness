@@ -1853,6 +1853,10 @@ def test_not_routable_duplicate_pool_ids_are_an_ambiguous_reading_in_either_orde
             authorised_pools=["pool-a"], environment={})
         row = report.rows[0]
         assert row.pool is None, "one of two readings was silently chosen"
+        assert row.eligible is False
+        assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+                   for reason in row.reasons)
+        assert not any("dispatch serially" in reason for reason in row.reasons)
         assert any("2 capacity pools carry id pool-a; an ambiguous reading is refused, never "
                    "resolved by list order" in reason for reason in row.reasons)
         rows_by_order.append(row)
@@ -1881,6 +1885,10 @@ def test_cli_eligibility_treats_a_quarantine_with_a_surviving_duplicate_as_ambig
     payload = json.loads(capsys.readouterr().out)
     row = payload["rows"][0]
     assert row["pool"] is None, "a quarantined duplicate left a reading standing"
+    assert row["eligible"] is False
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in row["reasons"])
+    assert not any("dispatch serially" in reason for reason in row["reasons"])
     assert any("2 capacity pools carry id pool-a; an ambiguous reading is refused, never "
                "resolved by list order" in reason for reason in row["reasons"])
     assert any("capacity pool id pool-a is carried by 2 elements; an ambiguous reading is "
@@ -2759,14 +2767,167 @@ def test_api_plain_capacity_inputs_keep_valid_and_legacy_identity_outcomes(tmp_p
         log, quarantined_pools={"vendor-a-membership": {
             "pool_id": "vendor-a-membership", "provider_id": "vendor-a-plan",
             "remaining": -1}}, **common)
-    assert valid_quarantine.rows[0].eligible is True
+    assert valid_quarantine.rows[0].eligible is False
     assert valid_quarantine.rows[0].pool is None
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in valid_quarantine.rows[0].reasons)
+    assert not any("dispatch serially" in reason for reason in valid_quarantine.rows[0].reasons)
     legacy = routing.eligibility_report(
         log, capacity_pools=[{"pool_id": "vendor-a-membership",
                               "remaining": 100, "observed_at": _pinned_iso(_PINNED_NOW - 60)}],
         now=_PINNED_NOW, **common)
     assert legacy.rows[0].eligible is True
     assert legacy.rows[0].pool is not None
+
+
+@pytest.mark.parametrize("form", ["dict", "quarantine_object"])
+def test_api_quarantine_indexes_mapping_key_and_readable_own_pool_id(tmp_path, form):
+    log = _confirmed_log(tmp_path)
+    raw_entry = {"pool_id": "vendor-a-membership", "provider_id": "vendor-a-plan",
+                 "remaining": -1}
+    if form == "dict":
+        quarantine = raw_entry
+    else:
+        class Quarantine(str):
+            pass
+
+        quarantine = Quarantine("pool vendor-a-membership has negative remaining")
+        quarantine.entry = raw_entry
+
+    common = dict(task_class="T", purpose=ROUTINE, environment={},
+                  authorised_pools=["vendor-a-membership", "other-pool",
+                                    "unrelated-membership"])
+    for pool_id in ("vendor-a-membership", "other-pool"):
+        report = routing.eligibility_report(
+            log, manifests=[_provider_manifest(pool_id=pool_id)],
+            quarantined_pools={"other-pool": quarantine}, **common)
+        row = report.rows[0]
+        assert row.routability == provider_manifest.ROUTABLE
+        assert row.pool is None and row.eligible is False
+        assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+                   for reason in row.reasons)
+        assert not any("dispatch serially" in reason for reason in row.reasons)
+        assert len(report.quarantined) == 1
+
+    unrelated_manifest = _provider_manifest(pool_id="unrelated-membership")
+    baseline = routing.eligibility_report(log, manifests=[unrelated_manifest], **common)
+    unaffected = routing.eligibility_report(
+        log, manifests=[unrelated_manifest],
+        quarantined_pools={"other-pool": quarantine}, **common)
+    assert baseline.rows[0].eligible is True
+    assert unaffected.rows[0].eligible is True
+    assert unaffected.rows[0].reasons == baseline.rows[0].reasons
+
+    same_key = routing.eligibility_report(
+        log, manifests=[_provider_manifest()],
+        quarantined_pools={"vendor-a-membership": quarantine}, **common)
+    assert len(same_key.quarantined) == 1
+    assert not any("ambiguous reading" in reason for reason in same_key.rows[0].reasons)
+
+    repeated_reference = routing.eligibility_report(
+        log, manifests=[_provider_manifest()], capacity_pools=[raw_entry],
+        quarantined_pools={"other-pool": quarantine}, **common)
+    assert len(repeated_reference.quarantined) == 1
+    assert not any("ambiguous reading" in reason
+                   for reason in repeated_reference.rows[0].reasons)
+
+
+@pytest.mark.parametrize("bad_field", [
+    {"remaining": -1}, {"remaining": float("inf")},
+    {"remaining": 10, "observed_at": "not-a-clock"},
+])
+def test_matching_quarantined_capacity_refuses_api_and_cli(tmp_path, capsys, bad_field):
+    log = _confirmed_log(tmp_path)
+    entry = {"pool_id": "vendor-a-membership", "provider_id": "vendor-a-plan", **bad_field}
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={}, capacity_pools=[entry])
+    row = report.rows[0]
+    assert row.pool is None and row.eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in row.reasons)
+    assert not any("dispatch serially" in reason for reason in row.reasons)
+    document = tmp_path / "capacity.json"
+    document.write_text(json.dumps({"pools": [entry]}), encoding="utf-8")
+    cli_row = _eligibility_json(tmp_path, capsys, document)["rows"][0]
+    assert cli_row["eligible"] is False and cli_row["pool"] is None
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in cli_row["reasons"])
+    assert not any("dispatch serially" in reason for reason in cli_row["reasons"])
+
+
+@pytest.mark.parametrize("document", [None, [], {"pools": None}, {"pools": {}}])
+def test_structurally_unreadable_capacity_refuses_api_and_cli(tmp_path, capsys, document):
+    log = _confirmed_log(tmp_path)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        capacity_document=document)
+    row = report.rows[0]
+    assert row.eligible is False
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in row.reasons)
+    assert not any("dispatch serially" in reason for reason in row.reasons)
+    path = tmp_path / "capacity.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cli_row = _eligibility_json(tmp_path, capsys, path)["rows"][0]
+    assert cli_row["eligible"] is False
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in cli_row["reasons"])
+
+
+def test_unaffected_row_keeps_eligibility_beside_other_pool_quarantine(tmp_path):
+    log = _confirmed_log(tmp_path)
+    report = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        capacity_pools=[{"pool_id": "vendor-a-membership", "remaining": 100,
+                         "observed_at": _pinned_iso(_PINNED_NOW - 60)},
+                        {"pool_id": "other-pool", "provider_id": "vendor-a-plan",
+                         "remaining": -1}], now=_PINNED_NOW)
+    row = report.rows[0]
+    assert row.eligible is True and row.pool is not None
+    assert not any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+                   for reason in row.reasons)
+
+
+def test_valid_explicit_capacity_document_uses_its_pool(tmp_path):
+    log = _confirmed_log(tmp_path)
+    row = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={}, now=_PINNED_NOW,
+        capacity_document={"pools": [{"pool_id": "vendor-a-membership",
+                                      "remaining": 100,
+                                      "observed_at": _pinned_iso(_PINNED_NOW - 60)}]},
+    ).rows[0]
+    assert row.eligible is True and row.pool is not None
+
+
+def test_cli_duplicate_readable_pool_ids_are_ineligible(tmp_path, capsys):
+    path = tmp_path / "capacity.json"
+    entry = {"pool_id": "vendor-a-membership", "remaining": 100,
+             "observed_at": _pinned_iso(_PINNED_NOW - 60)}
+    path.write_text(json.dumps({"pools": [entry, entry]}), encoding="utf-8")
+    row = _eligibility_json(tmp_path, capsys, path)["rows"][0]
+    assert row["eligible"] is False and row["pool"] is None
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in row["reasons"])
+    assert not any("dispatch serially" in reason for reason in row["reasons"])
+
+
+@pytest.mark.parametrize("provider_id", ["\u0301", "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800"])
+def test_invisible_only_provider_identity_refuses_a_matching_quarantine(
+        tmp_path, provider_id):
+    log = _confirmed_log(tmp_path)
+    row = routing.eligibility_report(
+        log, task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+        authorised_pools=["vendor-a-membership"], environment={},
+        capacity_pools=[{"pool_id": "vendor-a-membership", "provider_id": provider_id}]
+    ).rows[0]
+    assert row.eligible is False and row.pool is None
+    assert any(f"refusal class: {capacity.RefusalClass.BILLING_POLICY}" in reason
+               for reason in row.reasons)
+    assert not any("dispatch serially" in reason for reason in row.reasons)
 
 
 def test_api_readable_own_pool_keeps_verdict_beside_plain_unusable_element(tmp_path):
@@ -2968,8 +3129,8 @@ def test_two_elements_of_one_pool_id_still_refuse_the_reading(tmp_path, capsys):
     one 2.5.0-shaped, both carrying the id the row joins. (Hand-placed, because
     the one writer refuses duplicate ids itself.) The reading is refused as
     ambiguous — never resolved by list order — and the row's capacity is
-    UNKNOWN, not the quarantined sentence it was when the native element could
-    not be read at all."""
+    UNKNOWN with an admission refusal, not the quarantined sentence it was
+    when the native element could not be read at all."""
     from dataclasses import asdict
 
     capacity_doc = tmp_path / "capacity.json"
@@ -2982,9 +3143,12 @@ def test_two_elements_of_one_pool_id_still_refuse_the_reading(tmp_path, capsys):
     assert payload["quarantined"] == []
     row = payload["rows"][0]
     assert row["pool"] is None
+    assert row["eligible"] is False
     assert any("capacity pools carry id vendor-a-membership; an ambiguous reading is refused"
                in reason for reason in row["reasons"])
-    assert any("capacity UNKNOWN: dispatch serially" in reason for reason in row["reasons"])
+    assert any(f"refusal class: {capacity.RefusalClass.ADMISSION}" in reason
+               for reason in row["reasons"])
+    assert not any("dispatch serially" in reason for reason in row["reasons"])
     assert not any("was quarantined" in reason for reason in row["reasons"])
 
 

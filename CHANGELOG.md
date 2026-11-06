@@ -53,7 +53,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 - `tools/artifact_lifecycle.py` — a report-only inventory of generated artifacts over declared roots,
   with or without git; its only write is the requested report. `tools/tests/test_artifact_lifecycle.py`.
 - `tools/machine_admission.py` — observes free and total disk space, reserves each task's estimated disk
-  bytes, and defers when storage is short or unknown.
+  bytes, and defers when storage is short or unknown. LIGHT work also defers when physically free storage
+  is unknown, while its declared allowance still applies to a known-free reading.
 - `tools/machine_admission.py` — storage admission defaults to a 30 GiB physically free floor and critical
   value with a 50 GiB warning; purgeable space is not counted.
 - `tools/machine_admission.py` — date-policy rules may name an exact local time, not only a day.
@@ -62,6 +63,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   unless `cost_policy.pool_modes` declares exactly that mode. New: `capacity.billing_mismatch()`,
   `capacity.BillingMismatch`, and the optional `capacity.gate(..., manifest=)`.
 - `tools/routing.py` eligibility cautions a fresh reading that states no quantity to serial dispatch.
+  A row whose pool has quarantined or duplicate capacity, or whose supplied capacity document is
+  structurally unreadable, is ineligible with the existing ADMISSION refusal class.
   `tools/capacity.py`: a pool whose own window is not exposed reads unavailable, and unrepresentable
   numbers and clocks are refused by name. `Pool` gains `window_name`, `freshness_reason()` and
   the `own_window_unavailable` property; a CAPACITY.json pool may carry `window_name`; the billing line leads with a
@@ -141,10 +144,12 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   refuses anything else (S0-C3, D33, O6, O7).
 - `tools/capacity.py` — `Pool` carries its normalised `observation` and its `billing_mode`; `Pool.freshness(now)`;
   `pool_from_observation`; `gate` counts a STALE observation as exactly one unknown, so a stale pool never
-  reaches DISPATCH (D33).
+  reaches DISPATCH (D33). The shared provider_id validator rejects identifiers made only of marks,
+  invisible characters, separators or known filler code points.
 - `tools/capacity_record.py` — the ONE writer of `CAPACITY.json`: validate-on-write, atomic, one pool per
   invocation, `--keep-existing` that refuses rather than drop a pool it could not read, and `check` with
-  per-element quarantine (D36) and per-pool freshness (S0-C4).
+  per-element quarantine (D36) and per-pool freshness (S0-C4). Its reader refuses repeated JSON keys and
+  quarantines every element of a duplicate pool_id before reporting freshness.
 - `tools/projection.py` — the capacity panel renders every window of an observation-bearing pool with its
   freshness and age, and a 2.5.0-shaped record exactly as before. Numeric zero in a legacy pool time renders
   UNKNOWN.

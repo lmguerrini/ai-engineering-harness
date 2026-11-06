@@ -314,6 +314,46 @@ def test_a_duplicate_pool_id_refuses_the_roundtrip(tmp_path):
     assert not record.exists()
 
 
+@pytest.mark.parametrize("document", [
+    '{"pools":[],"pools":[]}',
+    '{"pools":[{"pool_id":"p","remaining":1,"remaining":2}]}',
+    '{"/Users/someone/private":1,"/Users/someone/private":2}',
+])
+def test_record_reader_refuses_repeated_json_keys(tmp_path, document):
+    record = tmp_path / "CAPACITY.json"
+    record.write_text(document, encoding="utf-8")
+    with pytest.raises(IntegrityError, match="repeats a JSON key") as caught:
+        capacity_record.check(record, now=_NOW)
+    assert len(caught.value.render()) < 400
+    assert "/Users/" not in caught.value.render()
+    with pytest.raises(IntegrityError, match="repeats a JSON key"):
+        capacity_record.read_pools(record, now=_NOW)
+    checked = _run("check", str(record), "--now", str(_NOW))
+    assert checked.returncode != 0
+    assert "repeats a JSON key" in checked.stdout + checked.stderr
+
+
+@pytest.mark.parametrize("second_remaining", [20, -1])
+def test_record_reader_quarantines_every_duplicate_pool_id(tmp_path, second_remaining):
+    record = tmp_path / "CAPACITY.json"
+    observed_at = capacity_record._iso_utc(_NOW)
+    record.write_text(json.dumps({"pools": [
+        {"pool_id": "p", "remaining": 10, "observed_at": observed_at},
+        {"pool_id": "p", "remaining": second_remaining, "observed_at": observed_at},
+        {"pool_id": "other", "remaining": 5, "observed_at": observed_at},
+    ]}), encoding="utf-8")
+    report = capacity_record.check(record, now=_NOW)
+    assert report.pools_ok == 1 and len(report.quarantined) == 2
+    assert report.freshness == {"other": "FRESH"}
+    assert all("duplicate pool_id" in sentence for sentence in report.quarantined)
+    pools, quarantined = capacity_record.read_pools(record, now=_NOW)
+    assert [pool.pool_id for pool in pools] == ["other"]
+    assert len(quarantined) == 2
+    checked = _run("check", str(record), "--now", str(_NOW))
+    assert checked.returncode == 1
+    assert "2 quarantined" in checked.stdout
+
+
 def test_a_blank_written_by_refuses_the_roundtrip(tmp_path):
     record = tmp_path / "CAPACITY.json"
     quota = tmp_path / "quota.json"

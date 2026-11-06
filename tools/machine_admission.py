@@ -1196,13 +1196,8 @@ def admit(
     free = reading.disk_free_bytes
     _byte_metric(free, "disk_free_bytes")
     if free == UNKNOWN:
-        if task.resource_class in ("NORMAL", "HEAVY"):
-            return _result("DEFER", "STORAGE_UNKNOWN",
-                           "Available storage could not be observed.", wait)
-        if estimate > thresholds.storage_light_allowance_bytes:
-            return _result("DEFER", "STORAGE_UNKNOWN",
-                           "Available storage could not be observed for this LIGHT estimate.", wait)
-        advice.append("STORAGE_UNKNOWN")
+        return _result("DEFER", "STORAGE_UNKNOWN",
+                       "Available storage could not be observed.", wait)
     else:
         if free < thresholds.storage_critical_bytes and task.resource_class in ("NORMAL", "HEAVY"):
             return _result("DEFER", "STORAGE", f"Available storage {free} bytes is below the "

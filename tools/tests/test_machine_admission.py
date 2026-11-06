@@ -1944,10 +1944,16 @@ def test_storage_gate_unknown_free_warn_critical_and_ordering():
     normal = _admit(_task("NORMAL"), unknown)
     assert (normal.verdict, normal.reason_class) == ("DEFER", "STORAGE_UNKNOWN")
     light = _admit(_task("LIGHT"), unknown)
-    assert light.verdict == "ADMIT" and "STORAGE_UNKNOWN" in light.advice
+    assert (light.verdict, light.reason_class) == ("DEFER", "STORAGE_UNKNOWN")
+    light_known_need = _admit(_task("LIGHT", est_disk_bytes=1024 ** 2), unknown)
+    assert (light_known_need.verdict, light_known_need.reason_class) == (
+        "DEFER", "STORAGE_UNKNOWN")
     warned = _admit(_task("LIGHT", est_disk_bytes=1024 ** 2),
                     _reading(disk_free_bytes=40 * 1024 ** 3))
     assert warned.verdict == "ADMIT" and "STORAGE_WARN" in warned.advice
+    known_free_light = _admit(_task("LIGHT"),
+                              _reading(disk_free_bytes=40 * 1024 ** 3))
+    assert known_free_light.verdict == "ADMIT"
     critical = _admit(_task("NORMAL"), _reading(disk_free_bytes=19 * 1024 ** 3))
     assert (critical.verdict, critical.reason_class) == ("DEFER", "STORAGE")
     for resource_class in ("NORMAL", "HEAVY"):

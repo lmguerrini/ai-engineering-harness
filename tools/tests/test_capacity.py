@@ -321,7 +321,9 @@ def test_a_pool_refuses_a_unit_that_is_not_text():
 
 
 @pytest.mark.parametrize("provider_id", [float("nan"), 1, True, [], {}, "", "   ", "\t\n",
-                                         "\u00a0", "\u200b", "\u200b\u200d", "\x00"])
+                                         "\u00a0", "\u200b", "\u200b\u200d", "\x00",
+                                         "\u0301", "\u115f", "\u1160", "\u3164",
+                                         "\uffa0", "\u2800", "\u0301\u200b\u2800"])
 def test_a_pool_refuses_a_provider_id_that_is_not_nonempty_text(provider_id):
     with pytest.raises(IntegrityError) as caught:
         Pool(pool_id="pool-a", provider_id=provider_id)
@@ -334,6 +336,8 @@ def test_a_pool_accepts_unknown_and_ordinary_provider_ids():
     assert Pool(pool_id="pool-a", provider_id=UNKNOWN).provider_id == UNKNOWN
     assert Pool(pool_id="pool-a", provider_id="provider-a").provider_id == "provider-a"
     assert Pool(pool_id="pool-a", provider_id="fournisseur-é").provider_id == "fournisseur-é"
+    for provider_id in ("vendor-a", "zhipu", "深度求索", "déjà-vu", "ベンダー"):
+        assert Pool(pool_id="pool-a", provider_id=provider_id).provider_id == provider_id
 
 
 # --- the command line ------------------------------------------------------------------
@@ -581,6 +585,7 @@ def test_a_stale_observation_never_reaches_dispatch():
         _dispatch(estimated_cost=1, result_consumption_cost=1), pool,
         Reserve(coordinator=1, result_consumption=1, repair_and_audit=1), now=_NOW)
     assert decision.verdict != Verdict.DISPATCH
+    assert decision.verdict == Verdict.DISPATCH_SERIALLY and decision.may_dispatch
     staleness = [u for u in decision.unknowns if "STALE" in u]
     assert len(staleness) == 1, decision.unknowns
     assert "past its" in staleness[0]

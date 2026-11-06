@@ -107,6 +107,9 @@ class RoutingError(Exception):
     """A route was asked for on terms that cannot be answered."""
 
 
+_CAPACITY_NOT_SUPPLIED = object()
+
+
 def _bounded(text: object, limit: int = 80) -> str:
     """A printable, single-line, length-bounded description of text this
     module did not produce and does not trust — a pool id, a client, a vendor,
@@ -1553,6 +1556,10 @@ def eligibility_report(
     #: A raw unreadable element can also be supplied as a value; its sentence
     #: and provider identity are then read here from that element.
     quarantined_pools: "Mapping[str, str] | None" = None,
+    #: An explicitly supplied parsed capacity document. A non-object or a
+    #: document without a pools list refuses every row; absence keeps the
+    #: legacy no-capacity-document path.
+    capacity_document: object = _CAPACITY_NOT_SUPPLIED,
     #: The project's cost policy (D32), supplied by `--project`. When present it
     #: is AUTHORITATIVE for this report: its `authorised_pools` are THE pools
     #: `routability` is asked about — a caller's `authorised_pools` are not
@@ -1595,8 +1602,20 @@ def eligibility_report(
     # made one.
     manifests = _distinct_manifests(tuple(manifests))
     pools = []
+    # Row lookup can name both a mapping key and its element's own pool id.
+    # Report evidence still has one slot for that supplied element.
     quarantined = {}
+    quarantine_evidence = {}
+    quarantine_counts: dict[str, int] = {}
+    seen_quarantined_entries: dict[int, object] = {}
     unusable_provider_identity = False
+    capacity_document_unreadable = False
+    if capacity_document is not _CAPACITY_NOT_SUPPLIED:
+        if not isinstance(capacity_document, dict) or not isinstance(
+                capacity_document.get("pools"), list):
+            capacity_document_unreadable = True
+        else:
+            capacity_pools = (*capacity_pools, *capacity_document["pools"])
     for entry in capacity_pools:
         if isinstance(entry, capacity.Pool):
             pools.append(entry)
@@ -1605,22 +1624,26 @@ def eligibility_report(
         if refusal is None:
             pools.append(pool)
         else:
+            seen_quarantined_entries[id(entry)] = entry
             if _unusable_provider_identity(entry):
                 unusable_provider_identity = True
             if isinstance(entry, dict):
                 pool_id = entry.get("pool_id")
                 if isinstance(pool_id, str) and pool_id.strip():
                     quarantined.setdefault(pool_id, refusal)
+                    quarantine_evidence.setdefault(pool_id, refusal)
+                    quarantine_counts[pool_id] = quarantine_counts.get(pool_id, 0) + 1
     if isinstance(quarantined_pools, Mapping):
         for pool_id, entry in quarantined_pools.items():
             if isinstance(entry, dict):
                 pool, refusal = _read_capacity_pool_entry(entry)
                 if refusal is None:
                     pools.append(pool)
-                else:
-                    if "provider_id" not in entry or _unusable_provider_identity(entry):
-                        unusable_provider_identity = True
-                    quarantined.setdefault(pool_id, refusal)
+                    continue
+                if "provider_id" not in entry or _unusable_provider_identity(entry):
+                    unusable_provider_identity = True
+                raw_entry = entry
+                reason = refusal
             else:
                 raw_entry = getattr(entry, "entry", None)
                 # A sentence alone says why reading failed, but cannot establish
@@ -1628,7 +1651,22 @@ def eligibility_report(
                 if (not isinstance(raw_entry, dict) or "provider_id" not in raw_entry
                         or _unusable_provider_identity(raw_entry)):
                     unusable_provider_identity = True
-                quarantined.setdefault(pool_id, entry)
+                reason = entry
+            quarantined.setdefault(pool_id, reason)
+            own_pool_id = (raw_entry.get("pool_id") if isinstance(raw_entry, dict) else None)
+            already_seen = (raw_entry is not None and
+                            seen_quarantined_entries.get(id(raw_entry)) is raw_entry)
+            if (not already_seen or not isinstance(own_pool_id, str)
+                    or own_pool_id not in quarantine_evidence):
+                quarantine_evidence.setdefault(pool_id, reason)
+            named_ids = [pool_id]
+            # A mismatched mapping key must not hide the element's readable id.
+            if isinstance(own_pool_id, str) and own_pool_id.strip() and own_pool_id != pool_id:
+                quarantined.setdefault(own_pool_id, reason)
+                named_ids.append(own_pool_id)
+            if not already_seen:
+                for named_id in named_ids:
+                    quarantine_counts[named_id] = quarantine_counts.get(named_id, 0) + 1
     if cost_policy is not None:
         # THE POLICY IS AUTHORITATIVE (D32), not an input to be unioned with
         # the caller's: a project's pinned policy authorises exactly the pools
@@ -1776,9 +1814,8 @@ def eligibility_report(
             candidate_pool for candidate_pool in pools
             if candidate_pool.pool_id == billing_pool_id
         ]
-        ambiguous_pool = len(carried) > 1 or (
-            bool(carried) and billing_pool_id in quarantined
-        )
+        carried_count = len(carried) + quarantine_counts.get(billing_pool_id, 0)
+        ambiguous_pool = carried_count > 1
         pool_state = None
         if not ambiguous_pool and len(carried) == 1:
             pool_state = _pool_state(carried[0], now=now)
@@ -1842,7 +1879,7 @@ def eligibility_report(
         capacity_unknown = False
         if manifest is not None and ambiguous_pool:
             row_reasons.append(
-                f"{len(carried) + (1 if billing_pool_id in quarantined else 0)} capacity pools "
+                f"{carried_count} capacity pools "
                 f"carry id {_bounded(billing_pool_id)}; an ambiguous reading is refused, never "
                 f"resolved by list order"
             )
@@ -1968,7 +2005,15 @@ def eligibility_report(
         # above has already refused it on availability (a report dispatches
         # nothing, so it can never establish what CRITICAL requires), and
         # "dispatch serially" after a refusal would be advice to act on one.
-        if capacity_unknown and purpose != CRITICAL and not (
+        invalid_capacity = (capacity_document_unreadable or ambiguous_pool or
+                            billing_pool_id in quarantined)
+        if invalid_capacity:
+            eligible = False
+            detail = ("capacity document is structurally unreadable"
+                      if capacity_document_unreadable else
+                      "capacity for this pool is quarantined or ambiguous")
+            reasons.append(f"refusal class: {capacity.RefusalClass.ADMISSION}: {detail}")
+        if capacity_unknown and purpose != CRITICAL and not invalid_capacity and not (
                 unusable_provider_identity and not carried):
             reasons.append("capacity UNKNOWN: dispatch serially")
         if unusable_provider_identity and not carried:
@@ -2030,7 +2075,7 @@ def eligibility_report(
     return EligibilityReport(
         task_class=task_class, purpose=purpose, require_distinct_vendor=require_distinct_vendor,
         subject=subject, rows=tuple(rows), notes=tuple(notes),
-        quarantined=tuple(quarantined.values()),
+        quarantined=tuple(quarantine_evidence.values()),
         runtime_states_supplied=runtime_states is not None,
     )
 
@@ -2348,6 +2393,7 @@ def _eligibility_cli(args) -> int:
     quarantine_sentences = []
     quarantined_pools = {}
     quarantined_entries = []
+    capacity_document = _CAPACITY_NOT_SUPPLIED
     if args.capacity:
         try:
             payload = _json.loads(
@@ -2357,13 +2403,15 @@ def _eligibility_cli(args) -> int:
         except Exception as exc:
             print(f"the capacity document could not be read: {exc}", file=sys.stderr)
             return 2
-        pool_entries = payload.get("pools", []) if isinstance(payload, dict) else None
+        pool_entries = payload.get("pools") if isinstance(payload, dict) else None
         if not isinstance(payload, dict):
             capacity_notes.append("the capacity document is not an object; no pool was read")
             pool_entries = []
+            capacity_document = payload
         elif not isinstance(pool_entries, list):
             capacity_notes.append("the capacity document's `pools` is not a list; no pool was read")
             pool_entries = []
+            capacity_document = payload
         # PER-ELEMENT QUARANTINE (D36): one unreadable pool is a note, not a
         # refusal of the whole report. A pool id this loop COULD read becomes a
         # join key the report matches rows against, so a row whose manifest
@@ -2388,8 +2436,13 @@ def _eligibility_cli(args) -> int:
         carried_counts: dict = {}
         for pool in capacity_pools:
             carried_counts[pool.pool_id] = carried_counts.get(pool.pool_id, 0) + 1
-        for pool_id in sorted(set(carried_counts) | set(quarantined_pools)):
-            total = carried_counts.get(pool_id, 0) + (1 if pool_id in quarantined_pools else 0)
+        for entry in quarantined_entries:
+            if isinstance(entry, dict):
+                pool_id = entry.get("pool_id")
+                if isinstance(pool_id, str) and pool_id.strip():
+                    carried_counts[pool_id] = carried_counts.get(pool_id, 0) + 1
+        for pool_id in sorted(carried_counts):
+            total = carried_counts[pool_id]
             if total > 1:
                 capacity_notes.append(
                     f"capacity pool id {_bounded(pool_id)} is carried by {total} elements; an "
@@ -2408,6 +2461,7 @@ def _eligibility_cli(args) -> int:
             manifests=manifests, capacity_pools=capacity_pools + quarantined_entries,
             authorised_pools=args.authorised_pools, environment=environment,
             quarantined_pools=quarantined_pools or None, now=args.now,
+            capacity_document=capacity_document,
             cost_policy=cost_policy,
             runtime_states=args.runtime_state_rows,
         )

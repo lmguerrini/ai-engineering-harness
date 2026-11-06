@@ -419,7 +419,8 @@ class Pool:
                 known=", ".join(provider_manifest.BILLING_MODES),
             )
         if not isinstance(self.provider_id, str) or not any(
-                unicodedata.category(ch)[0] not in "CZ" for ch in self.provider_id):
+                unicodedata.category(ch)[0] in "LN" and ch not in
+                "\u115f\u1160\u3164\uffa0\u2800" for ch in self.provider_id):
             found = (type(self.provider_id).__name__ if not isinstance(self.provider_id, str)
                      else repr(self.provider_id) if len(self.provider_id) <= 40
                      else f"str of {len(self.provider_id)} invisible characters")
