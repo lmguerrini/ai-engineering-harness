@@ -350,8 +350,10 @@ each lands:
   cannot be aged (no finite moment,
   no horizon, or dated in the future, the size of which the row carries). In the eligibility report a STALE or
   UNAVAILABLE pool is not eligible, an exhausted pool (0 remaining) refuses with REFUSE_UNTIL_RESET or a human
-  PARK decision, never a metered alternative, and capacity the report could not establish — quarantined,
-  absent or unageable — says `capacity UNKNOWN: dispatch serially`, never on a CRITICAL row. Reserves stay the
+  PARK decision, never a metered alternative, and capacity that is merely absent or unageable says
+  `capacity UNKNOWN: dispatch serially`, never on a CRITICAL row; a row whose pool has quarantined or
+  duplicate capacity, or whose explicitly supplied capacity document is structurally unreadable, is ineligible
+  with `refusal class: ADMISSION` and gets no serial-dispatch advice. Reserves stay the
   project's own three-part declaration — there is no universal reserve percentage — and a cost-policy refusal
   is reached before any arithmetic and says so. `CAPACITY.json` written by `capacity_record.py` declares
   `schema: runtime-pack-capacity-1`; a record without it is read as a 2.5.0 record and says so.
