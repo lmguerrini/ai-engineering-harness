@@ -442,7 +442,14 @@
         if (reading) reading.textContent = el.getAttribute('data-heatmap-day') + ': ' + el.getAttribute('data-count') + ' commits (observed window)';
       }
     }
-    document.addEventListener('focusin', (ev) => readDay(ev.target));
+    document.addEventListener('focusin', (ev) => {
+      readDay(ev.target);
+      const nav = $('#navigation');
+      if (!nav || !nav.contains(ev.target) || !ev.target.closest('.nav-item')) return;
+      const linkBox = ev.target.getBoundingClientRect(), navBox = nav.getBoundingClientRect();
+      if (linkBox.right > navBox.right) nav.scrollLeft += linkBox.right - navBox.right + 4;
+      else if (linkBox.left < navBox.left) nav.scrollLeft -= navBox.left - linkBox.left + 4;
+    });
     document.addEventListener('keydown', (ev) => {
       const dlg = $('#dialog');
       if (dlg && dlg.open && ev.key === 'Tab') {        /* wrap Tab inside the open dialog */

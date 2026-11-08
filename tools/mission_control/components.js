@@ -386,7 +386,7 @@
       + '<div class="preview-charts" aria-label="Chart density sample (static)">'
       + '<div class="preview-chart-block"><span class="meta">sample ring · 6 of 12 · static, not a reading</span>' + ring(6, 12, 'sm') + '</div>'
       + '<div class="preview-chart-block"><span class="meta">segmented bar · static sample distribution</span>' + segments({ completed: 6, queued: 4, blocked: 2 }) + '</div>'
-      + '<div class="preview-chart-block preview-histogram"><span class="meta">compact chart · static sample series</span>' + histogram([2, 5, 3, 7, 4, 6], ['a', 'b', 'c', 'd', 'e', 'f']) + '</div>'
+      + '<div class="preview-chart-block preview-histogram"><span class="meta">compact chart · static sample series</span>' + histogram([2, 5, 3, 7, 4, 6], ['sample 1', 'sample 2', 'sample 3', 'sample 4', 'sample 5', 'sample 6']) + '</div>'
       + '</div>'
       + '<div class="secondary-chart preview-detail"><span class="meta">secondary detail marker · static sample — the only element graph density may hide; essential charts stay visible</span></div>'
       + '<div class="preview-timestamp">'

@@ -652,8 +652,8 @@ def test_ring_contract_holds_in_tokens_css() -> None:
 
 def test_ring_parser_rule_counts_on_real_tokens_css() -> None:
     css = (MC / "tokens.css").read_text(encoding="utf-8")
-    assert len(_ring_parse_css(css)) == 1341
-    assert len(_ring_parse_css_plain(css)) == 1341
+    assert len(_ring_parse_css(css)) == 1380
+    assert len(_ring_parse_css_plain(css)) == 1380
 
 
 RING_TOKEN_EXPECTED = [

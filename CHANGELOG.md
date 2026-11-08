@@ -228,6 +228,9 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   at 11px or more, or move below it.
   Quality checks render declared verification evidence as readable cards: provenance, allowlisted summary fields
   and an accessible technical-details disclosure holding the bounded source.
+  Narrow cards now reflow before text fragments, Project evidence cards keep readable widths on tablets, badges
+  stay intact at 11px or more, keyboard focus reveals mobile navigation links, and the full Settings preview badge,
+  DEMO delivery tag and sample ticks render as intended.
 
 **Mission Control documentation.** `docs/MISSION-CONTROL-CONTRACT.md` defines the data and safety contract;
   `docs/MISSION-CONTROL-UI.md` describes the interface; `docs/MISSION-CONTROL-ROUTING-FUTURE.md` records the

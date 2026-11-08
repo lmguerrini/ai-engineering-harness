@@ -15,7 +15,7 @@
 
 const path = require('path');
 const fs = require('fs');
-const MC = path.join(__dirname, '..', 'mission_control');
+const MC = process.env.MC_ORACLE_SOURCE_DIR || path.join(__dirname, '..', 'mission_control');
 
 /* ------------------------------------------------------------- runner fragment -------
  * The verdict fragment is defined BEFORE the product modules load, because the observed
@@ -763,6 +763,125 @@ control(async function aLateUnhandledRejectionCannotPassTheVerdict() {
   const nav = ['project', 'execution', 'projectgit', 'coordination'];
   for (const n of nav) includes(String(P.projectCard(ctxReal, real.projects[0])), 'data-page', 'project cards navigate');
 })();
+
+/* Parse the module output as elements, so an escaped tag in heading text cannot be
+   mistaken for a sibling badge. Only standard tags and the entities used here matter. */
+function parsePage(html) {
+  const root = { tag: '#root', attrs: '', children: [] }, stack = [root];
+  const voids = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+  const decode = text => text.replace(/&(#x[0-9a-f]+|#[0-9]+|amp|lt|gt|quot|apos);/gi, (_, entity) => {
+    if (entity[0] === '#') return String.fromCodePoint(entity[1].toLowerCase() === 'x' ? parseInt(entity.slice(2), 16) : Number(entity.slice(1)));
+    return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[entity.toLowerCase()];
+  });
+  for (let i = 0; i < html.length;) {
+    if (html[i] !== '<') {
+      let end = html.indexOf('<', i); if (end < 0) end = html.length;
+      stack.at(-1).children.push({ tag: '#text', text: decode(html.slice(i, end)) }); i = end; continue;
+    }
+    if (html.startsWith('<!--', i)) { const end = html.indexOf('-->', i + 4); i = end < 0 ? html.length : end + 3; continue; }
+    let end = i + 1, quote = '';
+    for (; end < html.length; end++) {
+      const c = html[end];
+      if (quote) { if (c === quote) quote = ''; }
+      else if (c === '"' || c === "'") quote = c;
+      else if (c === '>') break;
+    }
+    const token = html.slice(i + 1, end); i = end + 1;
+    const match = token.match(/^\s*(\/?)\s*([a-z][\w:-]*)/i); if (!match) continue;
+    const tag = match[2].toLowerCase();
+    if (match[1]) { while (stack.length > 1 && stack.at(-1).tag !== tag) stack.pop(); if (stack.at(-1).tag === tag) stack.pop(); continue; }
+    const node = { tag, attrs: token.slice(match[0].length), children: [], parent: stack.at(-1) };
+    stack.at(-1).children.push(node);
+    if (!voids.has(tag) && !/\/\s*$/.test(token)) stack.push(node);
+  }
+  return root;
+}
+function elements(node, predicate) {
+  const out = [];
+  for (const child of node.children || []) {
+    if (child.tag !== '#text') { if (predicate(child)) out.push(child); out.push(...elements(child, predicate)); }
+  }
+  return out;
+}
+function hasClass(node, name) {
+  const match = node.attrs.match(/\bclass\s*=\s*["']([^"']*)["']/);
+  return !!match && match[1].split(/\s+/).includes(name);
+}
+function nodeText(node) { return node.tag === '#text' ? node.text : (node.children || []).map(nodeText).join(''); }
+
+control(function renderedBadgesAndPreview() {
+  const real = D.validateSnapshot(snapshotBody([projectRow('test')]), NOW).snapshot;
+  const demo = D.validateSnapshot(F.snapshot(), NOW).snapshot;
+  const renderers = Object.keys(P.PAGE_NAMES);
+  for (const [mode, snapshot] of [['real', real], ['demo', demo]]) {
+    const ctx = { mode, snapshot, prefs: D.validatePrefs(null), state: { query: '', gitScope: 'all', cap: 'C1' }, project: snapshot.projects[0] };
+    for (const page of renderers) {
+      const html = page === 'git' || page === 'projectgit' ? P.gitPage(ctx, page === 'projectgit') : P[page](ctx);
+      excludes(html, '&lt;span', page + ' in ' + mode + ' has no escaped badge markup');
+      const tree = parsePage(html);
+      if (page === 'projects' && mode === 'demo') {
+        const heading = elements(tree, n => n.tag === 'h2' && nodeText(n).includes('Capability delivery map'));
+        eq(heading.length, 1, 'delivery map has one heading');
+        if (heading.length) {
+          eq(nodeText(heading[0]), 'Capability delivery map', 'delivery map heading contains plain text');
+          const siblings = heading[0].parent.children.filter(n => n.tag !== '#text' && hasClass(n, 'mode-tag'));
+          eq(siblings.length, 1, 'delivery map tag is a sibling of its heading');
+          if (siblings.length) eq(nodeText(siblings[0]), 'DEMO / SYNTHETIC DATA', 'delivery map tag identifies synthetic data');
+        }
+      }
+      if (page === 'settings') {
+        const previewBadges = elements(tree, n => hasClass(n, 'mode-tag') && nodeText(n) === 'UI EXAMPLE / STATIC PRESENTATION DATA');
+        eq(previewBadges.length, 1, 'settings preview keeps its full static presentation badge in ' + mode);
+        const preview = elements(tree, n => hasClass(n, 'preview-histogram'));
+        eq(preview.length, 1, 'settings has one chart sample in ' + mode);
+        if (!preview.length) continue;
+        const ticks = elements(preview[0], n => hasClass(n, 'chart-ticks'));
+        eq(ticks.length, 1, 'settings chart sample keeps its tick row in ' + mode);
+        if (ticks.length) {
+          excludes(nodeText(ticks[0]).replace(/\s+/g, ''), 'adf', 'settings ticks have no placeholder letter strip in ' + mode);
+          eq(elements(ticks[0], n => n.tag === 'span').map(nodeText).join('|'), 'sample 1|sample 4|sample 6', 'settings ticks describe sample sequence in ' + mode);
+        }
+        const chart = elements(preview[0], n => n.tag === 'div' && hasClass(n, 'histogram'));
+        eq(chart.length, 1, 'settings sample retains its accessible chart in ' + mode);
+        if (chart.length) {
+          ok(/\brole="img"/.test(chart[0].attrs) && /\baria-label="Series:/.test(chart[0].attrs), 'settings sample keeps the chart name in ' + mode);
+          eq(elements(chart[0], n => n.tag === 'span').map(nodeText).join(','), '2,5,3,7,4,6', 'settings sample retains six quantities in ' + mode);
+        }
+      }
+    }
+  }
+});
+
+control(function responsiveSourceRules() {
+  const css = fs.readFileSync(process.env.MC_ORACLE_CSS || path.join(MC, 'tokens.css'), 'utf8');
+  const bare = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const grid = bare.match(/@media\(min-width:761px\) and \(max-width:1100px\)\{\s*([^{}]+)\{grid-template-columns:repeat\(auto-fit,minmax\(min\(100%,(\d+)px\),1fr\)\)\}/);
+  ok(!!grid && Number(grid[2]) >= 240 && ['.g3', '.g4', '.overview-lower', '.wide-left', '.execution-grid', '.capacity-layout'].every(s => grid[1].split(',').includes(s)), 'tablet grids choose content-based tracks of at least 240px');
+  const rules = [...bare.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
+  for (const badge of ['.freshness-chip', '.mode-tag', '.chip', '.evidence-type']) {
+    const matching = rules.filter(x => x[1].split(',').map(s => s.trim()).includes(badge));
+    const whitespace = matching.filter(x => /white-space:/.test(x[2])).at(-1);
+    const wrapping = matching.filter(x => /overflow-wrap:/.test(x[2])).at(-1);
+    ok(!!whitespace && !!wrapping && /white-space:\s*nowrap/.test(whitespace[2]) && /overflow-wrap:\s*normal/.test(wrapping[2]), badge + ' stays on one line as a whole item');
+  }
+  const declarationsFor = selector => rules.filter(x => x[1].split(',').map(s => s.trim()).includes(selector)).map(x => x[2]);
+  for (const chart of ['.segmented', '.histogram', '.chart-ticks']) {
+    const declarations = declarationsFor('.preview-chart-block>' + chart);
+    ok(declarations.some(d => /(?:^|;)\s*width:\s*100%\s*(?:;|$)/.test(d)) &&
+      declarations.some(d => /(?:^|;)\s*min-width:\s*0\s*(?:;|$)/.test(d)),
+      'preview ' + chart + ' fills its narrow grid cell without a fixed minimum');
+  }
+  const ticks = declarationsFor('.preview-chart-block>.chart-ticks');
+  ok(ticks.some(d => /(?:^|;)\s*justify-content:\s*space-between\s*(?:;|$)/.test(d) &&
+    /(?:^|;)\s*gap:\s*[4-9]px\s*(?:;|$)/.test(d)),
+    'preview tick labels distribute across the chart width with space between labels');
+  const oneColumn = bare.indexOf('.preview-canvas{container-type:inline-size}.preview-charts{grid-template-columns:minmax(0,1fr)}.preview-histogram{grid-column:auto}');
+  const twoColumns = bare.indexOf('@container(min-width:259px){.preview-charts{grid-template-columns:repeat(2,minmax(0,1fr))}.preview-histogram{grid-column:1/-1}}');
+  const threeColumns = bare.indexOf('@container(min-width:518px){.preview-charts{grid-template-columns:minmax(0,.8fr) minmax(0,1fr) minmax(0,1.4fr)}.preview-histogram{grid-column:auto}}');
+  ok(oneColumn >= 0, 'preview canvas measures available width and gives each chart one full cell below 259px');
+  ok(twoColumns > oneColumn, 'two preview columns start only when each can be at least 120px with a 19px gap');
+  ok(threeColumns > twoColumns, 'the original three-column preview returns only when its narrowest chart can be at least 120px');
+});
 
 (function projectEvidenceUsesStructuredCards() {
   const render = (rows, resources = []) => {

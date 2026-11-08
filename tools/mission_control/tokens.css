@@ -190,7 +190,7 @@ html,body{max-width:100%}
 .page-stack>*{min-width:0}
 .panel,.mission,.mission-main,.mission-acceptance,.project-title,.project-card,.directory-row,.cap-row,.tree-cap-header{min-width:0}
 .mission-acceptance{flex:0 1 auto}
-.mission-main h2,.panel h2,.panel h3,.project-title h3,.state,.metric-caption,.scope-note,.route-note,.meta{overflow-wrap:anywhere;word-break:normal}
+.metric-caption,.scope-note,.route-note,.meta{overflow-wrap:anywhere;word-break:normal}
 .project-meta>span,.project-bottom>span,.decision-path b,.decision-secondary b{overflow-wrap:anywhere}
 .git-strip{max-width:100%}
 @media(max-width:760px){.mission-acceptance{max-width:118px;min-width:0}.mission-acceptance .ring{--size:64px}.project-title{gap:10px}.mission-main h2{font-size:21px}.heatmap-panel{overflow:hidden}}
@@ -216,13 +216,13 @@ h1{font-size:calc(28px * var(--scale))}.eyebrow{font-size:max(11px,calc(9px * va
 h1{font-size:calc(29px * var(--scale))}.eyebrow{font-size:max(11px,calc(8px * var(--scale)))}.mode-banner{font-size:max(11px,calc(10px * var(--scale)))}.mode-banner b{font:max(11px,calc(9px * var(--scale))) var(--mono)}.mission h2{font-size:calc(28px * var(--scale))}.mission-stats b{font-size:calc(20px * var(--scale))}.mission-stats span{font-size:max(11px,calc(9px * var(--scale)))}.decision-hero h2{font-size:calc(22px * var(--scale))}.project-title h3{font-size:calc(27px * var(--scale))}.project-card .capability{font-size:calc(15px * var(--scale))}.project-card .task-line{font-size:calc(12px * var(--scale))}.project-meta{font-size:calc(11px * var(--scale))}.project-bottom{font-size:calc(11px * var(--scale))}.mini-provider-list .provider-mini b{font-size:calc(12px * var(--scale))}.mini-provider-list .provider-mini span{font-size:calc(11px * var(--scale))}.mini-provider-list .provider-mini .meta{font-size:max(11px,calc(9px * var(--scale)))}.mini-event b{font-size:calc(13px * var(--scale))}.mini-event small{font-size:calc(11px * var(--scale))}.stat-grid .value{font-size:calc(21px * var(--scale))}.directory-row h3{font-size:calc(25px * var(--scale))}.directory-row .small{font-size:calc(12px * var(--scale))}.metric-summary h2{font-size:calc(24px * var(--scale))}.table{font-size:max(11px,calc(10px * var(--scale)))}.table th{font-size:max(11px,calc(9px * var(--scale)))}.table td small{font-size:max(11px,calc(9px * var(--scale)))}.cap-row b{font-size:calc(12px * var(--scale))}.cap-row small{font-size:max(11px,calc(9px * var(--scale)))}.cap-row .meta{font-size:max(11px,calc(9px * var(--scale)))}.tree-cap-header b{font-size:calc(12px * var(--scale))}.tree-cap-header small{font-size:max(11px,calc(9px * var(--scale)))}.tree-cap-header .chip{font-size:max(11px,calc(9px * var(--scale)))}.task-row b{font-size:calc(11px * var(--scale))}.task-row small{font-size:max(11px,calc(9px * var(--scale)))}.task-row .chip{font-size:max(11px,calc(8px * var(--scale)))}.task-row>.mono{font-size:max(11px,calc(9px * var(--scale)))}.quality-step b{font-size:calc(12px * var(--scale))}.quality-step small{font-size:max(11px,calc(10px * var(--scale)))}.timeline-entry b{font-size:calc(13px * var(--scale))}.timeline-entry small{font-size:max(11px,calc(10px * var(--scale)))}.timeline-entry time{font:max(11px,calc(10px * var(--scale))) var(--mono)}.provider-select{font-size:calc(11px * var(--scale))}.provider-select b{font-size:calc(12px * var(--scale))}.provider-select small{font-size:max(11px,calc(9px * var(--scale)))}.provider-heading h2{font-size:calc(27px * var(--scale))}.provider-heading .ring{--ring-label:calc(22px * var(--scale))}.window b{font-size:calc(11px * var(--scale))}.decision-card h2{font-size:calc(23px * var(--scale))}.setting-row b{font-size:calc(13px * var(--scale))}.setting-row small{font-size:max(11px,calc(10px * var(--scale)))}.setting-row select{font-size:calc(11px * var(--scale))}.token-grid b{font-size:calc(17px * var(--scale))}.token-grid span{font-size:max(11px,calc(10px * var(--scale)))}.fact{font-size:calc(11px * var(--scale))}.dialog-header h2{font-size:calc(25px * var(--scale))}.dialog-footer span{font-size:max(11px,calc(10px * var(--scale)))}.dialog-footer button{font-size:calc(11px * var(--scale))}footer{font-size:max(11px,calc(9px * var(--scale)))}.provider-detail .fact,.provider-detail .fact b{font-size:calc(11px * var(--scale))}.property-grid b{font-size:calc(11px * var(--scale))}.property-grid span{font-size:max(11px,calc(10px * var(--scale)))}.mission-main h2{font-size:calc(24px * var(--scale))}.mission-acceptance span{font-size:max(11px,calc(10px * var(--scale)))}
 }
 
-.evidence-card{border:1px solid var(--line);border-radius:10px;padding:13px 15px;margin:10px 0;background:rgba(255,255,255,.018);min-width:0}.evidence-card header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.evidence-card h3{font-size:14px;margin:0 0 4px}.evidence-key,.evidence-type,.evidence-time small{font-size:11px;color:var(--muted);overflow-wrap:anywhere}.evidence-type{border:1px solid var(--line);border-radius:20px;padding:4px 8px;white-space:normal;text-align:right}.evidence-status{margin:12px 0 2px;line-height:1.5}.evidence-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px 14px;margin:12px 0 4px}.evidence-fields div{min-width:0}.evidence-fields dt{font-size:11px;color:var(--muted)}.evidence-fields dd{margin:3px 0 0;overflow-wrap:anywhere}.evidence-fallback{margin:10px 0 3px;color:var(--muted)}.evidence-keys{display:block;color:var(--muted);overflow-wrap:anywhere}.evidence-time{margin-top:10px;font-size:11px}.evidence-time time{font-family:var(--mono)}.evidence-time small{margin-left:5px}.evidence-card details{margin-top:12px;border-top:1px solid var(--line);padding-top:9px}.evidence-card summary{cursor:pointer;font-size:11px;color:#ccc}.evidence-card pre{max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#111;border-radius:6px;padding:11px;font:11px/1.5 var(--mono);color:#ccc}.evidence-truncated{font-size:11px;color:var(--muted);margin:5px 0 0}
+.evidence-card{border:1px solid var(--line);border-radius:10px;padding:13px 15px;margin:10px 0;background:rgba(255,255,255,.018);min-width:0}.evidence-card header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}.evidence-card h3{font-size:14px;margin:0 0 4px}.evidence-key,.evidence-time small{font-size:11px;color:var(--muted);overflow-wrap:anywhere}.evidence-type{font-size:11px;color:var(--muted)}.evidence-type{border:1px solid var(--line);border-radius:20px;padding:4px 8px;white-space:normal;text-align:right}.evidence-status{margin:12px 0 2px;line-height:1.5}.evidence-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px 14px;margin:12px 0 4px}.evidence-fields div{min-width:0}.evidence-fields dt{font-size:11px;color:var(--muted)}.evidence-fields dd{margin:3px 0 0;overflow-wrap:anywhere}.evidence-fallback{margin:10px 0 3px;color:var(--muted)}.evidence-keys{display:block;color:var(--muted);overflow-wrap:anywhere}.evidence-time{margin-top:10px;font-size:11px}.evidence-time time{font-family:var(--mono)}.evidence-time small{margin-left:5px}.evidence-card details{margin-top:12px;border-top:1px solid var(--line);padding-top:9px}.evidence-card summary{cursor:pointer;font-size:11px;color:#ccc}.evidence-card pre{max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#111;border-radius:6px;padding:11px;font:11px/1.5 var(--mono);color:#ccc}.evidence-truncated{font-size:11px;color:var(--muted);margin:5px 0 0}
 
 /* Keep Project evidence and activity text readable at narrow widths. */
 .project-lower{grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr))}
 .project-lower .evidence-card header{flex-wrap:wrap}
 .project-lower .evidence-card header>div{min-width:0;overflow-wrap:break-word;word-break:normal}
-.project-lower .evidence-card h3,.project-lower .evidence-type{overflow-wrap:break-word;word-break:normal}
+.project-lower .evidence-card h3{overflow-wrap:break-word;word-break:normal}
 .project-lower .mini-event b{overflow-wrap:break-word;word-break:normal}
 .mission-stats{grid-template-columns:repeat(auto-fit,minmax(min(100%,4.5rem),1fr))}
 .mission-stats span{overflow-wrap:break-word;word-break:normal}
@@ -266,7 +266,6 @@ h1{font-size:calc(29px * var(--scale))}.eyebrow{font-size:max(11px,calc(8px * va
 .quota-facts b{color:var(--ink);font-weight:550}
 @media(max-width:760px){.preview-charts{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.preview-histogram{grid-column:1/-1}}
 @media(max-width:1100px){main{width:auto}.preview-charts{grid-template-columns:repeat(2,minmax(0,1fr))}.preview-histogram{grid-column:1/-1}}
-.mode-tag{white-space:normal;overflow-wrap:anywhere;min-width:0}
 .mini-event{grid-template-columns:minmax(0,max-content) minmax(0,1fr) 14px;min-width:0}
 .mini-event>*{min-width:0}
 .mini-event time{white-space:normal;overflow-wrap:anywhere}
@@ -275,6 +274,13 @@ main{width:auto}
 .mini-events,.mini-event,.mini-event>span{min-width:0}
 .mini-event b{overflow-wrap:anywhere}
 .preview-charts>*{min-width:0}
+.preview-chart-block>.segmented,.preview-chart-block>.histogram,.preview-chart-block>.chart-ticks{width:100%;min-width:0}
+.preview-chart-block>.chart-ticks{justify-content:space-between;gap:4px}
+@media(max-width:340px){.preview-charts{grid-template-columns:minmax(0,1fr)}.preview-histogram{grid-column:auto}}
+/* Size preview charts from the canvas they actually occupy. */
+.preview-canvas{container-type:inline-size}.preview-charts{grid-template-columns:minmax(0,1fr)}.preview-histogram{grid-column:auto}
+@container(min-width:259px){.preview-charts{grid-template-columns:repeat(2,minmax(0,1fr))}.preview-histogram{grid-column:1/-1}}
+@container(min-width:518px){.preview-charts{grid-template-columns:minmax(0,.8fr) minmax(0,1fr) minmax(0,1.4fr)}.preview-histogram{grid-column:auto}}
 
 /* Responsive constraints shared by all grid and statistic cards. */
 .ratio{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}
@@ -284,3 +290,24 @@ main{width:auto}
 .stat-grid .value{line-height:1.3}
 @media(max-width:1100px){.ratio{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:400px){.page-header{align-items:flex-start;flex-wrap:wrap}.mode-control{flex:1 1 100%;justify-items:start;min-width:0}.mode-control select,.mode-control>span{max-width:100%;min-width:0}.mode-control>span{overflow-wrap:anywhere}.page-stack>section.panel>.row.spread:has(.capability-secondary){flex-wrap:wrap}}
+
+/* Let card content set the number of columns before text becomes cramped. */
+@media(min-width:761px) and (max-width:1100px){
+  .g3,.g4,.overview-lower,.wide-left,.execution-grid,.capacity-layout{grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
+  .project-lower{grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr))}
+  .projects-section>.g3>.project-card:only-child{grid-column:1/-1}
+  .directory-row{grid-template-columns:repeat(2,minmax(0,1fr));position:relative;padding-right:24px}
+  .directory-row>.directory-identity{grid-column:1;grid-row:1}
+  .directory-row>.directory-mission{grid-column:2;grid-row:1}
+  .directory-row>.directory-agents{grid-column:1;grid-row:2}
+  .directory-row>.directory-eta{grid-column:2;grid-row:2}
+  .directory-row>.arrow{position:absolute;right:0;top:20px}
+}
+@media(max-width:760px){.g4{grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}}
+
+/* Labels stay intact while their flex rows and headings reflow at word boundaries. */
+.mode-tag,.freshness-chip,.chip,.evidence-type{white-space:nowrap;overflow-wrap:normal;word-break:normal;flex-shrink:0}
+.panel h2,.panel h3,.mission-main h2,.project-title h3,.directory-row h3,.state{overflow-wrap:normal;word-break:normal}
+.project-card .state,.panel-header{flex-wrap:wrap}
+@media(max-width:1100px){.row.spread{flex-wrap:wrap}.evidence-card header{flex-wrap:wrap}}
+@media(max-width:400px){.mission-main{flex-wrap:wrap}.mission-main>div:first-child{flex:1 1 100%}.mission-main h2{font-size:calc(18px * var(--scale))}.preview-panel .mode-tag{letter-spacing:-.5px;padding-inline:3px}}

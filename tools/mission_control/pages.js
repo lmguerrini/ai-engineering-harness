@@ -401,7 +401,7 @@
   }
   function demoDeliveryMap() {
     const d = demo();
-    return '<section class="panel fill">' + C.head('Capability delivery map' + C.modeTag('demo'), '<span class="meta">Accepted tasks / declared capability scope · synthetic</span>')
+    return '<section class="panel fill">' + C.head('Capability delivery map', C.modeTag('demo') + '<span class="meta">Accepted tasks / declared capability scope · synthetic</span>')
       + '<div class="delivery-map">' + d.projects.map((p) => '<div class="delivery-row"><b>' + esc(p.name) + '</b>'
         + p.capabilities.map((c) => {
           const acc = c.tasks.filter((t) => t.accepted).length;
