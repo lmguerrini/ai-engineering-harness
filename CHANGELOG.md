@@ -2,10 +2,48 @@
 
 ## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is
 
-**State `IN_PROGRESS`** — a candidate; no project may pin it. Grade to be derived at the freeze from
-`tools/surface_diff.py` over `aa55575b..HEAD` and the answer contract (D11, D28); expected **MINOR**: new
-tools ship and every existing signature stays callable. **2.5.0 is untouched** at `aa55575b`, digest
-`bd5118c7`, and every project pinned to it stays pinned to exactly what it verified.
+**State `QUALIFIED_AND_FROZEN`** — frozen on `2026-11-10` by the founder's
+`policy/hitl-matrix.md` row-2 authorization on `2026-11-10`, against the exact
+pre-freeze candidate `d1c24f354b12d730dea4b3c4281dd0ccf19621d5` (tree
+`f836ca7293237d9f73b815d7dd09bba72d3cc8da`, manifest digest
+`22f8606da75be2e54d38c9d0722688ab7023b65275e2c1d95aedaed5efc3cd30`,
+state `IN_PROGRESS`, 5,871 collected and run). A project may pin the freeze
+commit's revision and recomputed digest at its next capability boundary.
+The pre-freeze candidate's per-commit integrity battery passed 30/30 over
+`c120f03..d1c24f3` (81 passed, 2 skipped per commit); the exact-tip full
+suite collected and ran 5,871 with 0 failures, 0 errors and 2 skips. Browser
+layout checks passed 10/10 with 240 screenshots in Chromium and WebKit. These
+counts are the pre-freeze candidate's qualification evidence; they do not
+state results on the freeze commit. Two independent static, read-only reviews
+of an exported tree proved their findings from code, not execution. A full
+review of the billing, routing, capacity, registry and admission code returned
+NOT_READY with six findings; a re-check of the four repaired findings (routing,
+capacity and admission code) reported READY on unchanged surfaces. The other
+two are documented exceptions: without
+a cost policy, legacy subscription/prepaid capacity calls still reach arithmetic
+despite unproved billing facts; and a stale, unknown (future-dated included) or unavailable capacity
+observation can still return `DISPATCH_SERIALLY` with `may_dispatch=True`. The
+eligibility report separately makes stale/unavailable rows ineligible. The
+founder accepted the `tools/mission_control/`
+interface with notes; browser checks did not establish Safari, real-device or
+interaction behavior. The 320 px navigation strip and clipped closed-select
+text remain accepted layout limitations. The read-only CLI oracle covers its
+enumerated tools; extension to other changed tools is deferred. The release is
+frozen and unpublished; no consumer pin is moved.
+The grade was derived at the freeze, not assumed: `tools/surface_diff.py` over
+`aa55575b..d1c24f3` reports additions only, while the changes listed under
+*What a consumer will notice* identify answer changes on the adopted 2.5.0
+contract.
+Absent an exception, D11/D28 would grade the incompatible answers MAJOR.
+The release grade is **MINOR** and rests on the founder's explicit D11/D28
+exception (`DECISIONS.md` D38, `2026-11-10`). The callable diff reports
+additions. The exception covers the changed direct-construction requirement for
+refusing `Decision` instances, the default temporary-scope behavior,
+vendor-slug refusal, bounded ranked-report text, and observation-log exception
+type and wording. The opt-in CAPACITY.json writer has a disclosed rollback cost.
+**2.5.0 is untouched** at
+`aa55575b`, digest `bd5118c7`, and every project pinned to it stays pinned to
+exactly what it verified.
 
 ### Why this release exists
 
@@ -14,9 +52,9 @@ shared account-level pool while another pool stood partly unspent; every failove
 cross-pool routing was being re-implemented outside the pack; projects extended the pack's capacity record
 with the freshness and provenance they needed and the frozen reader refused the record, so the shared console
 showed capacity and coordinator positions UNKNOWN; the only official capacity observer never produced a
-machine reading in the desktop workflow. The founder's decisions are D29–D37.
+machine reading in the desktop workflow. The founder's decisions are D29–D38.
 
-### What this release adds (kept current as the line grows; `tools/release_delta.py` checks it)
+### What this release adds (`tools/release_delta.py` checks it)
 
 - `tools/artifact_registry.py` provides an explicitly initialized, generation-scoped artifact registry. Canonical append-only events form a hash chain across positional segments; founder ledger generation records and anchors pin authority and checked history. Authoritative reads require the ledger and expose no entries in GAP; forensic instances permit inspection only. Complete lines fold after uncertain sync, trailing fragments remain notes, and derived checkpoints rebuild at rotation or when missing or corrupt, only in OK. Scoped founder decisions are single-use per generation; GAP registries are read-only and successors re-register artifacts from scratch. Damaged directory identity comes from surviving events, including regular unsafe segments used for identity only; unknown identity is recorded as all-zero. A directory already in GAP can be succeeded when its own decision is noncanonical, even if unconsumed or its consuming event is damaged or absent; the decision adds a GAP reason. Only an otherwise OK directory refuses an unconsumed noncanonical own decision. `tools/tests/test_artifact_registry.py` tests these behaviors.
 - `tools/artifact_lifecycle.py` reads each directory relative to its checked parent with no symlink
@@ -109,18 +147,18 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   implementation, with its oracles; `docs/RP2.6.0-DESIGN-P0-third-provider-slot.md` — the design it
   falsified and supersedes, kept as history.
 - `docs/RP2.6.0-GATE.md` — the gate record, opened with the session counters D35 authorises.
-- `DECISIONS.md` D29–D37 — billing mode not protocol (D29); independence by vendor on the derivation (D30);
+- `DECISIONS.md` D29–D38 — billing mode not protocol (D29); independence by vendor on the derivation (D30);
   a provider is a declared manifest, no slots, no count (D31); billing safety as Core invariants (D32);
   capacity observability as a must-fix with first-class freshness (D33); one live new provider and a dormant
   fixture (D34); session counters (D35); quarantining readers whose count blocks (D36); genuine dormant
-  templates may prove a second seam (D37).
+  templates may prove a second seam (D37); the 2.6.0 MINOR grade exception (D38).
 - `tools/provider_manifest.py` — a provider as one declared manifest (`runtime-pack-provider-1`), the
   billing route fingerprint, `routability`, and its CLI.
 - `tools/tests/test_provider_manifest.py` — the suite behind it.
 - `templates/providers/moonshot-kimi-code.dormant.json` — the D34 dormant fixture that proves the seam
   registers unchanged and routes nothing.
 - `templates/providers/README.md` — what a dormant template promises and does not.
-- `tools/tests/test_readonly_modes.py` — the read-only-mode oracle (O10): every touched tool's `--help`, one
+- `tools/tests/test_readonly_modes.py` — the read-only-mode oracle: each enumerated tool's `--help`, one
   unrecognised flag and its default read path run against a fixture governance tree and must leave it
   byte-identical, with no traceback; two negative controls (a helper that rewrites, a helper that creates)
   prove the check discriminates. It changes no tool.
@@ -187,8 +225,8 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
   promoted to an observed one, and there is no synthetic production metric and no invented history. The
   updates are real — the page consumes the SSE stream with initial fetch, heartbeats and reconnect backoff —
   and the search/state/tier/telemetry filters operate on the live snapshot. It holds no approval, dispatch
-  or any other control: it is a read-only projection, and browser/Safari visual acceptance is pending, not
-  claimed here.
+  or any other control: it is a read-only projection. Browser visual acceptance
+  of this page was not performed for this release.
 - `tools/tests/test_live_dashboard.py`, `tools/tests/test_dashboard_ui.py` and
   `tools/tests/dashboard_ui_oracles.js` — the Dashboard's checks, offline and unit-level only. The first
   holds the adapter to what this entry states: state from `continuation.derive`, freshness ageing with the
@@ -238,21 +276,26 @@ machine reading in the desktop workflow. The founder's decisions are D29–D37.
 
 ### What a consumer will notice
 
-The signature grade stays the freeze's derivation — `tools/surface_diff.py` over `aa55575b..HEAD`,
-stated at the top of this entry — and is not restated here as an accomplished fact. What is
-established now is that this line changes what a caller is TOLD, in new modes and in renders that
-existed before this release, and the consumer changes established below are recorded here as
-each lands:
+The freeze grade is stated above from the callable surface and the changes to
+answers on the adopted 2.5.0 contract. These are the observable migration changes:
 
-- `tools/capacity.py`: a caller that supplies no cost policy keeps the 2.5.0 capacity arithmetic, but a
-  `local` pool that no manifest, fingerprint or `cost_policy.pool_modes` declaration establishes is now
+- `tools/capacity.py`: a 2.5-shaped caller with no cost policy keeps its capacity arithmetic. A caller
+  that supplies the new `billing_mode=local` field without a manifest, fingerprint or
+  `cost_policy.pool_modes` declaration is now
   refused before arithmetic, and the refusal names the declaration that admits it.
+- `tools/capacity_record.py` writes new fields such as `billing_mode` into
+  `CAPACITY.json`. The frozen 2.5.0 projection reads each pool with
+  `capacity.Pool(**entry)`, catches the resulting `TypeError`, and reports the
+  pool as unreadable. Rolling a migrated project back to the 2.5.0 pin
+  therefore requires restoring its
+  `CAPACITY.json` from before the migration; changing the pack pin alone is
+  insufficient.
 - `tools/gitread.py` (local backend), `tools/sterile.py`, `tools/evidence_put.py` and
   `tools/capacity_record.py` create owned temporary scopes by default under
   `$XDG_STATE_HOME/runtime-pack/temp` (or `~/.local/state/runtime-pack/temp` when unset). Set both
   `RP_TEMP_ROOT` and `RP_TEMP_LEDGER` to override this location; a half-declaration refuses.
-  `RP_TEMP_DEFAULT=0` restores declare-or-refuse behavior. There is no system temporary directory
-  fallback. The state base must be owned by the user and not writable by others, and every directory
+  `RP_TEMP_DEFAULT=0` selects declare-or-refuse behavior; it does not restore the 2.5.0 system
+  temporary directory default. The state base must be owned by the user and not writable by others, and every directory
   above it must be owned by the user or root (a world-writable one only if sticky); otherwise the default
   is refused. Outcomes are ledgered; a refusal is recorded only when a safe ledger is available, and a
   scope removed whose final record could not be written is reported as removed but unrecorded. These
@@ -272,7 +315,7 @@ each lands:
   read as the alias of `vendor`), and the refusal names the vendor. **One existing answer changes:**
   `independence_problems(..., require_distinct_provider=True)` now canonicalises both `provider` values
   (NFKC, case, whitespace, separators) and requires a vendor slug, so a pair that differed only in spelling
-  (`Vendor-A` / `vendor-a`, `vendor_a` / `vendor_b`) or carried prose (`Acme Corp`) satisfied the leg in 2.5.0
+  (`Vendor-A` / `vendor-a`, `vendor-a` / `vendora`) or carried prose (`Acme Corp`) satisfied the leg in 2.5.0
   and refuses now — fail-closed, by D30. `eligibility(...)` accepts an optional `routability`: `None` asks
   nothing, exactly `ROUTABLE` passes, anything else refuses every purpose. `routing.py --eligibility` is a new
   report mode whose JSON rows carry `availability_supposed` and `billing_reasons` and whose report carries
@@ -369,7 +412,7 @@ each lands:
   parser's own words riding along inside it — where it used to get a raw `JSONDecodeError` whose line and
   column are relative to the one fragment handed to the parser (line 1 of that fragment, whatever the log's
   line) and so said nothing about which line of the log was broken.
-- `tools/tests/test_readonly_modes.py` is new: every touched tool's `--help`, an unrecognised flag and its
+- `tools/tests/test_readonly_modes.py` is new: each enumerated tool's `--help`, an unrecognised flag and its
   default read path are executed against a fixture governance directory and must leave it byte-identical;
   two negative controls prove the check discriminates. It changes no tool.
 

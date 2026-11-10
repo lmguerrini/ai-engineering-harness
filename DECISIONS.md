@@ -1104,3 +1104,48 @@ decision for this one dormant template only; no adapter, qualification, or crede
 **Founder authority.** 2026-10-26 (the decision to keep dormant provider templates where they are genuine).
 
 **Reverses on:** a founder decision activating or removing the template.
+
+---
+
+## D38 — RP 2.6.0 MINOR grade exception for the adopted 2.5.0 answer contract
+
+**Question the evidence put.** D11 defines MAJOR as an incompatible authority,
+contract or migration change. D28 requires both callable and answer compatibility
+against the frozen floor. The callable diff from `aa55575b` to `d1c24f3`
+reports additions, but it does not compare dataclass fields, base classes or
+answers. The answer inventory identifies five incompatible changes on the
+adopted 2.5.0 contract: direct construction of a refusing `Decision` now needs
+`refusal_class`, a defaulted field that `__post_init__` requires for refusals;
+the default temporary location and ownership rules change; prose vendor
+identities now fail the cross-provider independence check; existing ranked
+reports bound hostile rendered text; and observation-log error behavior
+changes, including `BackendContractError`, which is not a `ValueError`
+subclass. The opt-in 2.6.0 `CAPACITY.json` writer also adds fields that the
+2.5.0 projection reports as an unreadable pool on rollback, so a migrated
+project must restore its prior capacity file.
+
+**Decided.** For RP 2.6.0, the founder rules **MINOR** despite these bounded
+incompatibilities. This is an explicit exception to D11/D28's ordinary MAJOR
+result, not a finding that every answer remained backward-compatible. The
+exception is limited to RP 2.6.0 built from pre-freeze revision
+`d1c24f354b12d730dea4b3c4281dd0ccf19621d5` and this reviewed freeze
+transition. It does not reclassify future required constructor behavior,
+default storage changes, new refusals, rendering changes or exception-type
+changes as MINOR by precedent. The `CAPACITY.json` rollback cost remains
+disclosed; projects restore their pre-migration file when returning to the
+2.5.0 pin. No 2.5.0 bytes or existing consumer pins change. The founder also
+authorizes this fifth release-file change to `DECISIONS.md` beyond the
+four-file freeze scope, together with the four decision-range pointer edits, subject
+to a recomputed digest and the freeze-commit checks: pin, commit, delta and
+design gates, outgoing scan, consumer-compatibility and the full suite.
+
+**Founder authority.** `2026-11-10`; `policy/hitl-matrix.md` row 7.
+This ruling expands the row-2 freeze-file scope. That authorization
+on `2026-11-10` identified the pre-freeze candidate; it did not settle the
+grade exception or the fifth-file change, regardless of decision order.
+
+**Reverses on:** a founder decision to apply D11/D28 without this exception,
+evidence of an adopted caller harmed beyond the listed bounds, or a new
+candidate that changes any of these surfaces. Before the freeze commit only,
+those conditions require re-versioning as MAJOR or repairing the code and
+requalifying the changed tree; after the freeze commit, 2.6.0 is immutable.

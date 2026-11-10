@@ -11,24 +11,46 @@ every audit round while its stateless checkers survived every one
 | | |
 |---|---|
 | Version | **2.6.0** — `VERSION` is the single machine-readable authority |
-| State | **IN_PROGRESS** (`PACK_MANIFEST.json` `state`) — a candidate, and **no project may pin it**. It adds a declared N-provider registry, billing safety as a route proof, a normalised capacity observation with first-class freshness, quarantining readers and a rendering-only overview, on the frozen 2.5.0 floor. The transition to `QUALIFIED_AND_FROZEN` is a human decision (`policy/hitl-matrix.md` row 2) that has not been taken. 2.5.0 remains frozen, byte-identical and pinnable at `aa55575b`; nothing here moves it, and anything pinned to it stays pinned to it |
+| State | **QUALIFIED_AND_FROZEN** (`PACK_MANIFEST.json` `state`) — a project may pin this release at its verified freeze revision and digest at its next capability boundary. Its **MINOR** grade rests on the founder's explicit D11/D28 exception (`DECISIONS.md` D38, `2026-11-10`). It adds declared provider manifests, billing proof, capacity freshness, quarantining readers and a rendering-only overview. The founder took `policy/hitl-matrix.md` row 2 on `2026-11-10` against the named pre-freeze candidate. 2.5.0 remains frozen, byte-identical and pinnable at `aa55575b`; existing pins stay there |
 | Gate record | `docs/RP2.6.0-GATE.md` |
 | Identity | root path **+** version **+** full 40-character revision **+** manifest tree digest. All four, or the pin does not discriminate: the root says *which directory*, the rest say *what is in it* |
 
 Verify a checkout — run it, do not read it:
 
 ```bash
-python3 tools/pack_pin.py . --version 2.6.0 --sha <full 40-char revision> \
-    --digest <PACK_MANIFEST.json tree_digest_sha256> --state IN_PROGRESS
+python3 tools/pack_pin.py . --version 2.6.0 --sha '<FREEZE_SHA>' \
+    --digest '<FREEZE_DIGEST>' --state QUALIFIED_AND_FROZEN
 ```
 
+Replace the two bracketed values with the actual freeze commit's full revision
+and recomputed digest recorded at qualification.
+
 `--state` is the state this checkout actually declares. **A project may only
-adopt `QUALIFIED_AND_FROZEN`**, and this candidate declares `IN_PROGRESS`, so
-the command above verifies the checkout completely and still establishes that
-it is **not** adoptable. That is the point of carrying the state in the pin: the
-same command answers *is this the tree you named* and *may you pin it* without
-confusing them, and the only thing that will change at the freeze is a
-recorded human decision.
+adopt `QUALIFIED_AND_FROZEN`**, and this release declares it, so the command
+above verifies the checkout and establishes that it is adoptable. The pin
+answers *is this the tree you named* and *may you pin it*. The freeze commit is
+the qualified pre-freeze candidate plus this recorded transition; a consumer
+pins the freeze commit's revision and recomputed digest, never the pre-freeze
+candidate's.
+
+Qualification of the named pre-freeze candidate recorded 30/30 in the
+per-commit integrity battery over `c120f03..d1c24f3` (81 passed, 2 skipped
+per commit); the exact-tip full suite collected and ran 5,871, with 0 failures,
+0 errors and 2 skips; browser layout checks passed 10/10 with 240 screenshots.
+These counts are the pre-freeze candidate's qualification evidence and need
+reconfirmation on the freeze commit.
+The independent cross-vendor review was static and read-only, on an export;
+its findings were proved from code, not executed. A full review of the billing,
+routing, capacity, registry and admission code returned NOT_READY with six
+findings; a re-check of the four repaired findings (routing, capacity and
+admission code) reported READY on unchanged surfaces. Two exceptions remain: no-policy legacy capacity calls may reach
+arithmetic despite unproved billing facts, and stale, unknown or unavailable observations
+may return `DISPATCH_SERIALLY` with `may_dispatch=True`; the eligibility report
+refuses stale/unavailable rows. The founder accepted the `tools/mission_control/`
+interface with notes. Browser checks did not establish Safari, real-device or
+interaction behavior; the 320 px navigation strip and clipped closed-select
+text remain limitations. The read-only oracle covers its enumerated tools.
+Publication and consumer migration require separate decisions.
 
 Use the `pack_pin.py` **inside the release being verified**: the digest framing
 is release-local and named in the manifest's `digest_algorithm`, so a
@@ -95,7 +117,7 @@ Derived from the tracked tree, not maintained by hand
     ├── VERSION                     the single machine-readable version authority
     ├── PACK_MANIFEST.json          release identity: state, digest, test count, gate
     ├── CHANGELOG.md                per-version record, including errata
-    ├── DECISIONS.md                pack-level decisions D1–D37, append-only
+    ├── DECISIONS.md                pack-level decisions D1–D38, append-only
     ├── skills/core/                13 public-safe skills, roles only, no vendor names
     ├── policy/                     private operational policy
     │   ├── observations.jsonl      append-only routing evidence — the record
