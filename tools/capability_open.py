@@ -638,6 +638,10 @@ def _design_component(contract: ProjectContract, capability: str | None,
                            notes=tuple(notes))
 
 
+#: How many quarantine findings a component lists before counting the rest.
+_QUARANTINE_LISTED = 8
+
+
 def _routing_component(contract: ProjectContract, required: bool) -> ComponentResult:
     """Whether this project's routing evidence can answer about a configuration.
 
@@ -693,15 +697,20 @@ def _routing_component(contract: ProjectContract, required: bool) -> ComponentRe
 
     import qualification
 
+    # ONE READING OF THE LOG through the quarantine readers: a row nobody can
+    # read is held out of every figure below and counted, instead of refusing
+    # the whole log (D36), and the grades, priors, rows and count all describe
+    # that same reading. A log line that does not parse still refuses the whole
+    # log, in the same words.
     try:
-        graded = qualification.qualifications_from_observations(log)
-        priors = qualification.priors_from_observations(log)
-        rows = qualification._read_rows(log)
+        graded, priors, rows, quarantined = qualification._observation_reading(log)
     except Exception as exc:
         return ComponentResult(
             name="routing", state=UNVERIFIABLE, required=True,
             findings=(f"the declared observation log could not be derived from: {exc}",))
 
+    # Admitted rows only: a quarantined row never reaches the identity reader,
+    # which refuses some of them outright.
     complete = sum(1 for row in rows if qualification.identity_from_observation(row).complete)
     notes = [
         f"{len(rows)} observation(s); {complete} carry a complete configuration identity",
@@ -715,6 +724,19 @@ def _routing_component(contract: ProjectContract, required: bool) -> ComponentRe
             "That is the honest state of this evidence, not a defect in it — the remedy is "
             "recording an observed identity at the next dispatch, in the adapter"
         )
+    if quarantined:
+        # A COUNT THAT BLOCKS, not a note: the evidence this project routes off
+        # has rows nobody could read, and a reading with a part missing cannot
+        # verify the whole. The count leads and names the log; the first rows
+        # follow, and the rest are counted, never dropped.
+        count = len(quarantined)
+        findings = (f"{count} observation row(s) quarantined from {log}; closure blocked",)
+        findings += quarantined[:_QUARANTINE_LISTED]
+        if count > _QUARANTINE_LISTED:
+            findings += (f"{count - _QUARANTINE_LISTED} more",)
+        return ComponentResult(
+            name="routing", state=UNVERIFIABLE, required=True,
+            findings=findings, notes=tuple(notes))
 
     discovery = declared.get("discovery")
     if discovery:

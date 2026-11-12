@@ -735,3 +735,99 @@ def test_a_person_is_not_a_producer_and_carries_no_waiter():
         Wait(job_id="h", kind=WaitKind.HUMAN, expects="a decision",
              waiter=" ".join(progress.waiter_command("r", 1, sentinel="/tmp/s")))
     assert "a person is not a producer" in caught.value.detail["why"]
+
+
+# --- a malformed wait beside a valid one (D36) ---------------------------------------------
+#
+# The malformed entry is set aside with a finding and the valid wait is still
+# observed, reconciled and derived. The state is `RECOVERY_REQUIRED` whatever
+# the admitted part alone would say, because a quarantined wait is something
+# nobody can see, and closure is blocked until it is repaired. The new names
+# are reached inside the test, so their absence fails this test only.
+
+QUARANTINE_NOW = "2026-05-01T00:05:00+00:00"
+QUARANTINE_BAD = {"job_id": "x", "kind": "bogus-kind", "expects": "e"}
+
+
+def _quarantine_record(tmp_path, name, document):
+    import json
+
+    root = tmp_path / name
+    root.mkdir()
+    (root / "CONTINUATION.json").write_text(json.dumps(document), encoding="utf-8")
+    return root / "CONTINUATION.json"
+
+
+def test_additive_wait_reader_quarantines_without_hiding_good_wait(tmp_path):
+    import dataclasses
+
+    from errors import GateRefusal
+
+    good = {"job_id": "report", "kind": "path_exists", "expects": "a report",
+            "path": "report.md", "not_beyond_seconds": 600,
+            "declared_at": "2026-05-01T00:00:00+00:00"}
+    path = _quarantine_record(tmp_path, "mixed", {"capability": "C1",
+                                                  "waits": [QUARANTINE_BAD, good]})
+    (path.parent / "report.md").write_text("a report", encoding="utf-8")
+    admitted_only = _quarantine_record(tmp_path, "admitted", {"capability": "C1",
+                                                              "waits": [good]})
+    (admitted_only.parent / "report.md").write_text("a report", encoding="utf-8")
+    with pytest.raises(GateRefusal):
+        continuation.load(path)
+    terminal = _quarantine_record(tmp_path, "terminal", {"capability": "C1", "terminal": True,
+                                                         "waits": [QUARANTINE_BAD]})
+    both = _quarantine_record(tmp_path, "both", {
+        "capability": "C1", "terminal": True, "actionable": ["publish"],
+        "waits": [QUARANTINE_BAD, dict(QUARANTINE_BAD, job_id="z")]})
+    for refused in (terminal, both):
+        with pytest.raises(GateRefusal):
+            continuation.load(refused)
+
+    load_with_quarantine = getattr(continuation, "load_with_quarantine", None)
+    derive_with_quarantine = getattr(continuation, "derive_with_quarantine", None)
+    assert load_with_quarantine is not None, "continuation.load_with_quarantine does not exist"
+    assert derive_with_quarantine is not None, "continuation.derive_with_quarantine does not exist"
+
+    record, findings = load_with_quarantine(path)
+    assert findings == ("wait entry 1 (job_id x): IntegrityError: no such wait kind",)
+    assert [wait.job_id for wait in record.waits] == ["report"], (
+        "the malformed entry reached the admitted record")
+
+    # The valid wait reconciles with the disposition it has on its own.
+    alone = continuation.load(admitted_only)
+    usual = continuation.reconcile(alone, relative_to=admitted_only.parent)
+    assert usual[0].disposition == Disposition.COMPLETED_UNCONSUMED
+    assert continuation.reconcile(record, relative_to=path.parent) == usual
+
+    admitted = continuation.derive(record, relative_to=path.parent, now=QUARANTINE_NOW)
+    assert admitted.state == continuation.State.COMPLETED_NOT_CONSUMED
+    report = derive_with_quarantine(record, findings, relative_to=path.parent,
+                                    now=QUARANTINE_NOW)
+    assert report.state == continuation.State.RECOVERY_REQUIRED
+    assert report.why == ("1 wait entry quarantined; closure blocked. Of the admitted part "
+                          f"alone: {admitted.why}")
+    assert report == dataclasses.replace(admitted, state=continuation.State.RECOVERY_REQUIRED,
+                                         why=report.why)
+    assert report.wake_required
+
+    # The admitted part alone says TERMINAL, and the answer is still recovery.
+    record, findings = load_with_quarantine(terminal)
+    alone = continuation.derive(record, relative_to=terminal.parent, now=QUARANTINE_NOW)
+    assert alone.state == continuation.State.TERMINAL
+    report = derive_with_quarantine(record, findings, relative_to=terminal.parent,
+                                    now=QUARANTINE_NOW)
+    assert report.state == continuation.State.RECOVERY_REQUIRED
+    assert report.why == ("1 wait entry quarantined; closure blocked. Of the admitted part "
+                          "alone: nothing is outstanding")
+
+    # The admitted part alone is ALREADY a recovery state: the count still
+    # leads, so a reader sees the quarantine and not only the older reason.
+    record, findings = load_with_quarantine(both)
+    assert len(findings) == 2
+    alone = continuation.derive(record, relative_to=both.parent, now=QUARANTINE_NOW)
+    assert alone.state == continuation.State.RECOVERY_REQUIRED
+    report = derive_with_quarantine(record, findings, relative_to=both.parent,
+                                    now=QUARANTINE_NOW)
+    assert report.state == continuation.State.RECOVERY_REQUIRED
+    assert report.why == ("2 wait entries quarantined; closure blocked. Of the admitted part "
+                          f"alone: {alone.why}")

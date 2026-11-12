@@ -5110,3 +5110,408 @@ def test_malformed_runtime_inventory_refuses_before_an_eligible_row_is_reported(
     assert exit_code == 2
     assert captured.err.startswith("REFUSED ")
     assert captured.out == ""
+
+
+# =============================================================================
+# observation-row quarantine in the eligibility report (D36)
+#
+# `eligibility_report` and everything it prints are unchanged. The additive
+# `eligibility_report_with_quarantine` is the same report over the log with the
+# quarantined rows removed, plus their findings; `quarantine_closure_blockers`
+# answers whether closure is blocked, from capacity quarantine and from those
+# findings, and from nothing else. The new names are reached inside each test,
+# so their absence fails that test and not the import of this file.
+# =============================================================================
+
+
+def _new_routing_name(name):
+    found = getattr(routing, name, None)
+    assert found is not None, f"routing.{name} does not exist"
+    return found
+
+
+def _quarantine_log(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _quarantine_confirmed_row():
+    return {"configuration": _CONFIRMED_TOKENS, "task_class": "T", "outcome": "validated",
+            "qualification_basis": "field"}
+
+
+def test_routing_keeps_good_row_and_blocks_on_bad_qualification_row(tmp_path):
+    """One configuration with two validations, and a row naming an identity
+    field nothing reads for ANOTHER model, so it matches no route. The valid
+    configuration stays eligible — and closure is still blocked, because an
+    eligible row is not evidence that nothing was set aside."""
+    import inspect
+
+    from qualification import QualificationError
+
+    bad = dict(_quarantine_confirmed_row(), configuration=_confirmed_configuration(
+        model_observed="another-model"), identity={"bogus": "x"})
+    log = _quarantine_log(tmp_path / "observations.jsonl",
+                          [_quarantine_confirmed_row(), _quarantine_confirmed_row(), bad])
+    valid_only = _quarantine_log(tmp_path / "valid-only.jsonl",
+                                 [_quarantine_confirmed_row(), _quarantine_confirmed_row()])
+    identity = routing.eligibility_report(valid_only, task_class="T").rows[0].identity
+    keywords = dict(task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+                    authorised_pools=["vendor-a-membership"], environment={},
+                    runtime_states=[_runtime_for(identity, "AVAILABLE")])
+    expected = routing.eligibility_report(valid_only, **keywords)
+    assert [row.eligible for row in expected.rows] == [True]
+    # The default report refuses the mixed log exactly as 2.6.0 does.
+    with pytest.raises(QualificationError):
+        routing.eligibility_report(log, **keywords)
+
+    with_quarantine = _new_routing_name("eligibility_report_with_quarantine")
+    closure_blockers = _new_routing_name("quarantine_closure_blockers")
+
+    report, findings = with_quarantine(log, **keywords)
+    assert report == expected
+    assert [row.identity for row in report.rows] == [identity]
+    assert report.rows[0].eligible is True
+    assert findings == ("line 3: P2 identity names a field nothing reads",)
+    assert report.quarantined == (), "an observation finding was filed as capacity quarantine"
+    assert closure_blockers(report, findings) == (
+        "observation log: 1 row(s) quarantined; closure blocked",)
+
+    # The same parameters, in the same order, kinds, defaults and annotation text.
+    new = list(inspect.signature(with_quarantine).parameters.values())
+    old = list(inspect.signature(routing.eligibility_report).parameters.values())
+    assert [p.name for p in new] == [p.name for p in old]
+    for mine, theirs in zip(new, old):
+        assert mine.kind == theirs.kind, mine.name
+        assert mine.annotation == theirs.annotation, mine.name
+        assert mine.default is theirs.default or mine.default == theirs.default, mine.name
+    supplied = inspect.signature(with_quarantine).parameters["capacity_document"]
+    assert supplied.default is routing._CAPACITY_NOT_SUPPLIED
+    assert inspect.signature(with_quarantine).return_annotation == (
+        "'tuple[EligibilityReport, tuple[str, ...]]'")
+    assert "eligibility_report_with_quarantine" in routing.__all__
+
+
+def _bare_report(*, rows=(), quarantined=()):
+    return routing.EligibilityReport(task_class="T", purpose=ROUTINE,
+                                     require_distinct_vendor=False, subject=None,
+                                     rows=tuple(rows), quarantined=tuple(quarantined))
+
+
+def _bare_row(*, eligible):
+    return routing.EligibilityRow(
+        identity=tuple(IDENTITY.key("T")[:-1]), task_class="T", grade="confirmed",
+        observations=2, availability=AVAILABLE, vendor="vendor-a", gateway="gateway-a.example",
+        provider_id="vendor-a-plan", billing_pool_id="vendor-a-membership",
+        routability="ROUTABLE", pool=None, independence=(), disposition="DISPATCH",
+        eligible=eligible, reasons=())
+
+
+def test_quarantine_closure_blockers_ignores_eligible_rows():
+    """Four reports built directly, no I/O. The answer is sentences, capacity
+    first, from the two counts alone — whatever the rows say."""
+    import inspect
+
+    closure_blockers = _new_routing_name("quarantine_closure_blockers")
+    # The frozen signature and export (SB §3).
+    signature = inspect.signature(closure_blockers)
+    assert [(p.name, p.kind.name, p.annotation) for p in signature.parameters.values()] == [
+        ("report", "POSITIONAL_OR_KEYWORD", "EligibilityReport"),
+        ("observation_findings", "POSITIONAL_OR_KEYWORD", "'tuple[str, ...]'")]
+    assert signature.parameters["report"].default is inspect.Parameter.empty
+    assert signature.parameters["observation_findings"].default == ()
+    assert signature.return_annotation == "'tuple[str, ...]'"
+    assert "quarantine_closure_blockers" in routing.__all__
+    capacity_sentence = "capacity: 2 pool element(s) quarantined; closure blocked"
+    rows_sentence = "observation log: 3 row(s) quarantined; closure blocked"
+    findings = ("line 1: P1 configuration is not text",
+                "line 4: P2 identity names a field nothing reads",
+                "line 9: P7 outcome is not validated, contradicted or environmental_failure")
+    for rows in ((), (_bare_row(eligible=True),), (_bare_row(eligible=False),),
+                 (_bare_row(eligible=True), _bare_row(eligible=False))):
+        capacity_only = _bare_report(rows=rows, quarantined=("pool a", "pool b"))
+        neither = _bare_report(rows=rows)
+        assert closure_blockers(capacity_only, ()) == (capacity_sentence,)
+        assert closure_blockers(neither, findings) == (rows_sentence,)
+        assert closure_blockers(capacity_only, findings) == (capacity_sentence, rows_sentence)
+        assert closure_blockers(neither, ()) == ()
+        # The default report's call: no second argument, capacity alone.
+        assert closure_blockers(capacity_only) == (capacity_sentence,)
+        assert closure_blockers(neither) == ()
+    one = _bare_report(quarantined=("pool a",))
+    assert closure_blockers(one, findings[:1]) == (
+        "capacity: 1 pool element(s) quarantined; closure blocked",
+        "observation log: 1 row(s) quarantined; closure blocked")
+
+
+# --- the 2.6.0 answer differential (the baseline trees) -------------------------------
+#
+# Defined here rather than shared, because the shared fixture module is not this
+# file's to edit. Both trees are `git archive` of the manifest's
+# `baseline_revision`; the candidate takes this working tree's `tools/*.py`.
+# Both sides run with one hash seed, so a set-ordered message cannot differ by
+# process; the only text normalisation is each tree's own root -> `<ROOT>`.
+
+_PINNED_PACK = __import__("pathlib").Path(__file__).resolve().parents[2]
+
+
+def _baseline_revision() -> str:
+    import re
+
+    stated = str(json.loads((_PINNED_PACK / "PACK_MANIFEST.json").read_text(encoding="utf-8"))
+                 .get("baseline_revision") or "")
+    found = re.match(r"[0-9a-f]{40}", stated)
+    assert found, "PACK_MANIFEST.json baseline_revision does not begin with a full revision"
+    return found.group(0)
+
+
+def _quiet_env():
+    import os
+
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GIT_OPTIONAL_LOCKS="0",
+                PYTHONHASHSEED="0")
+
+
+@pytest.fixture(scope="module")
+def baseline_trees(tmp_path_factory):
+    import io
+    import shutil
+    import subprocess
+    import tarfile
+
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", _baseline_revision()], cwd=str(_PINNED_PACK),
+        capture_output=True, check=True, timeout=600, env=_quiet_env()).stdout
+    trees = {}
+    for side in ("baseline", "candidate"):
+        root = tmp_path_factory.mktemp(side)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(root, filter="data")
+        trees[side] = root
+    for source in sorted((_PINNED_PACK / "tools").glob("*.py")):
+        shutil.copyfile(source, trees["candidate"] / "tools" / source.name)
+    return trees
+
+
+def _run_on_both(trees, command, *, cwd):
+    """`command(tools)` -> argv, run on each tree as its own interpreter."""
+    import subprocess
+    import sys
+
+    answers = {}
+    for side, root in trees.items():
+        argv = command(root / "tools")
+        done = subprocess.run([sys.executable, "-B", *argv], cwd=str(cwd),
+                              capture_output=True, timeout=600, env=_quiet_env())
+        # A real CLI process is a tool file run directly; a `-c` script is not.
+        answers[side] = _answer_text(done, root, cli=argv[0] != "-c")
+    return answers
+
+
+def _frame_lines_normalised(text):
+    """The one further normalisation SB §11 allows, for a real CLI process
+    only: the line number of a traceback frame in a pack tool,
+    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
+    paths, quoted source lines, the exception line, stdout and the exit status
+    are compared as they are."""
+    import re
+
+    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+
+
+def _answer_text(done, root, *, cli=False):
+    """A process's answer, LOSSLESSLY: its bytes decoded with no newline
+    translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
+    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
+    stdout = done.stdout.decode("utf-8", "surrogateescape")
+    stderr = done.stderr.decode("utf-8", "surrogateescape")
+    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
+            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+    return _frame_lines_normalised(text) if cli else text
+
+
+def _assert_the_frame_line_normalisation_is_narrow():
+    """Its control: two tracebacks that differ only in a tool frame's line
+    number read the same; a different exception line, a different quoted
+    source line, or a line number outside a tool frame do not."""
+    def traceback(line, source="print(x[:48])", last="TypeError: 'int' object is not subscriptable",
+                  where='"<ROOT>/tools/qualification.py"'):
+        return (f"exit 1\n--- stdout\n--- stderr\nTraceback (most recent call last):\n"
+                f"  File {where}, line {line}, in _cli\n    {source}\n{last}\n")
+
+    assert _frame_lines_normalised(traceback(923)) == _frame_lines_normalised(traceback(930))
+    assert "line <LINE>, in _cli" in _frame_lines_normalised(traceback(923))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, last="ValueError: 'int' object is not subscriptable"))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, source="print(x[:49])"))
+    assert _frame_lines_normalised(traceback(5, where='"<ROOT>/other.py"')) != (
+        _frame_lines_normalised(traceback(6, where='"<ROOT>/other.py"')))
+    assert _frame_lines_normalised("line 923\n") == "line 923\n"
+
+
+def _difference(answers) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(
+        answers["baseline"].splitlines(keepends=True),
+        answers["candidate"].splitlines(keepends=True), "2.6.0", "candidate", n=1))[:3000]
+
+
+_ELIGIBILITY_LIBRARY = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import provider_manifest, provider_state, routing
+
+spec = json.loads(open(sys.argv[2], encoding="utf-8").read())
+manifest = provider_manifest.ProviderManifest.from_mapping(spec["manifest"])
+base = dict(task_class="T", manifests=[manifest], authorised_pools=["vendor-a-membership"],
+            environment={}, now=spec["now"])
+cases = {
+    "clean": dict(base),
+    "default": dict(task_class="T"),
+    "capacity quarantine": dict(base, capacity_document=spec["capacity"]),
+    "quarantined pools": dict(base, quarantined_pools={"vendor-a-membership": "unreadable"}),
+    "runtime states": dict(base, runtime_states=[provider_state.RuntimeState(
+        tuple(spec["identity"]), "AVAILABLE", 100.0, "adapter-x", "observed")]),
+}
+for name, keywords in cases.items():
+    for log in (spec["log"], spec["mixed"]):
+        print(f"=== {name} over {log}")
+        try:
+            report = routing.eligibility_report(log, **keywords)
+        except Exception as exc:
+            print({"raised": type(exc).__name__, "cause": str(exc)})
+            continue
+        print(json.dumps(report.as_dict(), indent=1))
+        print(report.render())
+"""
+
+
+def test_default_eligibility_payload_and_cli_are_unchanged_from_the_baseline(
+        tmp_path, baseline_trees):
+    """Every routing CLI mode, the default no-argument read of each tree's own
+    shipped log included, and the default report's `as_dict()` and `render()`
+    over clean, capacity-quarantine and runtime-state inputs: byte for byte
+    what 2.6.0 answers, after the one `<ROOT>` normalisation."""
+    _assert_the_frame_line_normalisation_is_narrow()
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    log = _confirmed_log(fixture)
+    mixed = _quarantine_log(fixture / "mixed.jsonl", [
+        _quarantine_confirmed_row(), dict(_quarantine_confirmed_row(), identity={"bogus": "x"})])
+    identity = routing.eligibility_report(log, task_class="T").rows[0].identity
+    (fixture / "discovery.json").write_text(json.dumps({
+        "schema": "runtime-pack-discovery-1", "producer": "worker-a@gateway-a.example",
+        "models": [{"identifier": "confirmed-model"}, {"identifier": "another-model"}]}),
+        encoding="utf-8")
+    _inventory(fixture, identity, observed_at=_PINNED_NOW - 30, state="AVAILABLE",
+               reason="observed").rename(fixture / "runtime-states.json")
+    manifest_path = _write_project_manifest(fixture)
+    _project_contract(fixture, _providers_block(provider_manifest.manifest_digest(manifest_path))
+                      + _cost_policy_block())
+    capacity_document = {"pools": [
+        {"pool_id": "vendor-a-membership", "remaining": 100, "unit": "req",
+         "observed_at": _pinned_iso(_PINNED_NOW - 60)},
+        {"pool_id": "pool-unreadable", "remaining": -1, "unit": "req",
+         "observed_at": _pinned_iso(_PINNED_NOW - 60)},
+    ]}
+    (fixture / "CAPACITY.json").write_text(json.dumps(capacity_document), encoding="utf-8")
+
+    now = str(_PINNED_NOW)
+    eligibility = ["--eligibility", "--observations", "observations.jsonl", "--task-class", "T",
+                   "--now", now]
+    modes = {
+        "RT-H": ["--help"],
+        "RT-X": ["--no-such-flag-9f"],
+        "RT-0": [],
+        "RT-1": ["observations.jsonl"],
+        "RT-2": ["observations.jsonl", "--json"],
+        "RT-3": ["observations.jsonl", "--task-class", "T"],
+        "RT-4": ["observations.jsonl", "--discovery", "discovery.json"],
+        "RT-5": ["observations.jsonl", "--runtime-states", "runtime-states.json", "--now", now],
+        "RT-6": eligibility,
+        "RT-7": eligibility + ["--json"],
+        "RT-8": eligibility + ["--manifest", "providers/vendor-a-plan.json",
+                               "--authorised-pool", "vendor-a-membership"],
+        "RT-9": eligibility + ["--capacity", "CAPACITY.json"],
+        "RT-10": eligibility + ["--project", "PROJECT.yaml"],
+        "RT-11": eligibility + ["--runtime-states", "runtime-states.json"],
+        "RT-12": eligibility + ["--purpose", CRITICAL, "--require-distinct-vendor",
+                                "--subject-producer", "X", "--subject-vendor", "V"],
+        "RT-13": eligibility + ["--environment-from-current-process"],
+        "RT-14": ["observations.jsonl", "--project", "PROJECT.yaml"],
+        "RT-15": ["--eligibility", "--observations", "observations.jsonl"],
+        "mixed log": ["mixed.jsonl"],
+        "mixed log, eligibility": ["--eligibility", "--observations", "mixed.jsonl",
+                                   "--task-class", "T", "--now", now],
+    }
+    for mode, argv in modes.items():
+        answers = _run_on_both(baseline_trees, lambda tools: [str(tools / "routing.py"), *argv],
+                               cwd=fixture)
+        assert answers["candidate"] == answers["baseline"], f"{mode}:\n{_difference(answers)}"
+        if mode == "RT-0":
+            assert "<ROOT>/policy/observations.jsonl" in answers["baseline"]
+
+    spec = fixture / "library.json"
+    spec.write_text(json.dumps({"manifest": _manifest_mapping(), "now": _PINNED_NOW,
+                                "capacity": capacity_document, "identity": list(identity),
+                                "log": str(log), "mixed": str(mixed)}), encoding="utf-8")
+    answers = _run_on_both(baseline_trees, lambda tools: [
+        "-c", _ELIGIBILITY_LIBRARY, str(tools), str(spec)], cwd=fixture)
+    assert answers["baseline"].startswith("exit 0\n"), answers["baseline"][-2000:]
+    assert '"quarantined": [' in answers["baseline"]
+    assert "runtime_state" in answers["baseline"]
+    assert answers["candidate"] == answers["baseline"], _difference(answers)
+
+
+_DATACLASS_SHAPES = r"""
+import dataclasses, json, sys
+sys.path.insert(0, sys.argv[1])
+import activity, backend_contract, capability_open, continuation, live_dashboard
+import projection, qualification, routing
+
+def stable(field):
+    if field.default is not dataclasses.MISSING:
+        value = field.default
+        plain = (type(None), bool, int, float, str)
+        if isinstance(value, plain) or (isinstance(value, tuple)
+                                        and all(isinstance(item, plain) for item in value)):
+            return repr(value)
+        return "object:" + f"{type(value).__module__}.{type(value).__qualname__}"
+    if field.default_factory is not dataclasses.MISSING:
+        factory = field.default_factory
+        return "factory:" + f"{factory.__module__}.{factory.__qualname__}"
+    return "MISSING"
+
+shapes = {}
+for module in (activity, backend_contract, capability_open, continuation, live_dashboard,
+               projection, qualification, routing):
+    for name, value in sorted(vars(module).items()):
+        if name.startswith("_") or not isinstance(value, type):
+            continue
+        if not dataclasses.is_dataclass(value) or value.__module__ != module.__name__:
+            continue
+        shapes[f"{module.__name__}.{name}"] = [
+            [field.name, field.type if isinstance(field.type, str) else repr(field.type),
+             stable(field)] for field in dataclasses.fields(value)]
+print(json.dumps(shapes, indent=1, sort_keys=True))
+"""
+
+
+def test_no_public_dataclass_changed_shape(tmp_path, baseline_trees):
+    """Every public dataclass the eight changed modules define — found by
+    asking each module on each tree, not from a hand list — has the field
+    names, the annotation text and the defaults it had in 2.6.0. A count is
+    carried in a return value, never in a new field."""
+    answers = _run_on_both(baseline_trees, lambda tools: [
+        "-c", _DATACLASS_SHAPES, str(tools)], cwd=tmp_path)
+    assert answers["baseline"].startswith("exit 0\n"), answers["baseline"][-2000:]
+    shapes = json.loads(answers["baseline"].split("--- stdout\n", 1)[1]
+                        .split("--- stderr\n")[0])
+    for name in ("routing.EligibilityReport", "continuation.LivenessReport",
+                 "projection.Projection", "projection.Panel", "projection.Cell",
+                 "activity.Event", "capability_open.ComponentResult",
+                 "backend_contract.TaskClassGrade", "live_dashboard.RegistryEntry"):
+        assert name in shapes, f"the sweep did not find {name}, so it reads less than it claims"
+    assert answers["candidate"] == answers["baseline"], _difference(answers)

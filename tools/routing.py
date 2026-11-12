@@ -100,6 +100,8 @@ __all__ = [
     "EligibilityRow",
     "EligibilityReport",
     "eligibility_report",
+    "eligibility_report_with_quarantine",
+    "quarantine_closure_blockers",
 ]
 
 
@@ -1465,7 +1467,6 @@ def _refuse_non_object_observation_lines(source: "str") -> None:
     the refusal names the line and says what it is; everything else about the
     log stays `qualification`'s to refuse, in the sentences it already has.
     """
-    import json as _json
     from pathlib import Path as _Path
 
     try:
@@ -1474,6 +1475,13 @@ def _refuse_non_object_observation_lines(source: "str") -> None:
         # An unreadable log gets `qualification`'s own refusal, which is a
         # sentence; this pre-read exists only for what it would misreport.
         return
+    _refuse_non_object_lines(text)
+
+
+def _refuse_non_object_lines(text: str) -> None:
+    """`_refuse_non_object_observation_lines` over a log's text already read."""
+    import json as _json
+
     # THE OWNING READER'S OWN LINE RULE, not a second one. This pre-read and
     # `qualification._read_rows` must agree about where a record ends, and
     # `str.splitlines` disagreed with both: it cut one physical line at a
@@ -1575,6 +1583,130 @@ def eligibility_report(
     nothing, ranks nothing by newness, and picks nothing** — the coordinator
     chooses among the rows this reports as eligible (S0-C5, O3).
     """
+    # Both looked up when the report reaches them, never earlier: what is
+    # called, and when a lookup could fail, stay exactly as they were.
+    return _eligibility_report(
+        observations_path,
+        lambda *args, **kwargs: _refuse_non_object_observation_lines(*args, **kwargs),
+        lambda *args, **kwargs: qualification.qualifications_from_observations(*args, **kwargs),
+        task_class=task_class, purpose=purpose, require_distinct_vendor=require_distinct_vendor,
+        subject=subject, manifests=manifests, capacity_pools=capacity_pools,
+        authorised_pools=authorised_pools, environment=environment, now=now,
+        quarantined_pools=quarantined_pools, capacity_document=capacity_document,
+        cost_policy=cost_policy, runtime_states=runtime_states)
+
+
+def eligibility_report_with_quarantine(
+    observations_path: "str",
+    *,
+    task_class: str,
+    purpose: str = ROUTINE,
+    require_distinct_vendor: bool = False,
+    subject: "Derivation | None" = None,
+    manifests: "Iterable[provider_manifest.ProviderManifest]" = (),
+    capacity_pools: "Iterable[capacity.Pool]" = (),
+    authorised_pools: "Iterable[str]" = (),
+    environment: "Mapping[str, str] | None" = None,
+    now: "float | None" = None,
+    quarantined_pools: "Mapping[str, str] | None" = None,
+    capacity_document: object = _CAPACITY_NOT_SUPPLIED,
+    cost_policy: "capacity.CostPolicy | None" = None,
+    runtime_states: "Mapping | Iterable[provider_state.RuntimeState] | None" = None,
+) -> "tuple[EligibilityReport, tuple[str, ...]]":
+    """`eligibility_report` over the observation rows that can be read, and one
+    finding per row that cannot.
+
+    The same parameters, the same meaning, the same report — computed over the
+    log with its quarantined rows (`backend_contract.observation_row_conditions`)
+    held out, and returned beside the findings that name them. The report's
+    own `quarantined` field still means capacity quarantine: an observation
+    row is not a pool, and the findings are kept apart so neither reading is
+    mistaken for the other. Closure is answered by `quarantine_closure_blockers`
+    from both, never from whether an eligible row exists: a quarantined row may
+    be the very evidence that would have refused one.
+
+    A log line that does not parse, or parses to something other than an
+    object, still refuses the whole report exactly as `eligibility_report`
+    refuses it.
+
+    The log is read ONCE, at the moment `eligibility_report` first reads it:
+    the line check, the partition and the grades all come from that one text,
+    so no row the partition did not see can be graded.
+    """
+    from pathlib import Path as _Path
+
+    found: list = []
+    reading: dict = {}
+
+    def pre_read(source):
+        try:
+            reading["text"] = _Path(source).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            # Raised where `eligibility_report` raises it: at the grades, in
+            # the reader's own words, which are this same read's.
+            reading["failure"] = exc
+            return
+        _refuse_non_object_lines(reading["text"])
+
+    def read_graded(source):
+        if "failure" in reading:
+            raise reading["failure"]
+        admitted, findings = qualification._partitioned(source, reading["text"])
+        found.extend(findings)
+        return qualification._graded_from(admitted, ())
+
+    report = _eligibility_report(
+        observations_path, pre_read, read_graded,
+        task_class=task_class, purpose=purpose, require_distinct_vendor=require_distinct_vendor,
+        subject=subject, manifests=manifests, capacity_pools=capacity_pools,
+        authorised_pools=authorised_pools, environment=environment, now=now,
+        quarantined_pools=quarantined_pools, capacity_document=capacity_document,
+        cost_policy=cost_policy, runtime_states=runtime_states)
+    return report, tuple(found)
+
+
+def quarantine_closure_blockers(
+    report: EligibilityReport, observation_findings: "tuple[str, ...]" = (),
+) -> "tuple[str, ...]":
+    """Why closure is blocked by quarantine, one sentence per kind; `()` when it is not.
+
+    Capacity elements the report could not read, then observation rows its
+    reader could not read. Closure is blocked exactly when this is not empty —
+    whatever the rows say: an eligible row beside a quarantined one is still a
+    reading with a part nobody could read. Pure; only the two counts are read.
+    """
+    blockers = []
+    capacity_count = len(report.quarantined)
+    if capacity_count:
+        blockers.append(
+            f"capacity: {capacity_count} pool element(s) quarantined; closure blocked")
+    row_count = len(observation_findings)
+    if row_count:
+        blockers.append(f"observation log: {row_count} row(s) quarantined; closure blocked")
+    return tuple(blockers)
+
+
+def _eligibility_report(
+    observations_path: "str",
+    pre_read,
+    read_graded,
+    *,
+    task_class: str,
+    purpose: str,
+    require_distinct_vendor: bool,
+    subject: "Derivation | None",
+    manifests: "Iterable[provider_manifest.ProviderManifest]",
+    capacity_pools: "Iterable[capacity.Pool]",
+    authorised_pools: "Iterable[str]",
+    environment: "Mapping[str, str] | None",
+    now: "float | None",
+    quarantined_pools: "Mapping[str, str] | None",
+    capacity_document: object,
+    cost_policy: "capacity.CostPolicy | None",
+    runtime_states: "Mapping | Iterable[provider_state.RuntimeState] | None",
+) -> EligibilityReport:
+    """The report both public readers return. `pre_read` checks the log's lines before
+    anything else is read; `read_graded` returns its grades."""
     if purpose not in PURPOSES:
         raise RoutingError(
             f"purpose {purpose!r} is not one of {', '.join(PURPOSES)}; a report labelled with a "
@@ -1594,7 +1726,7 @@ def eligibility_report(
             "this report cannot read is not a policy, and billing would then be judged against "
             "nothing"
         )
-    _refuse_non_object_observation_lines(observations_path)
+    pre_read(observations_path)
     # EXACT REPEATED MANIFESTS ARE ONE DECLARATION here too, not only in the
     # matcher: the echoes that name which OTHER manifests declare a client
     # count declarations, so a repeated one must be named once, not twice —
@@ -1675,7 +1807,7 @@ def eligibility_report(
         # about are therefore REPLACED here, in one place, by the policy's own.
         authorised_pools = tuple(cost_policy.authorised_pools)
     pools = tuple(pools)
-    graded = qualification.qualifications_from_observations(observations_path)
+    graded = read_graded(observations_path)
     if runtime_states is not None:
         runtime_states = (dict(runtime_states) if isinstance(runtime_states, Mapping)
                           else tuple(runtime_states))

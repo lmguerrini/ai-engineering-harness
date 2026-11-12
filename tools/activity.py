@@ -34,10 +34,12 @@ history.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+import backend_contract
 import qualification
 
 __all__ = ["Day", "Event", "RepositoryActivity", "Remote", "repository_activity",
@@ -409,6 +411,45 @@ EVIDENCED = {
 }
 
 
+#: The six fields a qualification observation is read by. A row of an
+#: `observations.jsonl` that carries none of them is an activity record — a time
+#: and a subject — not a qualification observation, and the quarantine that
+#: governs qualification evidence does not reach it here: it is shown as the
+#: ordinary event it always was. A row carrying any one of them is evidence,
+#: and is quarantined here exactly where every qualification reader
+#: quarantines it.
+_QUALIFICATION_FIELDS = ("configuration", "identity", "task_class", "pool_id",
+                         "qualification_basis", "outcome")
+
+_WAIT_ENTRY = re.compile(r"wait entry (\d+)")
+
+
+def _quarantined_observation_lines(text: str) -> dict:
+    """`{physical line: condition}` for the rows of one log activity must not date.
+
+    The partition is `backend_contract`'s, over every parsed object row of the
+    log whatever `limit` later says — the same input the qualification readers
+    partition, so a row gets one verdict everywhere. Lines that do not parse,
+    or parse to something other than an object, are not rows and are left to
+    the loop that reads them; nothing here raises on them.
+    """
+    rows = []
+    for number, line in qualification._physical_lines(text):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append((number, row))
+    conditions = backend_contract.observation_row_conditions(rows)
+    carried = {number for number, row in rows
+               if any(name in row for name in _QUALIFICATION_FIELDS)}
+    return {number: condition for number, condition in conditions.items()
+            if number in carried}
+
+
 def pack_events(project_root, *, name: str = "", limit: int = 4000) -> list:
     """Rebuild what durable artifacts can actually date.
 
@@ -421,12 +462,16 @@ def pack_events(project_root, *, name: str = "", limit: int = 4000) -> list:
     events: list = []
 
     record = None
+    quarantined_waits: tuple = ()
     try:
         import continuation
 
         record_path = root / "CONTINUATION.json"
         if record_path.is_file():
-            record = continuation.load(record_path)
+            # Read with its unreadable waits held out and named, so the waits
+            # that can be read keep their events and each one that cannot
+            # gets its own.
+            record, quarantined_waits = continuation.load_with_quarantine(record_path)
     except Exception as exc:
         events.append(Event(when="", kind="unreadable", subject="continuation record",
                             detail=f"{type(exc).__name__}: {exc}"[:160], project=project,
@@ -481,6 +526,16 @@ def pack_events(project_root, *, name: str = "", limit: int = 4000) -> list:
                         project=project, capability=capability,
                         source=f"file modification time: {artifact.name}",
                         tone="good" if complete else "plain"))
+        for finding in quarantined_waits:
+            # Undated: nothing on disk carries the time of a wait nobody can
+            # read. The source names the entry by its place in the list.
+            position = _WAIT_ENTRY.match(finding)
+            events.append(Event(
+                when="", kind="unreadable", subject="continuation wait",
+                detail=finding[:160], project=project,
+                source=f"{root / 'CONTINUATION.json'} wait entry "
+                       f"{position.group(1) if position else '?'}",
+                tone="unknown"))
 
     for evidence in sorted(root.glob("capabilities/*/evidence/*")):
         if not evidence.is_file() or len(events) >= limit:
@@ -493,7 +548,9 @@ def pack_events(project_root, *, name: str = "", limit: int = 4000) -> list:
 
     for log in sorted(root.glob("**/observations.jsonl")):
         try:
-            for number, line in qualification._physical_lines(log.read_text(encoding="utf-8")):
+            text = log.read_text(encoding="utf-8")
+            quarantined = _quarantined_observation_lines(text)
+            for number, line in qualification._physical_lines(text):
                 if not line.strip() or len(events) >= limit:
                     continue
                 try:
@@ -503,6 +560,11 @@ def pack_events(project_root, *, name: str = "", limit: int = 4000) -> list:
                                         subject=f"{log.name}:{number}",
                                         detail="the row is not JSON", project=project,
                                         source=str(log), tone="unknown"))
+                    continue
+                if number in quarantined:
+                    # A QUARANTINED ROW DATES NOTHING: its time is a value of
+                    # a row nobody could read, and an event dated by it would
+                    # be a figure it contributed to (D36). It is counted below.
                     continue
                 when = str(row.get("recorded_at") or row.get("at") or "")
                 if not when:
@@ -516,6 +578,16 @@ def pack_events(project_root, *, name: str = "", limit: int = 4000) -> list:
                     subject=str(row.get("task_class") or row.get("subject") or log.name),
                     detail=str(row.get("configuration") or row.get("outcome") or "")[:140],
                     project=project, source=f"{log.name}:{number}"))
+            if quarantined:
+                # Whatever `limit` says: a count that could be cut off is a
+                # count that could read as zero. The count leads, so the cut to
+                # the detail's bound can never remove it.
+                events.append(Event(
+                    when="", kind="unreadable", subject=log.name,
+                    detail=(f"{len(quarantined)} row(s) quarantined; closure blocked: "
+                            + ", ".join(f"line {number} ({condition})"
+                                        for number, condition in quarantined.items()))[:160],
+                    project=project, source=str(log), tone="unknown"))
         except OSError as exc:
             events.append(Event(when="", kind="unreadable", subject=log.name,
                                 detail=str(exc)[:120], project=project, source=str(log),

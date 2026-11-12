@@ -944,3 +944,236 @@ def test_a_project_cannot_adopt_a_target_that_is_not_itself_qualified(tmp_path):
         assert not any("IN_PROGRESS" in f for f in live_report.findings), live_report.findings
     else:
         assert live_report.findings, "an unqualified live pack must be refused too"
+
+
+# --- observation rows set aside, at the open (D36) -------------------------------------
+#
+# A declared observation log with rows the partition sets aside is UNVERIFIABLE
+# and blocks the open: the count leads the findings and names the log, the
+# first eight findings follow, and the notes count the admitted rows only. A
+# log with nothing set aside answers exactly as 2.6.0 did.
+
+COMPAT_COMPLETE = (
+    "surface=a-surface family=a-family agent=a-client model=a-model model_observed=a-model "
+    "identity_method=execution_surface_turn_record auth=subscription effort_observed=high "
+    "isolation=read-only network=none build=1.2.3"
+)
+
+
+def _compat_row(**changes):
+    row = {"configuration": COMPAT_COMPLETE, "task_class": "T", "outcome": "validated"}
+    row.update(changes)
+    return row
+
+
+def _routing_contract(where, release, context_tree, rows):
+    where.mkdir(parents=True, exist_ok=True)
+    contract = _contract(where, "full_pin_qualified_no_context", release, context_tree)
+    contract.write_text(contract.read_text(encoding="utf-8")
+                        + "\nrouting:\n  observations: observations.jsonl\n", encoding="utf-8")
+    (where / "observations.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return contract
+
+
+def test_capability_open_quarantine_is_unverifiable(tmp_path, release, context_tree, capsys):
+    from pathlib import Path
+
+    p1 = _compat_row(configuration=5)
+    cases = {
+        "valid and P1": ([_compat_row(), p1, _compat_row()], (
+            "line 2: P1 configuration is not text",), (
+            "2 observation(s); 2 carry a complete configuration identity",
+            "1 per-configuration qualification(s); 1 family prior(s), which are advisory and "
+            "rank nothing")),
+        "P2 only": ([_compat_row(identity={"bogus": "x"})], (
+            "line 1: P2 identity names a field nothing reads",), (
+            "0 observation(s); 0 carry a complete configuration identity",
+            "0 per-configuration qualification(s); 0 family prior(s), which are advisory and "
+            "rank nothing")),
+        "ten P1 rows": ([_compat_row()] + [p1] * 10, tuple(
+            f"line {n}: P1 configuration is not text" for n in range(2, 10)) + ("2 more",), (
+            "1 observation(s); 1 carry a complete configuration identity",
+            "1 per-configuration qualification(s); 1 family prior(s), which are advisory and "
+            "rank nothing")),
+    }
+    for index, (name, (rows, listed, notes)) in enumerate(cases.items()):
+        contract = _routing_contract(tmp_path / f"case-{index}", release, context_tree, rows)
+        log = Path(contract).resolve().parent / "observations.jsonl"
+        quarantined = len(rows) - int(notes[0].split()[0])
+        report = capability_open.open_capability(contract)
+        component = report.component("routing")
+        assert component.state == capability_open.UNVERIFIABLE, name
+        assert component.blocking is True and component.required is True, name
+        assert report.ready is False, name
+        assert component.findings == (
+            f"{quarantined} observation row(s) quarantined from {log}; closure blocked",
+        ) + listed, name
+        assert component.notes == notes, name
+        assert capability_open._cli([str(contract)]) == 1, name
+        capsys.readouterr()
+
+
+# --- the 2.6.0 answer differential (the baseline trees) -------------------------------
+#
+# Defined here rather than shared, because the shared fixture module is not this
+# file's to edit. Both trees are `git archive` of the manifest's
+# `baseline_revision`; the candidate takes this working tree's `tools/*.py`.
+# Both sides run with one hash seed; the only text normalisation is each tree's
+# own root -> `<ROOT>`.
+
+def _compat_pack():
+    from pathlib import Path
+
+    return Path(__file__).resolve().parents[2]
+
+
+def _baseline_revision() -> str:
+    import re
+
+    stated = str(json.loads((_compat_pack() / "PACK_MANIFEST.json").read_text(encoding="utf-8"))
+                 .get("baseline_revision") or "")
+    found = re.match(r"[0-9a-f]{40}", stated)
+    assert found, "PACK_MANIFEST.json baseline_revision does not begin with a full revision"
+    return found.group(0)
+
+
+def _quiet_env():
+    import os
+
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GIT_OPTIONAL_LOCKS="0",
+                PYTHONHASHSEED="0")
+
+
+@pytest.fixture(scope="module")
+def baseline_trees(tmp_path_factory):
+    import io
+    import shutil
+    import tarfile
+
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", _baseline_revision()], cwd=str(_compat_pack()),
+        capture_output=True, check=True, timeout=600, env=_quiet_env()).stdout
+    trees = {}
+    for side in ("baseline", "candidate"):
+        root = tmp_path_factory.mktemp(side)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(root, filter="data")
+        trees[side] = root
+    for source in sorted((_compat_pack() / "tools").glob("*.py")):
+        shutil.copyfile(source, trees["candidate"] / "tools" / source.name)
+    return trees
+
+
+def _frame_lines_normalised(text):
+    """The one further normalisation SB §11 allows, for a real CLI process
+    only: the line number of a traceback frame in a pack tool,
+    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
+    paths, quoted source lines, the exception line, stdout and the exit status
+    are compared as they are."""
+    import re
+
+    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+
+
+def _answer_text(done, root, *, cli=False):
+    """A process's answer, LOSSLESSLY: its bytes decoded with no newline
+    translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
+    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
+    stdout = done.stdout.decode("utf-8", "surrogateescape")
+    stderr = done.stderr.decode("utf-8", "surrogateescape")
+    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
+            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+    return _frame_lines_normalised(text) if cli else text
+
+
+def _assert_the_frame_line_normalisation_is_narrow():
+    """Its control: two tracebacks that differ only in a tool frame's line
+    number read the same; a different exception line, a different quoted
+    source line, or a line number outside a tool frame do not."""
+    def traceback(line, source="print(x[:48])", last="TypeError: 'int' object is not subscriptable",
+                  where='"<ROOT>/tools/qualification.py"'):
+        return (f"exit 1\n--- stdout\n--- stderr\nTraceback (most recent call last):\n"
+                f"  File {where}, line {line}, in _cli\n    {source}\n{last}\n")
+
+    assert _frame_lines_normalised(traceback(923)) == _frame_lines_normalised(traceback(930))
+    assert "line <LINE>, in _cli" in _frame_lines_normalised(traceback(923))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, last="ValueError: 'int' object is not subscriptable"))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, source="print(x[:49])"))
+    assert _frame_lines_normalised(traceback(5, where='"<ROOT>/other.py"')) != (
+        _frame_lines_normalised(traceback(6, where='"<ROOT>/other.py"')))
+    assert _frame_lines_normalised("line 923\n") == "line 923\n"
+
+
+def _difference(answers) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(
+        answers["baseline"].splitlines(keepends=True),
+        answers["candidate"].splitlines(keepends=True), "2.6.0", "candidate", n=1))[:3000]
+
+
+def test_capability_open_answers_as_the_baseline_where_it_accepted(
+        tmp_path, release, context_tree, baseline_trees):
+    """Clean logs, the odd-looking rows both legacy views accept, and records
+    with falsy `waits` beside them: the report and the CLI, text and JSON, are
+    2.6.0's byte for byte after the one `<ROOT>` normalisation."""
+    import sys
+
+    import backend_contract
+    import qualification
+
+    _assert_the_frame_line_normalisation_is_narrow()
+    logs = {
+        "clean": [_compat_row(), _compat_row(), _compat_row(outcome="contradicted",
+                                                             task_class="U")],
+        "both accept": [_compat_row(identity="x"), _compat_row(identity={"effort": ["x"]}),
+                        _compat_row(task_class=5), _compat_row(task_class=None),
+                        _compat_row(task_class=True), _compat_row(task_class=""),
+                        {"task_class": "T", "outcome": "validated"},
+                        _compat_row(pool_id=[]), _compat_row(pool_id={}), _compat_row(pool_id=0)],
+        "a number pool": [_compat_row(pool_id=5)],
+        "two non-text pools": [_compat_row(pool_id=5), _compat_row(pool_id=True)],
+        "pools in two classes": [_compat_row(pool_id=5), _compat_row(pool_id="p", task_class="U")],
+        "empty": [],
+    }
+    falsy_waits = [None, {}, None, "", 0, [], False, 0.0]
+    home = tmp_path / "home"
+    home.mkdir()
+    for index, (name, rows) in enumerate(logs.items()):
+        where = tmp_path / f"project-{index}"
+        contract = _routing_contract(where, release, context_tree, rows)
+        # A log 2.6.0 reads in both views, so nothing here is set aside.
+        qualification.qualifications_from_observations(where / "observations.jsonl")
+        backend_contract.grades_from_observations(where / "observations.jsonl")
+        record = {"capability": "C1-first"}
+        if index:
+            record["waits"] = falsy_waits[index]
+        (where / "CONTINUATION.json").write_text(json.dumps(record), encoding="utf-8")
+        (where / "design.md").write_text("# design\n\nfrozen before anything mutated\n",
+                                         encoding="utf-8")
+        (where / "release-index.json").write_text(json.dumps({"releases": [
+            {"version": release["version"], "root_path": release["root"], "sha": release["sha"],
+             "digest": release["digest"], "state": "QUALIFIED_AND_FROZEN"}]}), encoding="utf-8")
+        opened = [str(contract), "--home", str(home)]
+        modes = {"CO-1": opened, "CO-2": opened + ["--json"]}
+        if name in ("clean", "both accept"):
+            modes.update({
+                "CO-3": [".", "--home", str(home)],
+                "CO-4": opened + ["--capability", "C1-first", "--change-class", "ROUTINE",
+                                  "--design", "design.md", "--mutation-begins-at",
+                                  release["sha"]],
+                "CO-5": opened + ["--release-index", "release-index.json"],
+            })
+        for mode, argv in modes.items():
+            answers = {}
+            for side, root in baseline_trees.items():
+                done = subprocess.run(
+                    [sys.executable, "-B", str(root / "tools" / "capability_open.py"), *argv],
+                    cwd=str(where), capture_output=True, timeout=600, env=_quiet_env())
+                answers[side] = _answer_text(done, root, cli=True)
+            assert "routing" in answers["baseline"], (name, mode)
+            assert answers["candidate"] == answers["baseline"], f"{name} {mode}:\n" + (
+                _difference(answers))

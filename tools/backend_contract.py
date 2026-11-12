@@ -53,6 +53,8 @@ __all__ = [
     "grades_from_observations",
     "ROLE_OBSERVATION_CLASSES",
     "role_grade",
+    "observation_row_conditions",
+    "grades_with_quarantine",
 ]
 
 #: Not a sentinel to be replaced later. A field that is `UNKNOWN` has been
@@ -374,6 +376,138 @@ def _physical_lines(text: str):
         yield number, line
 
 
+#: The identity fields an observation's structured `identity:` mapping may
+#: state, stated here rather than imported so that this module does not depend
+#: on `qualification` — the dependency would run the wrong way, since
+#: `qualification` imports this module. `test_backend_contract` compares the two
+#: lists, so they cannot drift apart in silence.
+_KNOWN_IDENTITY_FIELDS = (
+    "surface", "family", "client", "model_observed", "effort", "isolation",
+    "network", "authentication_class", "identity_method", "build", "model_requested",
+)
+
+#: The fixed reason each quarantine condition is reported with. A finding names
+#: the physical line and the condition, never a value the row carries: a row
+#: this module refused is not content it hands back.
+_ROW_CONDITION_REASONS = {
+    "P1": "configuration is not text",
+    "P2": "identity names a field nothing reads",
+    "P3": "task_class is a list or an object",
+    "P4": "pool_id is a non-empty list or object",
+    "P5": "pool_id is not text beside a text pool_id of the same family and task class",
+    "P6": "qualification_basis is not field, synthetic or null",
+    "P7": "outcome is not validated, contradicted or environmental_failure",
+}
+
+#: The longest a quarantine finding is allowed to be.
+_FINDING_LIMIT = 200
+
+
+def _single_row_condition(row: dict) -> str | None:
+    """The first single-row quarantine condition a row meets, or `None`.
+
+    Each condition is a value one of the two readers of this log cannot read —
+    the per-configuration reader in `qualification` or the family reader
+    below — written as a test of the value, never as a trial run of a reader,
+    so that both readers and every consumer get one verdict for one row. A row
+    both readers accept meets none of them: an odd but readable value stays
+    evidence, graded exactly as before.
+    """
+    if "configuration" in row and not isinstance(row["configuration"], str):
+        return "P1"
+    identity = row.get("identity")
+    if isinstance(identity, dict) and any(
+            name not in _KNOWN_IDENTITY_FIELDS for name in identity):
+        return "P2"
+    if "task_class" in row and isinstance(row["task_class"], (list, dict)):
+        return "P3"
+    pool = row.get("pool_id")
+    if pool and isinstance(pool, (list, dict)):
+        return "P4"
+    if "qualification_basis" in row:
+        basis = row["qualification_basis"]
+        if basis is not None and basis not in ("field", "synthetic"):
+            return "P6"
+    if row.get("outcome") not in ("validated", "contradicted", "environmental_failure"):
+        return "P7"
+    return None
+
+
+def observation_row_conditions(rows: "Iterable[tuple[int, dict]]") -> "dict[int, str]":
+    """Which rows of one observation log are quarantined, and under which condition.
+
+    The ONE implementation of the row partition. Every reader that admits
+    rows one by one, and every consumer that shows what such a reader admitted,
+    takes its verdicts from here, so a row is quarantined everywhere or
+    nowhere.
+
+    `rows` are `(physical line, parsed object)` pairs of one log. The answer
+    maps the physical line of every quarantined row to its condition id, in
+    line order; a valid row has no entry. Pure: it reads nothing and writes
+    nothing.
+
+    The single-row conditions are tested first, on every row. The pool
+    condition `P5` compares rows with each other and is tested afterwards,
+    over the rows no single-row condition took: a row already quarantined for
+    something else must not decide whether another row's pool is readable. It
+    groups rows exactly as the family reader does — by the family the
+    configuration names and the task class as written, `UNKNOWN` when absent —
+    and compares each row's effective pool, `pool_id or UNKNOWN`, as that
+    reader sorts it. Neither is normalised: the lowercase word `unknown` is
+    text like any other.
+    """
+    conditions: dict[int, str] = {}
+    remaining: list[tuple[int, dict]] = []
+    for number, row in rows:
+        if not isinstance(row, dict):
+            raise BackendContractError(
+                f"line {number} is a {type(row).__name__}, not an object")
+        condition = _single_row_condition(row)
+        if condition is None:
+            remaining.append((number, row))
+        else:
+            conditions[number] = condition
+
+    groups: dict[tuple, list[tuple[int, object]]] = {}
+    for number, row in remaining:
+        key = (parse_configuration(row.get("configuration", "")).family,
+               row.get("task_class", UNKNOWN))
+        groups.setdefault(key, []).append((number, row.get("pool_id") or UNKNOWN))
+    for members in groups.values():
+        if (any(isinstance(pool, str) for _, pool in members)
+                and any(not isinstance(pool, str) for _, pool in members)):
+            for number, pool in members:
+                if not isinstance(pool, str):
+                    conditions[number] = "P5"
+    return dict(sorted(conditions.items()))
+
+
+def _row_findings(conditions: "dict[int, str]") -> tuple[str, ...]:
+    """One finding per quarantined row, in line order, in the fixed wording."""
+    return tuple(
+        f"line {number}: {condition} {_ROW_CONDITION_REASONS[condition]}"[:_FINDING_LIMIT]
+        for number, condition in sorted(conditions.items())
+    )
+
+
+def _parsed_lines(text: str) -> list[tuple[int, bool, object]]:
+    """Every non-blank physical line of the log's text as `(number, parsed, value)`.
+
+    `parsed` is false for a line that does not parse, and `value` is then
+    `None`. The caller decides what such a line means; this helper never raises
+    on content.
+    """
+    parsed = []
+    for number, line in _physical_lines(text):
+        if not line.strip():
+            continue
+        try:
+            parsed.append((number, True, json.loads(line)))
+        except ValueError:
+            parsed.append((number, False, None))
+    return parsed
+
+
 def grades_from_observations(source: str | Path) -> dict[tuple[str, str], TaskClassGrade]:
     """Derive per-(family, task class) grades from the observation log.
 
@@ -394,9 +528,21 @@ def grades_from_observations(source: str | Path) -> dict[tuple[str, str], TaskCl
     boolean — is refused in this module's own error, naming the physical line
     and the type and nothing of the payload.
     """
-    counts: dict[tuple[str, str], dict[str, int]] = {}
-    pools: dict[tuple[str, str], set[str]] = {}
-    for number, line in _physical_lines(Path(source).read_text(encoding="utf-8")):
+    return _family_grades(_family_rows(source))
+
+
+def _family_rows(source: str | Path, text: "str | None" = None):
+    """The log's rows, parsed one physical line at a time, refused as they come.
+
+    A generator on purpose: the family derivation reads a row's fields as soon
+    as the row is parsed, so a defect in an early row is reported before a
+    later line that does not parse, and that order is part of its answer.
+    `text`, when given, is the log already read once by the caller; the file is
+    then not read again.
+    """
+    if text is None:
+        text = Path(source).read_text(encoding="utf-8")
+    for number, line in _physical_lines(text):
         if not line.strip():
             continue
         try:
@@ -423,6 +569,14 @@ def grades_from_observations(source: str | Path) -> dict[tuple[str, str], TaskCl
         if not isinstance(row, dict):
             raise BackendContractError(
                 f"{source} line {number} is a {type(row).__name__}, not an object")
+        yield row
+
+
+def _family_grades(rows) -> dict[tuple[str, str], TaskClassGrade]:
+    """The family grade rule, over rows already read. Stated once, used by both readers."""
+    counts: dict[tuple[str, str], dict[str, int]] = {}
+    pools: dict[tuple[str, str], set[str]] = {}
+    for row in rows:
         identity = parse_configuration(row.get("configuration", ""))
         key = (identity.family, row.get("task_class", UNKNOWN))
         bucket = counts.setdefault(
@@ -491,6 +645,61 @@ def grades_from_observations(source: str | Path) -> dict[tuple[str, str], TaskCl
             pools=tuple(sorted(pools.get((family, task_class), {UNKNOWN}))),
         )
     return graded
+
+
+def _admitted_rows(text: str, refuse):
+    """The parsed rows of one reading of a log, split into admitted rows and findings.
+
+    Returns `(admitted, findings)`, `admitted` the `(physical line, row)` pairs
+    no quarantine condition holds for, in file order. A line that does not
+    parse, or parses to something other than an object, is not a row and is
+    not quarantined: it still refuses the whole document, and `refuse()` is
+    called to raise exactly what the legacy reader of the caller's view raises
+    on the same file — the refusal a caller saw before stays the refusal it
+    sees now. `text` is the ONE reading of the log every figure of the caller
+    comes from: nothing here reads the file, so a row the partition did not
+    see can never reach a grade.
+    """
+    parsed = _parsed_lines(text)
+    if any(not ok or not isinstance(value, dict) for _, ok, value in parsed):
+        refuse()
+    rows = [(number, value) for number, _, value in parsed]
+    conditions = observation_row_conditions(rows)
+    admitted = [(number, row) for number, row in rows if number not in conditions]
+    return admitted, _row_findings(conditions)
+
+
+def grades_with_quarantine(
+    source: str | Path,
+) -> "tuple[dict[tuple[str, str], TaskClassGrade], tuple[str, ...]]":
+    """Family grades over the rows that can be read, and one finding per row that cannot.
+
+    The additive reader beside `grades_from_observations`, which is unchanged
+    and still refuses a log with any unreadable row. Here a row meeting a
+    quarantine condition (`observation_row_conditions`) is held out of every
+    count and named in a finding, and the grades are exactly what
+    `grades_from_observations` answers for the same log with those rows
+    deleted. A quarantined row is never evidence: it contributes to no figure.
+
+    A line that does not parse, or a parsed non-object, still refuses the whole
+    document with exactly the legacy reader's exception — which, because that
+    reader refuses rows as it reads them, may be an earlier row's error.
+    """
+    # ONE READING. The partition, the grades and any refusal all come from this
+    # one text: a second read could see a row the partition never saw, and that
+    # row would then be counted with no finding beside it.
+    text = Path(source).read_text(encoding="utf-8")
+
+    def refuse():
+        # The legacy rule over the same text, so the legacy reader's own
+        # exception — possibly an earlier row's — is the one raised.
+        _family_grades(_family_rows(source, text))
+        # Unreachable while that rule refuses every such line; stated so that
+        # a change there cannot turn a refusal into an answer here.
+        raise BackendContractError(f"{source} is not readable as an observation log")
+
+    admitted, findings = _admitted_rows(text, refuse)
+    return _family_grades(row for _, row in admitted), findings
 
 
 #: Which observed (family, task class) pairs stand behind each **role** in

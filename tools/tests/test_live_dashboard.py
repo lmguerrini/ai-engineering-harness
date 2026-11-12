@@ -3386,3 +3386,295 @@ def test_a_changed_refusal_cause_reaches_the_warning_not_the_cache(
     assert not any("metadata could not be read" in w for w in project["warnings"])
     assert recovered["revision"] != refused_eio["revision"]
     assert _tree_digest(waiting) == digest_before
+
+
+# --- quarantined waits on the dashboard (D36) ------------------------------------------
+#
+# A record whose only defect is malformed `waits` entries is read: its admitted
+# part fills the row, the state is RECOVERY_REQUIRED with the count leading the
+# reason, the running-worker count is null rather than a number, and one
+# reserved line naming the count is kept at the end of the bounded warnings
+# however crowded they are. The snapshot's key set does not change.
+
+PROJECT_KEYS = {
+    "id", "name", "tier", "state", "state_reason", "capability", "next_action",
+    "source_updated_at", "freshness", "age_seconds", "progress", "eta",
+    "elapsed_seconds", "work", "workers", "blockers", "tasks", "events",
+    "verification", "resources", "warnings",
+}
+QUARANTINE_GOOD = {"job_id": "human", "kind": "human", "expects": "a decision",
+                   "declared_at": _iso(T0 - 120)}
+
+
+def _bad_wait(n):
+    return {"job_id": f"x{n}", "kind": "bogus-kind", "expects": "e"}
+
+
+def _wait_finding(position, n):
+    return f"wait entry {position} (job_id x{n}): IntegrityError: no such wait kind"
+
+
+def _raw_record(root: Path, **fields) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    document = {"capability": "demo capability", "updated_at": _iso(T0 - 60)}
+    document.update(fields)
+    (root / "CONTINUATION.json").write_text(json.dumps(document), encoding="utf-8")
+    return root
+
+
+def _entries(n):
+    return f"{n} wait {'entry' if n == 1 else 'entries'}"
+
+
+def test_live_dashboard_quarantine_is_visible_and_blocks(tmp_path):
+    root = _raw_record(tmp_path / "iw", actionable=["do the thing"],
+                       waits=[QUARANTINE_GOOD, _bad_wait(0)])
+    with pytest.raises(continuation.IntegrityError):
+        continuation.load(root / "CONTINUATION.json")
+    registry = _write_registry(tmp_path / "r.json", [{"name": "iw", "root": str(root)}])
+
+    project = _snap(registry)["projects"][0]
+    assert set(project) == PROJECT_KEYS, "the snapshot's closed key set changed"
+    assert project["state"] == "RECOVERY_REQUIRED"
+    assert project["state_reason"].startswith(
+        "1 wait entry quarantined; closure blocked. Of the admitted part alone: ")
+    assert project["capability"] == "demo capability"
+    assert project["next_action"] == "do the thing"
+    assert project["work"] == {"active": None, "queued": 1, "blocked": 0, "completed": 0}
+    warnings = project["warnings"]
+    assert _wait_finding(2, 0) in warnings
+    assert ("the number of running workers is not established (1 wait entry quarantined); "
+            "an unreadable observation is not proof of zero") in warnings
+    assert warnings[-1] == "CONTINUATION.json: 1 wait entry quarantined; closure blocked"
+
+    # Twenty malformed entries: eight listed, the rest counted, the bound kept.
+    crowded = _raw_record(tmp_path / "twenty", waits=[_bad_wait(n) for n in range(20)])
+    registry = _write_registry(tmp_path / "r20.json", [{"root": str(crowded)}])
+    project = _snap(registry)["projects"][0]
+    warnings = project["warnings"]
+    assert len(warnings) <= 16
+    assert [w for w in warnings if w.startswith("wait entry ")] == [
+        _wait_finding(n + 1, n) for n in range(8)]
+    assert "12 more wait entries were quarantined and are not listed" in warnings
+    assert warnings[-1] == "CONTINUATION.json: 20 wait entries quarantined; closure blocked"
+    assert project["state_reason"].startswith("20 wait entries quarantined; closure blocked.")
+    assert project["work"]["active"] is None
+    assert all(isinstance(project["work"][k], int) for k in ("queued", "blocked", "completed"))
+
+    # What cannot be parsed at all is still UNKNOWN.
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "CONTINUATION.json").write_text("{not json", encoding="utf-8")
+    registry_broken = _write_registry(tmp_path / "rb.json", [{"root": str(broken)}])
+    assert _snap(registry_broken)["projects"][0]["state"] == "UNKNOWN"
+
+    # The command line still exits 0 after a snapshot.
+    done = subprocess.run(
+        [sys.executable, "-B", "tools/live_dashboard.py", "--once", "--registry",
+         str(_write_registry(tmp_path / "r-once.json", [{"root": str(root)}]))],
+        capture_output=True, text=True, cwd=str(REPO), timeout=120,
+        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["projects"][0]["state"] == "RECOVERY_REQUIRED"
+
+
+def test_dashboard_observer_ticks_keep_the_quarantine_state(tmp_path):
+    """The cached path: the second tick re-derives from the record the first
+    one parsed, with no file change between them, and still says recovery."""
+    root = _raw_record(tmp_path / "iw", actionable=["do the thing"],
+                       waits=[QUARANTINE_GOOD, _bad_wait(0)])
+    registry = _write_registry(tmp_path / "r.json", [{"root": str(root)}])
+    clock = _FakeClock(T0)
+    observer = live_dashboard.DashboardObserver(
+        registry, interval=1.0, stale_after=3600.0, derive_floor=1.0, clock=clock)
+    first = observer.snapshot()["projects"][0]
+    clock.now = T0 + 30.0
+    observer.refresh()
+    second = observer.snapshot()["projects"][0]
+    for tick in (first, second):
+        assert tick["state"] == "RECOVERY_REQUIRED"
+        assert tick["state_reason"].startswith("1 wait entry quarantined; closure blocked.")
+        assert tick["warnings"][-1] == (
+            "CONTINUATION.json: 1 wait entry quarantined; closure blocked")
+
+
+def _crowded_project(tmp_path, name, waits):
+    """Sixteen invalid worker rows and nine quarantined capacity pools: the
+    capacity lines come first and fill most of the bound before any wait line."""
+    root = _raw_record(tmp_path / name, actionable=["consume the survey"],
+                       evidence={"workers": [f"not a row {n}" for n in range(16)]},
+                       **({"waits": waits} if waits is not None else {}))
+    bad = [{"pool_id": f"bad-{n}", "kind": "independent", "window": "weekly",
+            "provider_id": float("nan")} for n in range(9)]
+    (root / "CAPACITY.json").write_text(json.dumps(
+        {"schema": "runtime-pack-capacity-1", "pools": bad}))
+    return _write_registry(tmp_path / f"registry-{name}.json", [{"root": str(root)}])
+
+
+def test_wait_quarantine_count_survives_crowded_warnings(tmp_path):
+    import mission_control_server
+
+    # The same project with no malformed wait is a record 2.6.0 reads: its
+    # warnings are the capacity lines, then the record's own.
+    control = _snap(_crowded_project(tmp_path, "control", None))["projects"][0]["warnings"]
+    assert len(control) == 16
+    assert sum("bad-" in w for w in control[:9]) == 8
+    assert "1 more capacity record entries were quarantined" in control[8]
+    # No trailing line in 2.6.0, so 15 lines are shown and the 16th counts the
+    # rest: the record's own warnings number that count plus the six shown.
+    assert control[15].endswith(" more warnings are not shown"), control[15]
+    record_warnings = int(control[15].split()[0]) + 6
+    first_record_warning = control[9]
+    not_established = ("the number of running workers is not established ({} quarantined); an "
+                       "unreadable observation is not proof of zero")
+
+    registry = _crowded_project(tmp_path, "three", [_bad_wait(n) for n in range(3)])
+    warnings = _snap(registry)["projects"][0]["warnings"]
+    assert len(warnings) == 16
+    assert warnings[:9] == control[:9], "the capacity lines lost their place at the head"
+    assert warnings[9:12] == [_wait_finding(n + 1, n) for n in range(3)]
+    assert warnings[12] == not_established.format(_entries(3))
+    assert warnings[13] == first_record_warning
+    # 9 capacity + 3 wait + 1 + the record's own lines, 14 shown beside the
+    # reserved one: every hidden line is the record's own. Wait findings are
+    # present, so the note names their hidden count even when it is 0.
+    assert warnings[14] == (f"{record_warnings - 1} more warnings are not shown, "
+                            "0 of them wait quarantine findings")
+    assert warnings[15] == "CONTINUATION.json: 3 wait entries quarantined; closure blocked"
+
+    # Mission Control, imported and not edited, keeps the reserved line inside
+    # its own head slice, and reads its additive fields from the admitted record.
+    observed = mission_control_server.MissionControlObserver(
+        registry, clock=lambda: T0).snapshot()["projects"][0]
+    assert observed["warnings"][:16] == warnings
+    assert "CONTINUATION.json: 3 wait entries quarantined; closure blocked" in observed["warnings"]
+    assert observed["state"] == "RECOVERY_REQUIRED"
+    for field in ("mission", "coordination"):
+        reading = json.dumps(observed[field])
+        assert "could not be read" not in reading, field
+        assert f"declares no evidence.{field}" in reading, field
+
+    # Ten malformed waits: the wait lines alone overflow, and the omitted note
+    # counts the hidden wait findings separately and exactly.
+    warnings = _snap(_crowded_project(tmp_path, "ten", [_bad_wait(n) for n in range(10)])
+                     )["projects"][0]["warnings"]
+    assert len(warnings) == 16
+    assert warnings[:9] == control[:9]
+    assert warnings[9:14] == [_wait_finding(n + 1, n) for n in range(5)]
+    # Shown: 9 capacity + 5 wait. Hidden: 3 findings + the "2 more" line, the
+    # not-established line and every record line.
+    assert warnings[14] == (f"{4 + 1 + record_warnings} more warnings are not shown, "
+                            "4 of them wait quarantine findings")
+    assert warnings[15] == "CONTINUATION.json: 10 wait entries quarantined; closure blocked"
+
+
+# --- the 2.6.0 answer differential (the baseline trees) -------------------------------
+#
+# Defined here rather than shared, because the shared fixture module is not this
+# file's to edit. Both trees are `git archive` of the manifest's
+# `baseline_revision`; the candidate takes this working tree's `tools/*.py`.
+# Both sides run with one hash seed; the only text normalisation is each tree's
+# own root -> `<ROOT>`. `--once` reads the wall clock and offers no `--now`, so
+# both readers are called as libraries with one fixed clock instead.
+
+def _baseline_revision() -> str:
+    import re
+
+    stated = str(json.loads((REPO / "PACK_MANIFEST.json").read_text(encoding="utf-8"))
+                 .get("baseline_revision") or "")
+    found = re.match(r"[0-9a-f]{40}", stated)
+    assert found, "PACK_MANIFEST.json baseline_revision does not begin with a full revision"
+    return found.group(0)
+
+
+def _quiet_env():
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GIT_OPTIONAL_LOCKS="0",
+                PYTHONHASHSEED="0")
+
+
+@pytest.fixture(scope="module")
+def baseline_trees(tmp_path_factory):
+    import io
+    import shutil
+    import tarfile
+
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", _baseline_revision()], cwd=str(REPO),
+        capture_output=True, check=True, timeout=600, env=_quiet_env()).stdout
+    trees = {}
+    for side in ("baseline", "candidate"):
+        root = tmp_path_factory.mktemp(side)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(root, filter="data")
+        trees[side] = root
+    for source in sorted((REPO / "tools").glob("*.py")):
+        shutil.copyfile(source, trees["candidate"] / "tools" / source.name)
+    return trees
+
+
+def _frame_lines_normalised(text):
+    """The one further normalisation SB §11 allows, for a real CLI process
+    only: the line number of a traceback frame in a pack tool,
+    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
+    paths, quoted source lines, the exception line, stdout and the exit status
+    are compared as they are."""
+    import re
+
+    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+
+
+def _answer_text(done, root, *, cli=False):
+    """A process's answer, LOSSLESSLY: its bytes decoded with no newline
+    translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
+    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
+    stdout = done.stdout.decode("utf-8", "surrogateescape")
+    stderr = done.stderr.decode("utf-8", "surrogateescape")
+    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
+            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+    return _frame_lines_normalised(text) if cli else text
+
+
+_SNAPSHOTS = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import live_dashboard, mission_control_server
+registry, now = sys.argv[2], float(sys.argv[3])
+print(json.dumps(live_dashboard.build_snapshot(registry, now=now), indent=1, sort_keys=True))
+observer = mission_control_server.MissionControlObserver(registry, clock=lambda: now)
+print(json.dumps(observer.snapshot(), indent=1, sort_keys=True))
+"""
+
+
+def test_dashboard_and_mission_control_answer_as_the_baseline_where_it_accepted(
+        tmp_path, baseline_trees):
+    """Clean records and the records with falsy `waits`: the dashboard snapshot
+    and the Mission Control snapshot, at one fixed moment, are 2.6.0's."""
+    import difflib
+
+    projects = [{"name": "clean", "root": str(_raw_record(
+        tmp_path / "clean", actionable=["next"],
+        waits=[QUARANTINE_GOOD, dict(QUARANTINE_GOOD, job_id="second")],
+        blockers=[{"kind": "human", "detail": "a decision", "hitl_row": 2, "blocks": ["later"]}],
+        evidence={"candidate": "abc", "suite": "green"}))}]
+    for name, waits in (("W0", None), ("W1", {}), ("W2", "null"), ("W3", ""), ("W4", 0),
+                        ("W5", []), ("W6", False), ("W7", 0.0)):
+        fields = {} if name == "W0" else {"waits": None if waits == "null" else waits}
+        projects.append({"name": name, "root": str(_raw_record(tmp_path / name, **fields))})
+    # The three F1 records with their malformed wait removed.
+    for name, fields in (("F1a", {"terminal": True, "waits": []}), ("F1b", {"waits": []}),
+                         ("F1c", {"waits": [QUARANTINE_GOOD]})):
+        projects.append({"name": f"{name} admitted",
+                         "root": str(_raw_record(tmp_path / f"{name}-admitted", **fields))})
+    registry = _write_registry(tmp_path / "registry.json", projects)
+
+    answers = {}
+    for side, root in baseline_trees.items():
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", _SNAPSHOTS, str(root / "tools"), str(registry), str(T0)],
+            cwd=str(tmp_path), capture_output=True, timeout=600, env=_quiet_env())
+        answers[side] = _answer_text(done, root)
+    assert answers["baseline"].startswith("exit 0\n"), answers["baseline"][-2000:]
+    assert '"mission"' in answers["baseline"] and "BLOCKED_ON_HUMAN" in answers["baseline"]
+    assert answers["candidate"] == answers["baseline"], "".join(difflib.unified_diff(
+        answers["baseline"].splitlines(keepends=True),
+        answers["candidate"].splitlines(keepends=True), "2.6.0", "candidate", n=1))[:3000]

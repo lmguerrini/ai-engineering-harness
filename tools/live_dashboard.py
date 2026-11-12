@@ -176,6 +176,9 @@ MAX_TEXT = 200
 MAX_EVENT_TEXT = 200
 MAX_STAGES = 200
 MAX_EVENTS = 20
+#: How many quarantined wait findings a project row lists before counting the
+#: rest, the same bound the capacity quarantine lines keep.
+_WAIT_FINDINGS_LISTED = 8
 MAX_POOLS = 16
 #: How many normalized windows one pool's observation may contribute as rows.
 #: One billing pool can carry several independent windows (a rolling one AND a
@@ -229,7 +232,7 @@ _OPENAT_NOFOLLOW_SUPPORTED = (
 
 
 def _bounded_warnings(warnings, limit: int, *, trailing=(), capacity_first: int = 0,
-                      native_first: int = 0) -> list[str]:
+                      native_first: int = 0, wait_first: int = 0) -> list[str]:
     """At most `limit` warning lines, and never a silent drop.
 
     The snapshot's warning arrays are bounded by contract. When there are more
@@ -238,7 +241,10 @@ def _bounded_warnings(warnings, limit: int, *, trailing=(), capacity_first: int 
     their slots at the end. Capacity record warnings and native observation
     notes occupy the first `capacity_first` and next `native_first` slots;
     hidden counts name each source, so a source note is never hidden behind a
-    generic number.
+    generic number. Quarantined wait findings, when there are any, occupy the
+    `wait_first` slots after those, and the note says how many of them were
+    hidden even when none was: a reader told that waits were quarantined is
+    told whether the list shows all of them.
     """
     lines = [_clip(w) for w in warnings]
     tail = [_clip(w) for w in trailing]
@@ -254,6 +260,10 @@ def _bounded_warnings(warnings, limit: int, *, trailing=(), capacity_first: int 
         note += f", {hidden_capacity} of them capacity record warnings"
     if hidden_native:
         note += f", {hidden_native} of them native observation notes"
+    if wait_first:
+        sources_first = capacity_first + native_first
+        hidden_wait = max(0, sources_first + wait_first - max(len(kept), sources_first))
+        note += f", {hidden_wait} of them wait quarantine findings"
     return kept + [note] + tail
 
 
@@ -1108,6 +1118,9 @@ class _ProjectCache:
     capacity_pools: list = field(default_factory=list)
     capacity_warnings: tuple = ()
     bounded_waits: bool = False
+    #: The wait entries the record was read without, one finding each. Not
+    #: empty means the record is the admitted part only, and closure is blocked.
+    wait_findings: tuple = ()
 
 
 def _load_record(root: Path, *, max_bytes: "int | None" = None
@@ -1122,11 +1135,33 @@ def _load_record(root: Path, *, max_bytes: "int | None" = None
     path = root / "CONTINUATION.json"
     try:
         return continuation.load(path, max_bytes=max_bytes), ""
-    except PreconditionError as exc:
+    except Exception as exc:
+        return None, _load_refusal(exc)
+
+
+def _load_refusal(exc: Exception) -> str:
+    """The sentence a refused record reads as, whichever reader refused it."""
+    if isinstance(exc, PreconditionError):
         detail = exc.detail.get("error") or exc.detail.get("path") or ""
-        return None, _clip(exc.cause + (f" ({detail})" if detail else ""))
-    except Exception as exc:  # the reader's own last net
-        return None, _clip(f"{type(exc).__name__}: {exc}")
+        return _clip(exc.cause + (f" ({detail})" if detail else ""))
+    return _clip(f"{type(exc).__name__}: {exc}")  # the reader's own last net
+
+
+def _load_record_quarantined(root: Path, *, max_bytes: "int | None" = None
+                             ) -> tuple["continuation.ContinuationRecord | None", tuple, str]:
+    """`_load_record` through the wait quarantine reader: `(record, findings, error)`.
+
+    A record whose only defect is wait entries nobody can read is READ — its
+    admitted part, with one finding per entry held out — rather than refused
+    whole, so the dashboard shows the coordinator's position and the count
+    that blocks it instead of an unreadable project. Anything else is refused
+    in exactly the sentence `_load_record` gives it. Never raises."""
+    path = root / "CONTINUATION.json"
+    try:
+        record, findings = continuation.load_with_quarantine(path, max_bytes=max_bytes)
+    except Exception as exc:
+        return None, (), _load_refusal(exc)
+    return record, findings, ""
 
 
 def _load_record_bounded(root: Path) -> tuple["continuation.ContinuationRecord | None", str]:
@@ -1646,6 +1681,8 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
     `null` with a warning; nothing is rendered as a healthy empty."""
     warnings: list[str] = []
     record, report = cache.record, cache.report
+    quarantined = len(cache.wait_findings) if record is not None else 0
+    entries = "entry" if quarantined == 1 else "entries"
 
     if record is None:
         warnings.append(cache.load_error or "no continuation record, so the coordinator's "
@@ -1701,12 +1738,20 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
         if report is None:
             work = {"active": None, "queued": None,
                     "blocked": len(record.blockers), "completed": None}
-        elif report.unobservable:
-            warnings.append(
-                "the number of running workers is not established (job(s) "
-                f"{', '.join(report.unobservable[:4])}"
-                + (", …" if len(report.unobservable) > 4 else "")
-                + "); an unreadable observation is not proof of zero")
+        elif cache.wait_findings or report.unobservable:
+            # A WAIT NOBODY COULD READ is a worker nobody can count: the
+            # admitted waits' observations are not all of them, so the number
+            # running is not established either.
+            if cache.wait_findings:
+                warnings.append(
+                    f"the number of running workers is not established ({quarantined} wait "
+                    f"{entries} quarantined); an unreadable observation is not proof of zero")
+            if report.unobservable:
+                warnings.append(
+                    "the number of running workers is not established (job(s) "
+                    f"{', '.join(report.unobservable[:4])}"
+                    + (", …" if len(report.unobservable) > 4 else "")
+                    + "); an unreadable observation is not proof of zero")
             work = {"active": None, "queued": len(unblocked),
                     "blocked": len(record.blockers), "completed": len(finished)}
         else:
@@ -1835,6 +1880,20 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
             if len(verification) >= MAX_EVENTS:
                 break
 
+    # QUARANTINED WAITS: the findings lead the ordinary warnings (after the
+    # capacity and native lines, which keep their own slots), the first ones
+    # listed and the rest counted; and one reserved line, kept whatever else
+    # crowds the bounded list, says the count and that closure is blocked.
+    wait_lines: list[str] = []
+    reserved: tuple = ()
+    if quarantined:
+        wait_lines = [_clip(finding) for finding in cache.wait_findings[:_WAIT_FINDINGS_LISTED]]
+        if quarantined > _WAIT_FINDINGS_LISTED:
+            wait_lines.append(f"{quarantined - _WAIT_FINDINGS_LISTED} more wait entries were "
+                              "quarantined and are not listed")
+        reserved = (f"CONTINUATION.json: {quarantined} wait {entries} quarantined; "
+                    "closure blocked",)
+
     return {
         "id": entry.id,
         "name": entry.name,
@@ -1856,12 +1915,13 @@ def _project_snapshot(entry: RegistryEntry, cache: "_ProjectCache", *,
         "events": _events_from_record(record, now_epoch),
         "verification": verification,
         "resources": resources,
-        "warnings": _bounded_warnings(list(cache.capacity_warnings) + warnings, 16,
-                                      trailing=trailing,
+        "warnings": _bounded_warnings(list(cache.capacity_warnings) + wait_lines + warnings, 16,
+                                      trailing=reserved + tuple(trailing),
                                       capacity_first=(len(cache.capacity_warnings)
                                                       if cache.capacity_stats[0] != "absent" else 0),
                                       native_first=(len(cache.capacity_warnings)
-                                                    if cache.capacity_stats[0] == "absent" else 0)),
+                                                    if cache.capacity_stats[0] == "absent" else 0),
+                                      wait_first=len(wait_lines)),
     }
 
 
@@ -1876,8 +1936,11 @@ def _observe_project(entry: RegistryEntry, cache: "_ProjectCache | None", *,
     root = entry.root
     record_stats = _stat_signature(root / "CONTINUATION.json")
     if cache is None or cache.record_stats != record_stats:
-        record, load_error = _load_record_bounded(root)
-        cache = _ProjectCache(record_stats=record_stats, record=record, load_error=load_error)
+        # This adapter's published record bound, applied to the owning read.
+        record, wait_findings, load_error = _load_record_quarantined(
+            root, max_bytes=MAX_RECORD_BYTES)
+        cache = _ProjectCache(record_stats=record_stats, record=record, load_error=load_error,
+                              wait_findings=wait_findings)
     wait_stats = _wait_signatures(cache.record, root)
     must_derive = (
         (cache.report is None and cache.record is not None and not cache.load_error)
@@ -1887,8 +1950,11 @@ def _observe_project(entry: RegistryEntry, cache: "_ProjectCache | None", *,
     )
     if must_derive and cache.record is not None and not cache.load_error:
         try:
-            cache.report = continuation.derive(
-                cache.record, relative_to=root, now=_iso(now_epoch))
+            # THE ONLY DERIVATION SITE, for the snapshot, the observer's ticks
+            # and Mission Control alike: quarantined waits block closure on
+            # every path, the cached one included.
+            cache.report = continuation.derive_with_quarantine(
+                cache.record, cache.wait_findings, relative_to=root, now=_iso(now_epoch))
             cache.derive_error = ""
         except Exception as exc:  # a saved record is untrusted input; a state, not a traceback
             cache.report = None

@@ -46,11 +46,13 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import backend_contract
 from backend_contract import (
     UNKNOWN,
     BackendContractError,
     TaskClassGrade,
     grades_from_observations,
+    grades_with_quarantine,
     normalised_identity_value,
     parse_configuration,
 )
@@ -77,6 +79,9 @@ __all__ = [
     "equivalence_problems",
     "prior_via_equivalence",
     "invalidation_problems",
+    "read_observations_with_quarantine",
+    "qualifications_with_quarantine",
+    "priors_with_quarantine",
 ]
 
 
@@ -461,8 +466,18 @@ def _physical_lines(text: str):
 
 
 def _read_rows(source: str | Path) -> list[dict]:
+    return [row for _, row in _read_numbered_rows(source)]
+
+
+def _read_numbered_rows(source: str | Path) -> list[tuple[int, dict]]:
+    """Every row of the log with its physical line, or the reader's refusal."""
+    return _rows_from_text(source, Path(source).read_text(encoding="utf-8"))
+
+
+def _rows_from_text(source: str | Path, text: str) -> list[tuple[int, dict]]:
+    """`_read_numbered_rows` over text already read, with the same refusals."""
     rows = []
-    for number, line in _physical_lines(Path(source).read_text(encoding="utf-8")):
+    for number, line in _physical_lines(text):
         if not line.strip():
             continue
         try:
@@ -485,7 +500,7 @@ def _read_rows(source: str | Path) -> list[dict]:
         if not isinstance(row, dict):
             raise QualificationError(
                 f"{source} line {number} is a {type(row).__name__}, not an object")
-        rows.append(row)
+        rows.append((number, row))
     return rows
 
 
@@ -634,14 +649,18 @@ def qualifications_from_observations(
         problems = invalidation_problems(invalidation)
         if problems:
             raise QualificationError("; ".join(problems))
+    return _configuration_grades(_read_rows(source), invalidations)
 
+
+def _configuration_grades(rows, invalidations: "tuple[Invalidation, ...]") -> dict:
+    """The per-configuration grade rule, over rows already read. Stated once, used by both readers."""
     counts: dict[tuple, dict] = {}
     identities: dict[tuple, ConfigurationIdentity] = {}
     builds: dict[tuple, set] = {}
     dropped: dict[tuple, int] = {}
     dropped_adverse: dict[tuple, int] = {}
 
-    for row in _read_rows(source):
+    for row in rows:
         identity = identity_from_observation(row)
         if not identity.complete:
             continue
@@ -736,6 +755,93 @@ def priors_from_observations(source: str | Path) -> dict:
     says what it may be used for.
     """
     return grades_from_observations(source)
+
+
+def _partitioned(source: str | Path, text: str):
+    """`(admitted (line, row) pairs, findings)` from ONE reading of the log.
+
+    The partition and its findings are `backend_contract`'s, so this view and
+    the family view hold out the same rows in the same words. A line that does
+    not parse, or a parsed non-object, refuses the whole document with this
+    module's legacy refusal, built from the same text.
+    """
+    def refuse():
+        _rows_from_text(source, text)
+        # Unreachable while `_rows_from_text` refuses every such line.
+        raise QualificationError(f"{source} is not readable as an observation log")
+
+    return backend_contract._admitted_rows(text, refuse)
+
+
+def _graded_from(admitted, invalidations: "tuple[Invalidation, ...]") -> dict:
+    """The per-configuration grades of the admitted rows of one reading.
+
+    The same rule `qualifications_from_observations` applies to the rows it
+    reads, applied to the rows the caller already read and admitted — so the
+    answer is that reader's answer over the log with the quarantined rows
+    deleted, and no file is read here.
+    """
+    return _configuration_grades([row for _, row in admitted], invalidations)
+
+
+def read_observations_with_quarantine(source: str | Path) -> "tuple[list[dict], tuple[str, ...]]":
+    """The log's admitted rows, in file order, and one finding per quarantined row.
+
+    A row meeting a quarantine condition (`observation_row_conditions`, the
+    one partition `backend_contract` states) is held out and named; every other
+    row is returned exactly as parsed. A line that does not parse, or a parsed
+    non-object, still refuses the whole document with this module's legacy
+    refusal, naming the physical line. The file is read once.
+    """
+    admitted, findings = _partitioned(source, Path(source).read_text(encoding="utf-8"))
+    return [row for _, row in admitted], findings
+
+
+def qualifications_with_quarantine(
+    source: str | Path,
+    *,
+    invalidations: "tuple[Invalidation, ...]" = (),
+) -> "tuple[dict, tuple[str, ...]]":
+    """Per-configuration grades over the admitted rows, and the quarantine findings.
+
+    The additive reader beside `qualifications_from_observations`, which is
+    unchanged and still refuses a log with any unreadable row. The grades are
+    exactly what that reader answers for the same log with the quarantined rows
+    deleted: a quarantined row is never graded, never skipped silently, never
+    dropped by an invalidation and never counted toward its cap. Invalid
+    invalidations are refused before the log is read, as there. The file is
+    read once, and that one reading is what is partitioned and graded.
+    """
+    for invalidation in invalidations:
+        problems = invalidation_problems(invalidation)
+        if problems:
+            raise QualificationError("; ".join(problems))
+    admitted, findings = _partitioned(source, Path(source).read_text(encoding="utf-8"))
+    return _graded_from(admitted, invalidations), findings
+
+
+def priors_with_quarantine(source: str | Path) -> "tuple[dict, tuple[str, ...]]":
+    """Family history over the admitted rows: `backend_contract.grades_with_quarantine`.
+
+    The same derivation `priors_from_observations` is, over the same partition
+    every other quarantine reader uses, so a row held out of a configuration's
+    grade is held out of its family's prior too.
+    """
+    return grades_with_quarantine(source)
+
+
+def _observation_reading(source: str | Path) -> tuple:
+    """`(grades, priors, admitted rows, findings)` from ONE reading of the log.
+
+    For a consumer that shows all four: its figures, its notes and its
+    blocking count then describe the same reading, which three separate reads
+    could not promise. A document-level defect refuses with the
+    per-configuration reader's refusal — the one those consumers met first.
+    """
+    admitted, findings = _partitioned(source, Path(source).read_text(encoding="utf-8"))
+    graded = _graded_from(admitted, ())
+    priors = backend_contract._family_grades(row for _, row in admitted)
+    return graded, priors, [row for _, row in admitted], findings
 
 
 def prior_for(

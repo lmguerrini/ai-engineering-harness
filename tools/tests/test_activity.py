@@ -640,3 +640,381 @@ def test_a_derived_event_is_marked_derived_and_a_recorded_one_is_not(tmp_path):
     #: and the two sets are not the same set — if every class were derived the
     #: assertions above would hold while the distinction meant nothing.
     assert set(activity.EVIDENCED) - activity.DERIVED
+
+
+# --- quarantine in the timeline (D36) --------------------------------------------------
+#
+# A malformed wait is one undated `unreadable` event naming its entry, and the
+# rest of the record is still read. A qualification row the partition sets
+# aside dates nothing: its log gets one undated count event instead, whatever
+# `limit` says. A row that carries none of the six qualification fields is an
+# activity record (the ruling on D36's scope) and keeps its 2.6.0 event.
+
+ACTIVITY_COMPLETE = (
+    "surface=a-surface family=a-family agent=a-client model=a-model model_observed=a-model "
+    "identity_method=execution_surface_turn_record auth=subscription effort_observed=high "
+    "isolation=read-only network=none build=1.2.3"
+)
+ACTIVITY_GOOD_WAIT = {"job_id": "human", "kind": "human", "expects": "a decision",
+                      "declared_at": "2026-05-01T00:00:00+00:00"}
+ACTIVITY_BAD_KIND = {"job_id": "x", "kind": "bogus-kind", "expects": "e"}
+ACTIVITY_NO_EXPECTS = {"job_id": "y", "kind": "human"}
+
+
+def _activity_root(tmp_path, name, *, record=None, rows=None, log="observations.jsonl"):
+    root = tmp_path / name
+    root.mkdir(parents=True, exist_ok=True)
+    if record is not None:
+        (root / "CONTINUATION.json").write_text(
+            record if isinstance(record, str) else json.dumps(record), encoding="utf-8")
+    if rows is not None:
+        path = root / log
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join((row if isinstance(row, str) else json.dumps(row)) + "\n"
+                                for row in rows), encoding="utf-8")
+    return root
+
+
+def _valid_row(when="2026-05-01T00:00:00+00:00", **changes):
+    row = {"configuration": ACTIVITY_COMPLETE, "task_class": "T", "outcome": "validated"}
+    if when is not None:
+        row["recorded_at"] = when
+    row.update(changes)
+    return row
+
+
+def _count_events(events):
+    return [e for e in events if e.kind == "unreadable" and "quarantined" in e.detail]
+
+
+def test_activity_quarantine_emits_event(tmp_path):
+    """Each malformed wait is one undated event sourced at its own entry; the
+    valid waits keep their events; an unreadable record is still one event."""
+    root = _activity_root(tmp_path, "two-bad",
+                          record={"capability": "C", "waits": [ACTIVITY_BAD_KIND,
+                                                               ACTIVITY_NO_EXPECTS]})
+    record = root / "CONTINUATION.json"
+    waits = [e for e in activity.pack_events(root) if e.subject == "continuation wait"]
+    assert [(e.kind, e.when, e.tone) for e in waits] == [("unreadable", "", "unknown")] * 2
+    assert [e.source for e in waits] == [f"{record} wait entry 1", f"{record} wait entry 2"]
+    assert [e.detail for e in waits] == [
+        "wait entry 1 (job_id x): IntegrityError: no such wait kind",
+        "wait entry 2 (job_id y): TypeError: the entry does not have the fields a wait has",
+    ]
+    assert all(e.project == "two-bad" for e in waits)
+
+    # GOOD BEFORE BAD: the source names the entry's place in the list, not the
+    # finding's ordinal, so the one bad entry here is entry 2.
+    root = _activity_root(tmp_path, "good-then-bad",
+                          record={"capability": "C", "waits": [ACTIVITY_GOOD_WAIT,
+                                                               ACTIVITY_BAD_KIND]})
+    events = activity.pack_events(root)
+    waits = [e for e in events if e.subject == "continuation wait"]
+    assert len(waits) == 1
+    assert waits[0].source.endswith("CONTINUATION.json wait entry 2")
+    assert waits[0].detail.startswith("wait entry 2")
+    declared = [e for e in events if e.kind == "wait declared"]
+    assert [(e.subject, e.when) for e in declared] == [("human", "2026-05-01T00:00:00+00:00")]
+    assert not [e for e in events if e.subject == "continuation record"]
+
+    root = _activity_root(tmp_path, "unparseable", record="{ not json")
+    events = activity.pack_events(root)
+    assert [(e.kind, e.subject) for e in events] == [("unreadable", "continuation record")]
+
+
+def test_activity_quarantined_observation_row_is_counted_not_dated(tmp_path):
+    rows = {
+        "P1": _valid_row("2026-05-02T00:00:00+00:00", configuration=5),
+        "P2": _valid_row("2026-05-02T00:00:00+00:00", identity={"bogus": "x"}),
+        "P4": _valid_row("2026-05-02T00:00:00+00:00", pool_id=["x"]),
+    }
+    for condition, bad in rows.items():
+        root = _activity_root(tmp_path, f"beside-{condition}", rows=[_valid_row(), bad])
+        log = root / "observations.jsonl"
+        events = activity.pack_events(root)
+        assert not [e for e in events if e.when == "2026-05-02T00:00:00+00:00"], (
+            f"{condition}: an event is dated by a quarantined row")
+        recorded = [e for e in events if e.kind == "observation recorded"]
+        assert [e.source for e in recorded] == ["observations.jsonl:1"], condition
+        counted = _count_events(events)
+        assert [(e.when, e.subject, e.source, e.tone, e.detail) for e in counted] == [
+            ("", "observations.jsonl", str(log), "unknown",
+             f"1 row(s) quarantined; closure blocked: line 2 ({condition})")], condition
+        assert len(events) == 2, [(e.kind, e.detail) for e in events]
+
+    # A quarantined row with no time: the count event only, never a "states no
+    # time" event for the same row as well.
+    root = _activity_root(tmp_path, "undated",
+                          rows=[_valid_row(), _valid_row(None, identity={"bogus": "x"})])
+    events = activity.pack_events(root)
+    assert not [e for e in events if "states no time" in e.detail]
+    assert [e.detail for e in _count_events(events)] == [
+        "1 row(s) quarantined; closure blocked: line 2 (P2)"]
+
+    # `limit` reached before the quarantined row: the count is emitted anyway.
+    root = _activity_root(tmp_path, "past-the-limit",
+                          rows=[_valid_row(), _valid_row("2026-05-02T00:00:00+00:00",
+                                                         identity={"bogus": "x"})])
+    events = activity.pack_events(root, limit=1)
+    assert [e.kind for e in events] == ["observation recorded", "unreadable"]
+    assert [e.detail for e in _count_events(events)] == [
+        "1 row(s) quarantined; closure blocked: line 2 (P2)"]
+
+    # The quarantined row no longer takes the slot 2.6.0 gave it, so the valid
+    # row after it now gets its event under the same `limit`.
+    root = _activity_root(tmp_path, "slot-shift",
+                          rows=[_valid_row("2026-05-02T00:00:00+00:00", identity={"bogus": "x"}),
+                                _valid_row()])
+    events = activity.pack_events(root, limit=1)
+    assert [e.source for e in events if e.kind == "observation recorded"] == [
+        "observations.jsonl:2"]
+    assert [e.detail for e in _count_events(events)] == [
+        "1 row(s) quarantined; closure blocked: line 1 (P2)"]
+
+    # Activity records — rows with none of the six fields, dated or not — keep
+    # their 2.6.0 events and add no count.
+    root = _activity_root(tmp_path, "activity-records", rows=[
+        {"recorded_at": "2026-05-01", "subject": "a real row"},
+        {"subject": "a row with no time"}])
+    events = activity.pack_events(root)
+    assert [(e.kind, e.subject, e.detail) for e in events] == [
+        ("observation recorded", "a real row", ""),
+        ("unreadable", "observations.jsonl:2", "the row states no time")]
+
+    # A valid row whose family view groups it with an activity record: the
+    # partition reads the activity record first, so the valid row stays valid.
+    root = _activity_root(tmp_path, "e12", rows=[
+        {"outcome": "validated", "pool_id": 5, "recorded_at": "2026-05-03T00:00:00+00:00"},
+        {"recorded_at": "x"}])
+    events = activity.pack_events(root)
+    assert [(e.kind, e.when, e.source) for e in events] == [
+        ("observation recorded", "2026-05-03T00:00:00+00:00", "observations.jsonl:1"),
+        ("observation recorded", "x", "observations.jsonl:2")]
+    assert not _count_events(events)
+
+
+# --- the 2.6.0 answer differential (the baseline trees) -------------------------------
+#
+# Defined here rather than shared, because the shared fixture module is not this
+# file's to edit. Both trees are `git archive` of the manifest's
+# `baseline_revision`; the candidate takes this working tree's `tools/*.py`.
+# Both sides run with one hash seed; the only text normalisation is each tree's
+# own root -> `<ROOT>`.
+
+ACTIVITY_PACK = Path(__file__).resolve().parents[2]
+
+
+def _baseline_revision() -> str:
+    import re
+
+    stated = str(json.loads((ACTIVITY_PACK / "PACK_MANIFEST.json").read_text(encoding="utf-8"))
+                 .get("baseline_revision") or "")
+    found = re.match(r"[0-9a-f]{40}", stated)
+    assert found, "PACK_MANIFEST.json baseline_revision does not begin with a full revision"
+    return found.group(0)
+
+
+def _quiet_env():
+    import os
+
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GIT_OPTIONAL_LOCKS="0",
+                PYTHONHASHSEED="0")
+
+
+@pytest.fixture(scope="module")
+def baseline_trees(tmp_path_factory):
+    import io
+    import shutil
+    import tarfile
+
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", _baseline_revision()], cwd=str(ACTIVITY_PACK),
+        capture_output=True, check=True, timeout=600, env=_quiet_env()).stdout
+    trees = {}
+    for side in ("baseline", "candidate"):
+        root = tmp_path_factory.mktemp(side)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(root, filter="data")
+        trees[side] = root
+    for source in sorted((ACTIVITY_PACK / "tools").glob("*.py")):
+        shutil.copyfile(source, trees["candidate"] / "tools" / source.name)
+    return trees
+
+
+def _on_both(trees, script, *args, cwd):
+    import sys
+
+    answers = {}
+    for side, root in trees.items():
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(root / "tools"), *map(str, args)],
+            cwd=str(cwd), capture_output=True, timeout=600, env=_quiet_env())
+        answers[side] = _answer_text(done, root)
+    return answers
+
+
+def _frame_lines_normalised(text):
+    """The one further normalisation SB §11 allows, for a real CLI process
+    only: the line number of a traceback frame in a pack tool,
+    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
+    paths, quoted source lines, the exception line, stdout and the exit status
+    are compared as they are."""
+    import re
+
+    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+
+
+def _answer_text(done, root, *, cli=False):
+    """A process's answer, LOSSLESSLY: its bytes decoded with no newline
+    translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
+    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
+    stdout = done.stdout.decode("utf-8", "surrogateescape")
+    stderr = done.stderr.decode("utf-8", "surrogateescape")
+    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
+            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+    return _frame_lines_normalised(text) if cli else text
+
+
+def _difference(answers) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(
+        answers["baseline"].splitlines(keepends=True),
+        answers["candidate"].splitlines(keepends=True), "2.6.0", "candidate", n=1))[:3000]
+
+
+def _stdout(answer: str) -> str:
+    return answer.split("--- stdout\n", 1)[1].split("--- stderr\n")[0]
+
+
+_PACK_EVENTS = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import activity
+for root in json.loads(open(sys.argv[2], encoding="utf-8").read()):
+    print("===", root)
+    for event in activity.pack_events(root):
+        print(repr(event))
+"""
+
+
+def test_activity_answers_as_the_baseline_where_it_accepted(tmp_path, baseline_trees):
+    """Clean records (every wait with an explicit `declared_at` and no
+    deadline), the records with falsy `waits`, clean logs and activity
+    records: `pack_events` is 2.6.0's, event for event."""
+    roots = [
+        _activity_root(tmp_path, "record", record={
+            "capability": "C", "updated_at": "2026-05-01T12:00:00+00:00",
+            "actionable": ["next"], "waits": [ACTIVITY_GOOD_WAIT, dict(
+                ACTIVITY_GOOD_WAIT, job_id="second", declared_at="2026-05-01T06:00:00+00:00")],
+            "blockers": [{"kind": "human", "detail": "a decision", "hitl_row": 2}],
+            "evidence": {"candidate": "abc"}}),
+        _activity_root(tmp_path, "log", rows=[
+            _valid_row(), _valid_row("2026-05-02T00:00:00+00:00", outcome="contradicted"),
+            _valid_row(None), "{ not json", _valid_row("2026-05-03"),
+            _valid_row(task_class="")]),
+        _activity_root(tmp_path, "activity-records", rows=[
+            {"recorded_at": "2026-05-01", "subject": "a real row"},
+            {"subject": "a row with no time"}, {"recorded_at": "x"}, {"at": "2026-05-04"}]),
+        _activity_root(tmp_path, "nested", rows=[_valid_row()], log="notes/observations.jsonl"),
+    ]
+    for name, waits in (("W0", None), ("W1", {}), ("W2", "null"), ("W3", ""), ("W4", 0),
+                        ("W5", []), ("W6", False), ("W7", 0.0)):
+        record = {"capability": "C"}
+        if name != "W0":
+            record["waits"] = None if waits == "null" else waits
+        roots.append(_activity_root(tmp_path, name, record=record))
+    # The three F1 records with their malformed wait removed.
+    for name, record in (("F1a admitted", {"capability": "C", "terminal": True, "waits": []}),
+                         ("F1b admitted", {"capability": "C", "waits": []}),
+                         ("F1c admitted", {"capability": "C", "waits": [ACTIVITY_GOOD_WAIT]})):
+        roots.append(_activity_root(tmp_path, name.replace(" ", "-"), record=record))
+    spec = tmp_path / "roots.json"
+    spec.write_text(json.dumps([str(root) for root in roots]), encoding="utf-8")
+    answers = _on_both(baseline_trees, _PACK_EVENTS, spec, cwd=tmp_path)
+    assert answers["baseline"].startswith("exit 0\n"), answers["baseline"][-2000:]
+    assert "observation recorded" in answers["baseline"]
+    assert "wait declared" in answers["baseline"]
+    assert answers["candidate"] == answers["baseline"], _difference(answers)
+
+
+#: A site whose projection, on 2.6.0, has NOTHING it could not read — every
+#: panel's prerequisite declared — so the console's exit status is decided by
+#: the case under test alone.
+_ZERO_UNKNOWN_CONTRACT = """project:
+  name: clean-site
+  repo_path: .
+pack:
+  root_path: "{root}"
+  version_adopted: "2.6.0"
+  state_adopted: "QUALIFIED_AND_FROZEN"
+publication:
+  intent: internal
+routing:
+  observations: observations.jsonl
+  discovery: discovery.json
+"""
+
+
+def _zero_unknown_site(root):
+    root.mkdir(parents=True)
+    (root / "PROJECT.yaml").write_text(_ZERO_UNKNOWN_CONTRACT.format(root=root), encoding="utf-8")
+    (root / "CONTINUATION.json").write_text(json.dumps({
+        "capability": "C", "updated_at": "2026-05-01T00:00:00+00:00", "terminal": True,
+        "budgets": {"cycles": {"used": 1, "ceiling": 3}},
+        "evidence": {name: "declared" for name in (
+            "candidate", "suite", "gates", "latest_audit", "closure", "recurrence_classes",
+            "real_consumers", "adapters", "continuation", "public_safety",
+            "evolution_candidates")},
+    }), encoding="utf-8")
+    (root / "CAPACITY.json").write_text(json.dumps({
+        "pools": [{"pool_id": "p", "kind": "independent", "window": "weekly", "remaining": 10,
+                   "unit": "requests", "observed_at": "2026-05-01T00:00:00+00:00"}],
+        "reserve": {"coordinator": 1, "result_consumption": 1, "repair_and_audit": 1},
+    }), encoding="utf-8")
+    (root / "discovery.json").write_text(json.dumps({
+        "schema": "runtime-pack-discovery-1", "producer": "a-client",
+        "models": [{"identifier": "a-model"}]}), encoding="utf-8")
+    (root / "observations.jsonl").write_text(json.dumps(_valid_row()) + "\n", encoding="utf-8")
+    return root
+
+
+_SITE_READING = r"""
+import contextlib, io, json, sys
+sys.path.insert(0, sys.argv[1])
+import console, projection
+site = sys.argv[2]
+view = projection.project(site)
+with contextlib.redirect_stdout(io.StringIO()):
+    status = console._cli([site])
+print(json.dumps({"unknowns": view.unknowns, "console exit": status}))
+"""
+
+
+def test_an_activity_only_row_quarantine_leaves_the_console_exit_unchanged(
+        tmp_path, baseline_trees):
+    """An IA row — a qualification row in a log nothing declares — changes the
+    timeline and nothing else: it adds no unknown, so a site that exits 0 in the
+    console exits 0 with it, on 2.6.0 and on this tree."""
+    site = _zero_unknown_site(tmp_path / "site")
+
+    def reading():
+        answers = _on_both(baseline_trees, _SITE_READING, site, cwd=tmp_path)
+        return {side: json.loads(_stdout(answer)) for side, answer in answers.items()}
+
+    # THE SELF-CHECK, first: without it a site with any other unknown would make
+    # "exit 1 before and after" pass while proving nothing about this case.
+    before = reading()
+    for side, answer in before.items():
+        assert answer == {"unknowns": [], "console exit": 0}, f"{side}: {answer}"
+
+    _activity_root(tmp_path, "site", rows=[_valid_row(
+        "2026-05-02T00:00:00+00:00", identity={"bogus": "x"})], log="notes/observations.jsonl")
+    after = reading()
+    for side, answer in after.items():
+        assert answer == {"unknowns": [], "console exit": 0}, f"{side}: {answer}"
+
+    counted = _count_events(activity.pack_events(site))
+    assert [(e.source, e.detail) for e in counted] == [
+        (str(site / "notes" / "observations.jsonl"),
+         "1 row(s) quarantined; closure blocked: line 1 (P2)")]

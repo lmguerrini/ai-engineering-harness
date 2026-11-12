@@ -58,11 +58,11 @@ import math
 import os
 import re
 import stat
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 import task_output
-from errors import IntegrityError, PreconditionError
+from errors import GateRefusal, IntegrityError, PreconditionError
 
 __all__ = [
     "Disposition",
@@ -79,6 +79,9 @@ __all__ = [
     "load",
     "save",
     "COORDINATOR_WAKE_REQUIRED",
+    "load_with_quarantine",
+    "derive_with_quarantine",
+    "save_with_quarantine",
 ]
 
 #: What this module may report when a job has finished and nobody has consumed
@@ -1280,6 +1283,11 @@ def load(path: str | Path, *, max_bytes: int | None = None) -> ContinuationRecor
     invited to hold it.
     """
     target = Path(path)
+    return _record_from_raw(_read_raw(target, max_bytes), target)
+
+
+def _read_raw(target: Path, max_bytes: int | None) -> dict:
+    """The record's parsed object, or `load`'s refusal for a file that is not one."""
     if max_bytes is not None:
         max_bytes = _check_byte_bound(max_bytes)
     try:
@@ -1296,6 +1304,11 @@ def load(path: str | Path, *, max_bytes: int | None = None) -> ContinuationRecor
                                 path=str(target), error=str(exc)) from exc
     if not isinstance(raw, dict):
         raise PreconditionError("a continuation record is an object", path=str(target))
+    return raw
+
+
+def _record_from_raw(raw: dict, target: Path) -> ContinuationRecord:
+    """The record a parsed object declares, or `load`'s refusal naming `target`."""
     try:
         return ContinuationRecord(
             capability=raw["capability"],
@@ -1329,6 +1342,127 @@ def load(path: str | Path, *, max_bytes: int | None = None) -> ContinuationRecor
     except (KeyError, TypeError) as exc:
         raise PreconditionError("the continuation record is malformed",
                                 path=str(target), error=str(exc)) from exc
+
+
+# --- reading a record whose waits are partly unreadable ----------------------------
+
+#: The longest a quarantine finding is allowed to be.
+_FINDING_LIMIT = 200
+
+
+def _wait_finding(position: int, entry: object, exc: Exception) -> str:
+    """One quarantined wait, named by its place in the list and never by its content.
+
+    The job id is named only when it is a valid id, because an id that is not
+    one is a value of the refused entry like any other. A `TypeError`'s own
+    message names an unexpected key of the entry, so its fixed meaning is said
+    instead.
+    """
+    job = ""
+    if isinstance(entry, dict):
+        job_id = entry.get("job_id")
+        if isinstance(job_id, str) and _ID.match(job_id):
+            job = f" (job_id {job_id})"
+    if isinstance(exc, GateRefusal):
+        text = exc.cause
+    else:
+        text = "the entry does not have the fields a wait has"
+    return f"wait entry {position}{job}: {type(exc).__name__}: {text}"[:_FINDING_LIMIT]
+
+
+def load_with_quarantine(
+    path: str | Path, *, max_bytes: int | None = None
+) -> "tuple[ContinuationRecord, tuple[str, ...]]":
+    """Load a record, holding out wait entries that cannot be read, and name each one.
+
+    The additive reader beside `load`, which is unchanged and still refuses a
+    record with any unreadable wait. A record `load` accepts comes back equal,
+    with no findings. A record `load` refuses only because entries of its
+    `waits` list cannot be read comes back without those entries, and with one
+    finding per entry, in list order: the readable waits are not hidden by an
+    unreadable one, and the unreadable one is not lost — the findings are what
+    `derive_with_quarantine` blocks closure on, and what `save_with_quarantine`
+    refuses to drop.
+
+    Anything else `load` refuses, this refuses with exactly the same exception:
+    a file that is not a readable object, a `waits` that is not a list, a wait
+    failing in a way that is not a refusal, and a record that still fails once
+    the unreadable entries are held out.
+    """
+    target = Path(path)
+    raw = _read_raw(target, max_bytes)
+    try:
+        return _record_from_raw(raw, target), ()
+    except Exception as refusal:
+        waits = raw.get("waits")
+        if not isinstance(waits, list):
+            raise
+        admitted: list = []
+        findings: list[str] = []
+        for position, entry in enumerate(waits, start=1):
+            try:
+                Wait(**_checked_wait(entry))
+            except (GateRefusal, TypeError) as exc:
+                findings.append(_wait_finding(position, entry, exc))
+                continue
+            except Exception:
+                # Not a refusal: an entry failing in a way nobody named is
+                # kept, so the record below fails again and `load`'s own
+                # refusal is what the caller sees.
+                pass
+            admitted.append(entry)
+        if not findings:
+            raise
+        try:
+            record = _record_from_raw({**raw, "waits": admitted}, target)
+        except Exception:
+            # A further defect outside the waits keeps the whole record
+            # refused, with the exception `load` raised on it — not with the
+            # later defect's, which `load` never reached.
+            raise refusal
+        return record, tuple(findings)
+
+
+def derive_with_quarantine(
+    record: ContinuationRecord,
+    quarantined: "tuple[str, ...]",
+    *,
+    relative_to: str | Path = ".",
+    now: str | None = None,
+) -> LivenessReport:
+    """The state of a record read with `load_with_quarantine`, closure blocked by its findings.
+
+    With no findings this is `derive`. With findings, the admitted record is
+    derived as usual and the state is `RECOVERY_REQUIRED` whatever it says on
+    its own — a terminal or ready reading of the waits that could be read is
+    not a reading of the record, which also declared waits nobody can read.
+    The reason says how many were held out and then what the admitted part
+    alone derived; every other field is the admitted part's.
+    """
+    report = derive(record, relative_to=relative_to, now=now)
+    count = len(quarantined)
+    if not count:
+        return report
+    return replace(report, state=State.RECOVERY_REQUIRED, why=(
+        f"{count} wait {'entry' if count == 1 else 'entries'} quarantined; closure blocked. "
+        f"Of the admitted part alone: {report.why}"))
+
+
+def save_with_quarantine(
+    record: ContinuationRecord, quarantined: "tuple[str, ...]", path: str | Path
+) -> Path:
+    """Save a record, unless it was read with quarantined wait entries.
+
+    Such a record is the admitted part only, and writing it would replace the
+    entries nobody could read with nothing: the loss would be silent and
+    permanent. It is refused before anything on disk is touched — no write and
+    no directory created. With no findings this is `save`.
+    """
+    if quarantined:
+        raise PreconditionError(
+            "a record read with quarantined wait entries is not saved, because saving it "
+            "would drop them", path=str(path), quarantined=len(quarantined))
+    return save(record, path)
 
 
 def now() -> str:

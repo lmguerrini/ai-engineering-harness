@@ -9,7 +9,14 @@ Not shape tests. A shape test passes against a structure that lets a reader
 conclude anything.
 """
 
+import io
 import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -996,3 +1003,754 @@ def test_the_cli_exits_two_on_a_nonobject_log_without_a_traceback(tmp_path, caps
     assert "Traceback" not in captured.err
     assert captured.err.count("\n") == 1, "the refusal is one sentence, not a traceback"
 
+
+
+# =============================================================================
+# per-row quarantine of observation rows (D36)
+#
+# A row a reader cannot use is set aside with a finding naming its physical
+# line, and the valid rows beside it still grade. One partition decides which
+# rows those are, `backend_contract.observation_row_conditions`, and every new
+# reader is the legacy reader of its view over the log with exactly those lines
+# removed. The legacy readers keep every answer and every refusal they had.
+#
+# This is not the whole of D36: the checker and the validated append offered
+# to writers are deferred, so `test_observation_check_and_append_reject_invalid_
+# before_write` is frozen by name and not written here.
+#
+# The names below are reached inside each test, never imported at the top, so
+# a missing name fails the test that needs it and not every test in this file.
+# =============================================================================
+
+QUARANTINE_COMPLETE = (
+    "surface=a-surface family=a-family agent=a-client model=a-model model_observed=a-model "
+    "identity_method=execution_surface_turn_record auth=subscription effort_observed=high "
+    "isolation=read-only network=none build=1.2.3"
+)
+QUARANTINE_INCOMPLETE = "family=a-family"
+
+#: The fixed reason each condition's finding carries, written out here and not
+#: read from the implementation: a test that takes its expectation from the
+#: code under test is not evidence.
+QUARANTINE_REASONS = {
+    "P1": "configuration is not text",
+    "P2": "identity names a field nothing reads",
+    "P3": "task_class is a list or an object",
+    "P4": "pool_id is a non-empty list or object",
+    "P5": "pool_id is not text beside a text pool_id of the same family and task class",
+    "P6": "qualification_basis is not field, synthetic or null",
+    "P7": "outcome is not validated, contradicted or environmental_failure",
+}
+
+#: The six fields a qualification observation can carry. A row with none of
+#: them is an activity record, and activity shows it as it always did.
+QUALIFICATION_FIELDS = ("configuration", "identity", "task_class", "pool_id",
+                        "qualification_basis", "outcome")
+
+_DROP = object()
+
+
+def _qrow(complete=True, **changes):
+    """The base row with one field replaced or deleted."""
+    row = {"configuration": QUARANTINE_COMPLETE if complete else QUARANTINE_INCOMPLETE,
+           "task_class": "T", "outcome": "validated"}
+    for name, value in changes.items():
+        if value is _DROP:
+            row.pop(name, None)
+        else:
+            row[name] = value
+    return row
+
+
+ACCEPT, AE, QE, TE, BCE = ("ACCEPT", "AttributeError", "QualificationError", "TypeError",
+                           "BackendContractError")
+
+#: Every fixture of the per-reader table: rows, the configuration view's 2.6.0
+#: outcome, the family view's 2.6.0 outcome, and the partition's verdict as
+#: `{physical line: condition}`. A row both views accept is never quarantined.
+PARTITION_TABLE = {
+    "C0": ([_qrow()], ACCEPT, ACCEPT, {}),
+    "C1": ([_qrow(configuration=5)], AE, AE, {1: "P1"}),
+    "C2": ([_qrow(configuration=None)], AE, AE, {1: "P1"}),
+    "C3": ([_qrow(configuration=["x"])], AE, AE, {1: "P1"}),
+    "C4": ([_qrow(configuration={})], AE, AE, {1: "P1"}),
+    "C5": ([_qrow(identity={"bogus": "x"})], QE, ACCEPT, {1: "P2"}),
+    "C5i": ([_qrow(False, identity={"bogus": "x"})], QE, ACCEPT, {1: "P2"}),
+    "C6": ([_qrow(identity="x")], ACCEPT, ACCEPT, {}),
+    "C7": ([_qrow(identity={"effort": ["x"]})], ACCEPT, ACCEPT, {}),
+    "C8": ([_qrow(task_class=["x"])], TE, TE, {1: "P3"}),
+    "C8i": ([_qrow(False, task_class=["x"])], ACCEPT, TE, {1: "P3"}),
+    "C9": ([_qrow(task_class=5)], ACCEPT, ACCEPT, {}),
+    "C10": ([_qrow(task_class=None)], ACCEPT, ACCEPT, {}),
+    "C11": ([_qrow(task_class={"a": 1})], TE, TE, {1: "P3"}),
+    "C12": ([_qrow(task_class=True)], ACCEPT, ACCEPT, {}),
+    "C13": ([_qrow(pool_id=5)], ACCEPT, ACCEPT, {}),
+    "C14": ([_qrow(pool_id=["x"])], ACCEPT, TE, {1: "P4"}),
+    "C15": ([_qrow(pool_id={"a": 1})], ACCEPT, TE, {1: "P4"}),
+    "C16": ([_qrow(pool_id=5), _qrow(pool_id="p")], ACCEPT, TE, {1: "P5"}),
+    "C17": ([_qrow(qualification_basis="other")], QE, BCE, {1: "P6"}),
+    "C17i": ([_qrow(False, qualification_basis="other")], ACCEPT, BCE, {1: "P6"}),
+    "C18": ([_qrow(qualification_basis=["x"])], QE, BCE, {1: "P6"}),
+    "C19": ([_qrow(outcome="VALIDATED")], QE, BCE, {1: "P7"}),
+    "C19i": ([_qrow(False, outcome="VALIDATED")], ACCEPT, BCE, {1: "P7"}),
+    "C20": ([_qrow(outcome=_DROP)], QE, BCE, {1: "P7"}),
+    "C21": ([_qrow(outcome=["x"])], QE, BCE, {1: "P7"}),
+    "C22": ([_qrow(task_class="")], ACCEPT, ACCEPT, {}),
+    "C23": ([_qrow(configuration=_DROP)], ACCEPT, ACCEPT, {}),
+    "C24": ([_qrow(configuration=True)], AE, AE, {1: "P1"}),
+    "C25": ([{"recorded_at": "2026-05-01", "subject": "a real row"}], ACCEPT, BCE, {1: "P7"}),
+    "E1": ([_qrow(pool_id=[])], ACCEPT, ACCEPT, {}),
+    "E2": ([_qrow(pool_id={})], ACCEPT, ACCEPT, {}),
+    "E3": ([_qrow(pool_id=5), _qrow()], ACCEPT, TE, {1: "P5"}),
+    "E4": ([_qrow(pool_id=5), _qrow(pool_id=True)], ACCEPT, ACCEPT, {}),
+    "E5": ([_qrow(pool_id=5.5), _qrow(pool_id="p")], ACCEPT, TE, {1: "P5"}),
+    "E6": ([_qrow(task_class=[])], ACCEPT, TE, {1: "P3"}),
+    "E7": ([_qrow(False, task_class={})], ACCEPT, TE, {1: "P3"}),
+    "E8": ([_qrow(pool_id=0)], ACCEPT, ACCEPT, {}),
+    "E9": ([_qrow(pool_id=5), _qrow(pool_id="p", task_class="U")], ACCEPT, ACCEPT, {}),
+    "E10": ([_qrow(pool_id=5, identity={"bogus": "x"}), _qrow(pool_id="p")], QE, TE,
+            {1: "P2"}),
+    "E11": ([_qrow(pool_id=5, outcome=_DROP), _qrow(pool_id="p")], QE, BCE, {1: "P7"}),
+    "E12": ([_qrow(pool_id=5, configuration=_DROP, task_class=_DROP), {"recorded_at": "x"}],
+            ACCEPT, BCE, {2: "P7"}),
+    "E13": ([_qrow(), _qrow(configuration=5), _qrow(identity={"bogus": "x"}),
+             _qrow(pool_id=["x"])], AE, AE, {2: "P1", 3: "P2", 4: "P4"}),
+    "E14": ([_qrow(outcome=True)], QE, BCE, {1: "P7"}),
+    "E15": ([_qrow(qualification_basis=["field"])], QE, BCE, {1: "P6"}),
+    "E16": ([_qrow(task_class=1, pool_id=5), _qrow(task_class=True, pool_id="p")], ACCEPT, TE,
+            {1: "P5"}),
+    "R1": ([_qrow(task_class=_DROP, pool_id=5), _qrow(task_class="unknown", pool_id="p")],
+           ACCEPT, ACCEPT, {}),
+    "R2": ([_qrow(task_class=_DROP, pool_id=5), _qrow(task_class="UNKNOWN", pool_id="p")],
+           ACCEPT, TE, {1: "P5"}),
+    "R3": ([_qrow(pool_id=5), _qrow(pool_id="UNKNOWN")], ACCEPT, TE, {1: "P5"}),
+    "R4": ([_qrow(pool_id=5), _qrow(pool_id="unknown")], ACCEPT, TE, {1: "P5"}),
+    "R5": ([_qrow(task_class=_DROP, pool_id=5), _qrow(task_class="U")], ACCEPT, ACCEPT, {}),
+    "R6": ([_qrow(configuration=_DROP, pool_id=5),
+            _qrow(configuration="family=unknown", pool_id="p")], ACCEPT, TE, {1: "P5"}),
+    "R7": ([_qrow(task_class=_DROP, pool_id=5), _qrow(task_class="Unknown", pool_id="p")],
+           ACCEPT, ACCEPT, {}),
+    "R8": ([_qrow(task_class=_DROP, pool_id=5), _qrow(task_class=_DROP)], ACCEPT, TE,
+           {1: "P5"}),
+    "R9": ([_qrow(task_class="UNKNOWN")], ACCEPT, ACCEPT, {}),
+    "R10": ([_qrow(task_class="unknown")], ACCEPT, ACCEPT, {}),
+    "R11": ([_qrow(pool_id="UNKNOWN")], ACCEPT, ACCEPT, {}),
+}
+
+#: The rows both legacy readers accept (G-S6), which no new reader may set aside.
+BOTH_ACCEPT = ("C6", "C7", "C9", "C10", "C12", "C13", "C22", "C23", "E1", "E2", "E4", "E8",
+               "E9", "R1", "R5", "R7", "R9", "R10", "R11")
+
+
+def _new_name(module, name):
+    """A name this release adds, reached inside the test that needs it, so its
+    absence fails that test and not the import of this whole file."""
+    found = getattr(module, name, None)
+    assert found is not None, f"{module.__name__}.{name} does not exist"
+    return found
+
+
+def _signature_of(function):
+    """Each parameter as (name, kind, default, annotation source text), and the
+    return annotation's source text. The modules postpone annotations, so an
+    annotation IS its source text, quotes included where the source has them."""
+    import inspect
+
+    signature = inspect.signature(function)
+    return ([(p.name, p.kind.name,
+              "MISSING" if p.default is inspect.Parameter.empty else repr(p.default),
+              p.annotation) for p in signature.parameters.values()],
+            signature.return_annotation)
+
+
+def _rows_log(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _findings_for(conditions):
+    return tuple(f"line {number}: {condition} {QUARANTINE_REASONS[condition]}"
+                 for number, condition in sorted(conditions.items()))
+
+
+def _admitted_log(path, rows, conditions):
+    """The same log with the quarantined physical lines deleted (`L−Q`)."""
+    return _rows_log(path, [row for number, row in enumerate(rows, start=1)
+                            if number not in conditions])
+
+
+def _raised(call):
+    try:
+        call()
+    except Exception as exc:  # the legacy refusal, whatever its type, is the expectation
+        return exc
+    raise AssertionError("the legacy reader accepted what this case needs it to refuse")
+
+
+def _same_refusal(new_call, legacy_call):
+    """The new reader refuses exactly as the legacy reader of its view does:
+    the same type and the same message."""
+    expected = _raised(legacy_call)
+    with pytest.raises(type(expected)) as caught:
+        new_call()
+    assert type(caught.value) is type(expected)
+    assert str(caught.value) == str(expected)
+
+
+def _quarantine_readers():
+    return {
+        "read": _new_name(q, "read_observations_with_quarantine"),
+        "qualifications": _new_name(q, "qualifications_with_quarantine"),
+        "priors": _new_name(q, "priors_with_quarantine"),
+        "grades": _new_name(backend_contract, "grades_with_quarantine"),
+    }
+
+
+def _assert_readers_equal_legacy_over(log, admitted, findings, *, invalidations=()):
+    """SB §5, the definition of every new reader: the legacy answer of its view
+    over `L−Q`, and one finding per quarantined row in line order."""
+    readers = _quarantine_readers()
+    assert readers["read"](log) == (q._read_rows(admitted), findings)
+    assert readers["qualifications"](log, invalidations=invalidations) == (
+        q.qualifications_from_observations(admitted, invalidations=invalidations), findings)
+    assert readers["priors"](log) == (backend_contract.grades_from_observations(admitted),
+                                      findings)
+    assert readers["grades"](log) == (backend_contract.grades_from_observations(admitted),
+                                      findings)
+    for answer in (readers["read"](log), readers["priors"](log)):
+        assert type(answer[1]) is tuple
+        assert all(type(finding) is str and len(finding) <= 200 for finding in answer[1])
+
+
+QUARANTINE_IDENTITY = {
+    "surface": "a-surface", "family": "a-family", "client": "a-client",
+    "model_observed": "a-model", "effort": "high", "isolation": "read-only", "network": "none",
+    "authentication_class": "subscription", "identity_method": "execution_surface_turn_record",
+    "build": "1.2.3", "model_requested": "a-model",
+}
+
+
+def test_bad_observation_row_quarantines_once_and_good_row_grades(tmp_path):
+    """One valid row, one row whose configuration is not text, one more valid
+    row. The bad row carries a structured identity naming EXACTLY the valid
+    rows' configuration, so a reader that graded it would move `validated` from
+    2 to 3 — the count is exact, not a lower bound."""
+    valid = _qrow()
+    bad = _qrow(configuration=5, identity=dict(QUARANTINE_IDENTITY))
+    log = _rows_log(tmp_path / "observations.jsonl", [valid, bad, valid])
+    valid_only = _rows_log(tmp_path / "valid-only.jsonl", [valid, valid])
+
+    # The legacy readers keep their 2.6.0 refusal of the mixed log, in both views.
+    for legacy in (q.qualifications_from_observations, q.priors_from_observations,
+                   backend_contract.grades_from_observations):
+        with pytest.raises(AttributeError):
+            legacy(log)
+
+    # How a postponed annotation reads, shown on a legacy reader first.
+    assert _signature_of(q.qualifications_from_observations)[0] == [
+        ("source", "POSITIONAL_OR_KEYWORD", "MISSING", "str | Path"),
+        ("invalidations", "KEYWORD_ONLY", "()", "'tuple[Invalidation, ...]'")]
+
+    readers = _quarantine_readers()
+    # The frozen signatures and exports of the three additive names (SB §3).
+    assert _signature_of(readers["read"]) == (
+        [("source", "POSITIONAL_OR_KEYWORD", "MISSING", "str | Path")],
+        "'tuple[list[dict], tuple[str, ...]]'")
+    assert _signature_of(readers["qualifications"]) == (
+        [("source", "POSITIONAL_OR_KEYWORD", "MISSING", "str | Path"),
+         ("invalidations", "KEYWORD_ONLY", "()", "'tuple[Invalidation, ...]'")],
+        "'tuple[dict, tuple[str, ...]]'")
+    assert _signature_of(readers["priors"]) == (
+        [("source", "POSITIONAL_OR_KEYWORD", "MISSING", "str | Path")],
+        "'tuple[dict, tuple[str, ...]]'")
+    for name in ("read_observations_with_quarantine", "qualifications_with_quarantine",
+                 "priors_with_quarantine"):
+        assert name in q.__all__, name
+
+    graded, findings = readers["qualifications"](log)
+    assert findings == ("line 2: P1 configuration is not text",)
+    assert graded == q.qualifications_from_observations(valid_only)
+    (grade,) = graded.values()
+    assert (grade.validated, grade.observations, grade.grade) == (2, 2, "confirmed")
+
+    # The bad row reaches no figure any new reader returns.
+    assert readers["priors"](log) == (backend_contract.grades_from_observations(valid_only),
+                                      findings)
+    assert readers["grades"](log) == readers["priors"](log)
+    assert readers["read"](log) == ([valid, valid], findings)
+
+
+def test_document_level_refusals_are_unchanged_by_the_row_quarantine_readers(tmp_path):
+    """What cannot be parsed at all still refuses the whole document, in exactly
+    the words the legacy reader of each view uses — never a skipped line."""
+    readers = _quarantine_readers()
+    valid = json.dumps(_qrow())
+    defects = {
+        "unparseable": valid + "\n{ not json\n" + valid + "\n",
+        "non-object": valid + "\n[1, 2]\n" + valid + "\n",
+        "null": valid + "\nnull\n",
+    }
+    for name, text in defects.items():
+        log = tmp_path / f"{name}.jsonl"
+        log.write_text(text, encoding="utf-8")
+        _same_refusal(lambda: readers["read"](log), lambda: q._read_rows(log))
+        _same_refusal(lambda: readers["qualifications"](log),
+                      lambda: q.qualifications_from_observations(log))
+        _same_refusal(lambda: readers["priors"](log), lambda: q.priors_from_observations(log))
+
+    missing = tmp_path / "absent.jsonl"
+    _same_refusal(lambda: readers["read"](missing), lambda: q._read_rows(missing))
+    _same_refusal(lambda: readers["qualifications"](missing),
+                  lambda: q.qualifications_from_observations(missing))
+    _same_refusal(lambda: readers["priors"](missing), lambda: q.priors_from_observations(missing))
+
+    # An invalidation nobody can act on is refused before the log is read, so
+    # the refusal is the same whether the log is clean, broken or absent.
+    unusable = (Invalidation(surface="a-surface", family="a-family", client="a-client",
+                             model_observed="a-model", before_build="2.0.0", reason=""),)
+    clean = _rows_log(tmp_path / "clean.jsonl", [_qrow()])
+    for log in (clean, missing, tmp_path / "unparseable.jsonl"):
+        _same_refusal(lambda: readers["qualifications"](log, invalidations=unusable),
+                      lambda: q.qualifications_from_observations(log, invalidations=unusable))
+
+    # A partition row BEFORE the bad line. The configuration view reads every
+    # line before any field and raises the line refusal; the family view reads
+    # as it goes and raises the earlier row's error. Each new reader keeps its
+    # own view's answer, so a consumer's text is 2.6.0's.
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text(json.dumps(_qrow(configuration=5)) + "\n{ not json\n", encoding="utf-8")
+    with pytest.raises(QualificationError):
+        q.qualifications_from_observations(mixed)
+    with pytest.raises(AttributeError):
+        q.priors_from_observations(mixed)
+    _same_refusal(lambda: readers["qualifications"](mixed),
+                  lambda: q.qualifications_from_observations(mixed))
+    _same_refusal(lambda: readers["priors"](mixed), lambda: q.priors_from_observations(mixed))
+    _same_refusal(lambda: readers["read"](mixed), lambda: q._read_rows(mixed))
+
+
+def test_quarantine_readers_equal_legacy_on_clean_logs(tmp_path):
+    """With nothing quarantined, every new reader IS the legacy reader: the
+    rows the legacy readers skip or drop stay skipped or dropped, and nothing
+    odd-looking that both views accept is set aside."""
+    dropped_by = (Invalidation(surface="a-surface", family="a-family", client="a-client",
+                               model_observed="a-model", before_build="2.0.0",
+                               reason="the client changed what a dispatch means"),)
+    cases = {name: PARTITION_TABLE[name][0]
+             for name in ("C6", "C7", "C9", "C10", "C12", "C13", "C22", "C23")}
+    cases["incomplete identity"] = [_qrow(False)]
+    cases["invalidation-dropped"] = [_qrow(outcome="contradicted"), _qrow()]
+    # Together, less the number pool: beside a row with no pool in the same
+    # family and task class, a number pool is P5 and the log is no longer clean.
+    cases["all of them together"] = [row for name, rows in list(cases.items())
+                                     for row in rows if name != "C13"]
+    logs = {name: _rows_log(tmp_path / f"clean-{index}.jsonl", rows)
+            for index, (name, rows) in enumerate(cases.items())}
+    # The legacy answers first: every one of these logs is one 2.6.0 reads.
+    for name, log in logs.items():
+        for invalidations in ((), dropped_by):
+            q.qualifications_from_observations(log, invalidations=invalidations)
+        backend_contract.grades_from_observations(log)
+
+    for name, log in logs.items():
+        for invalidations in ((), dropped_by):
+            _assert_readers_equal_legacy_over(log, log, (), invalidations=invalidations)
+    # The invalidation really dropped something, so the case is what it says.
+    dropped = q.qualifications_from_observations(
+        _rows_log(tmp_path / "dropped.jsonl", cases["invalidation-dropped"]),
+        invalidations=dropped_by)
+    assert [grade.observations for grade in dropped.values()] == [0]
+
+
+def _routing_project(root, log_name="observations.jsonl"):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "PROJECT.yaml").write_text(
+        "project:\n  name: example\n  repo_path: .\npublication:\n  intent: internal\n"
+        f"routing:\n  observations: {log_name}\n", encoding="utf-8")
+    return root
+
+
+def test_one_partition_feeds_every_figure_a_consumer_shows(tmp_path):
+    """The reverse of D36's condition: a quarantined row contributes to no
+    figure anywhere. A P2 row (the configuration view refuses it, the family
+    view would count it) and a P4 row (the family view refuses it, the
+    configuration view would grade it) sit beside one valid row and two
+    schema-free activity rows."""
+    import activity
+    import capability_open
+    import projection
+    from project_contract import ProjectContract
+
+    rows = [
+        dict(_qrow(), recorded_at="2026-05-01T00:00:00+00:00"),
+        dict(_qrow(identity={"bogus": "x"}), recorded_at="2026-05-02T00:00:00+00:00"),
+        dict(_qrow(pool_id=["x"]), recorded_at="2026-05-03T00:00:00+00:00"),
+        {"recorded_at": "2026-05-04T00:00:00+00:00", "subject": "an activity record"},
+        {"subject": "an activity record with no time"},
+    ]
+    root = _routing_project(tmp_path / "project")
+    log = _rows_log(root / "observations.jsonl", rows)
+    valid_only = _rows_log(tmp_path / "valid-only.jsonl", rows[:1])
+
+    # ONE partition, and no second public name for it.
+    assert not hasattr(q, "quarantined_row_conditions")
+    conditions = _new_name(backend_contract, "observation_row_conditions")(
+        list(enumerate(rows, start=1)))
+    assert conditions == {2: "P2", 3: "P4", 4: "P7", 5: "P7"}
+
+    readers = _quarantine_readers()
+    family = backend_contract.grades_from_observations(valid_only)
+    assert readers["priors"](log)[0] == family
+    assert readers["grades"](log)[0] == family
+    (prior,) = family.values()
+    assert prior.validated == 1, "the P2 row was counted in the family view"
+    graded = readers["qualifications"](log)[0]
+    assert graded == q.qualifications_from_observations(valid_only)
+    assert [grade.validated for grade in graded.values()] == [1], (
+        "the P4 row was graded in the configuration view")
+
+    # Projection's routing figures and capability open's notes: admitted rows only.
+    view = projection.project(root)
+    panel = next(p for p in view.panels
+                 if p.title == "model routing and what its evidence supports")
+    assert [c.value for c in panel.cells if c.label == "observations"] == ["1"]
+    assert [line.text for line in panel.rows() if line.label == "complete identities"] == [
+        "1 of 1"]
+    component = capability_open._routing_component(ProjectContract.load(root / "PROJECT.yaml"),
+                                                   False)
+    assert component.notes[:2] == (
+        "1 observation(s); 1 carry a complete configuration identity",
+        "1 per-configuration qualification(s); 1 family prior(s), which are advisory and "
+        "rank nothing",
+    )
+
+    # Activity names the same lines the partition names, less the rows that
+    # carry none of the six qualification fields (an activity record, G-ACT).
+    exempt = {number for number, row in enumerate(rows, start=1)
+              if not any(name in row for name in QUALIFICATION_FIELDS)}
+    named = {number: condition for number, condition in conditions.items()
+             if number not in exempt}
+    counted = [e for e in activity.pack_events(root)
+               if e.kind == "unreadable" and e.subject == "observations.jsonl"
+               and "quarantined" in e.detail]
+    assert [e.detail for e in counted] == [
+        f"{len(named)} row(s) quarantined; closure blocked: "
+        + ", ".join(f"line {number} ({condition})" for number, condition in sorted(named.items()))
+    ]
+
+
+# --- the 2.6.0 answer differential (the baseline trees) -------------------------------
+#
+# Defined in this file rather than shared, because the shared fixture module is
+# not this file's to edit. Both trees are `git archive` of the revision
+# `PACK_MANIFEST.json` names as `baseline_revision`, read the way the release
+# integrity test reads it; the candidate tree then takes this working tree's
+# `tools/*.py`. Everything else — policy, templates, the manifest — is the same
+# bytes on both sides, so a difference in an answer is a difference in the code.
+
+PACK_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _baseline_revision() -> str:
+    stated = str(json.loads((PACK_ROOT / "PACK_MANIFEST.json").read_text(encoding="utf-8"))
+                 .get("baseline_revision") or "")
+    found = re.match(r"[0-9a-f]{40}", stated)
+    assert found, "PACK_MANIFEST.json baseline_revision does not begin with a full revision"
+    return found.group(0)
+
+
+def _quiet_env():
+    # ONE HASH SEED FOR BOTH SIDES. The family view's 2.6.0 refusal of a mixed
+    # pool set is `sorted()` over a set, and its message names the two types in
+    # set-iteration order, which string hashing randomises per process. Without
+    # a shared seed the same code gives two messages; with one, a difference
+    # between the trees is a difference in the code.
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GIT_OPTIONAL_LOCKS="0",
+                PYTHONHASHSEED="0")
+
+
+@pytest.fixture(scope="module")
+def baseline_trees(tmp_path_factory):
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", _baseline_revision()], cwd=str(PACK_ROOT),
+        capture_output=True, check=True, timeout=600, env=_quiet_env()).stdout
+    trees = {}
+    for side in ("baseline", "candidate"):
+        root = tmp_path_factory.mktemp(side)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(root, filter="data")
+        trees[side] = root
+    for source in sorted((PACK_ROOT / "tools").glob("*.py")):
+        shutil.copyfile(source, trees["candidate"] / "tools" / source.name)
+    return trees
+
+
+def _on_both(trees, script, *args, cwd):
+    """One script on each tree, as its own interpreter, with each tree's own
+    root replaced by `<ROOT>` — the single normalisation."""
+    answers = {}
+    for side, root in trees.items():
+        done = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(root / "tools"), *map(str, args)],
+            cwd=str(cwd), capture_output=True, timeout=600, env=_quiet_env())
+        answers[side] = _answer_text(done, root)
+    return answers
+
+
+def _frame_lines_normalised(text):
+    """The one further normalisation SB §11 allows, for a real CLI process
+    only: the line number of a traceback frame in a pack tool,
+    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
+    paths, quoted source lines, the exception line, stdout and the exit status
+    are compared as they are."""
+    import re
+
+    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+
+
+def _answer_text(done, root, *, cli=False):
+    """A process's answer, LOSSLESSLY: its bytes decoded with no newline
+    translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
+    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
+    stdout = done.stdout.decode("utf-8", "surrogateescape")
+    stderr = done.stderr.decode("utf-8", "surrogateescape")
+    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
+            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+    return _frame_lines_normalised(text) if cli else text
+
+
+def _assert_the_frame_line_normalisation_is_narrow():
+    """Its control: two tracebacks that differ only in a tool frame's line
+    number read the same; a different exception line, a different quoted
+    source line, or a line number outside a tool frame do not."""
+    def traceback(line, source="print(x[:48])", last="TypeError: 'int' object is not subscriptable",
+                  where='"<ROOT>/tools/qualification.py"'):
+        return (f"exit 1\n--- stdout\n--- stderr\nTraceback (most recent call last):\n"
+                f"  File {where}, line {line}, in _cli\n    {source}\n{last}\n")
+
+    assert _frame_lines_normalised(traceback(923)) == _frame_lines_normalised(traceback(930))
+    assert "line <LINE>, in _cli" in _frame_lines_normalised(traceback(923))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, last="ValueError: 'int' object is not subscriptable"))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, source="print(x[:49])"))
+    assert _frame_lines_normalised(traceback(5, where='"<ROOT>/other.py"')) != (
+        _frame_lines_normalised(traceback(6, where='"<ROOT>/other.py"')))
+    assert _frame_lines_normalised("line 923\n") == "line 923\n"
+
+
+def _difference(answers) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(
+        answers["baseline"].splitlines(keepends=True),
+        answers["candidate"].splitlines(keepends=True), "2.6.0", "candidate", n=1))[:3000]
+
+
+_LEGACY_VIEWS = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import backend_contract, qualification
+
+UNUSABLE = (qualification.Invalidation(surface="a-surface", family="a-family", client="a-client",
+                                       model_observed="a-model", before_build="2.0.0", reason=""),)
+DROPPING = (qualification.Invalidation(surface="a-surface", family="a-family", client="a-client",
+                                       model_observed="a-model", before_build="2.0.0",
+                                       reason="the client changed"),)
+
+def answer(call):
+    try:
+        result = call()
+    except Exception as exc:
+        return {"raised": type(exc).__name__, "cause": str(exc)}
+    if isinstance(result, dict):
+        result = sorted(result.items(), key=repr)
+    return {"value": repr(result)}
+
+out = {}
+for name, log in json.loads(open(sys.argv[2], encoding="utf-8").read()).items():
+    out[name] = {
+        "configuration": answer(lambda: qualification.qualifications_from_observations(log)),
+        "family": answer(lambda: backend_contract.grades_from_observations(log)),
+        "priors": answer(lambda: qualification.priors_from_observations(log)),
+        "rows": answer(lambda: qualification._read_rows(log)),
+        "unusable invalidation": answer(lambda: qualification.qualifications_from_observations(
+            log, invalidations=UNUSABLE)),
+        "dropping invalidation": answer(lambda: qualification.qualifications_from_observations(
+            log, invalidations=DROPPING)),
+    }
+print(json.dumps(out, indent=1, sort_keys=True))
+"""
+
+#: The logs a legacy reader refuses as a whole document, or reads with no row
+#: at all, beside the per-row table: the refusals are pinned against 2.6.0 too.
+DOCUMENT_LEVEL_LOGS = {
+    "unparseable": json.dumps(_qrow()) + "\n{ not json\n" + json.dumps(_qrow()) + "\n",
+    "non-object": json.dumps(_qrow()) + "\n[1, 2]\n",
+    "null": json.dumps(_qrow()) + "\nnull\n",
+    "P1 before a bad line": json.dumps(_qrow(configuration=5)) + "\n{ not json\n",
+    "empty": "",
+    "blank lines and CRLF": json.dumps(_qrow()) + "\r\n\r\n" + json.dumps(_qrow()) + "\r\n",
+}
+
+
+def _tool_on_both(trees, tool, argv, *, cwd):
+    """`python -B tools/<tool> ARGV` on each tree, as the process a coordinator runs."""
+    answers = {}
+    for side, root in trees.items():
+        done = subprocess.run([sys.executable, "-B", str(root / "tools" / tool), *argv],
+                              cwd=str(cwd), capture_output=True, timeout=600,
+                              env=_quiet_env())
+        answers[side] = _answer_text(done, root, cli=True)
+    return answers
+
+
+def test_each_partition_condition_matches_the_per_reader_legacy_table(tmp_path, baseline_trees):
+    """Every fixture of the table, both legacy views on the 2.6.0 tree and on
+    this tree (identical answers, raised type and message included), each view's
+    outcome as the table states it — and then the partition's verdict and every
+    finding text."""
+    _assert_the_frame_line_normalisation_is_narrow()
+    logs = {name: str(_rows_log(tmp_path / f"{name}.jsonl", rows))
+            for name, (rows, _c, _f, _q) in PARTITION_TABLE.items()}
+    for index, (name, text) in enumerate(DOCUMENT_LEVEL_LOGS.items()):
+        path = tmp_path / f"document-{index}.jsonl"
+        path.write_text(text, encoding="utf-8")
+        logs[name] = str(path)
+    logs["absent"] = str(tmp_path / "absent.jsonl")
+    manifest = tmp_path / "logs.json"
+    manifest.write_text(json.dumps(logs), encoding="utf-8")
+    answers = _on_both(baseline_trees, _LEGACY_VIEWS, manifest, cwd=tmp_path)
+    assert answers["candidate"] == answers["baseline"], _difference(answers)
+    assert answers["baseline"].startswith("exit 0\n"), answers["baseline"][-2000:]
+    legacy = json.loads(answers["baseline"].split("--- stdout\n", 1)[1].split("--- stderr\n")[0])
+    for name in ("unparseable", "non-object", "null", "absent"):
+        assert "raised" in legacy[name]["configuration"], name
+
+    # THE COMMAND LINES AS THE REAL PROCESSES: each tool file run by the
+    # interpreter, its own stdout, stderr and exit status captured — whatever
+    # 2.6.0 does there, an uncaught traceback included, is the pinned answer.
+    # QF-0 and BC-0 read each tree's own shipped log (the same bytes on both
+    # sides); QF-1 and BC-1 read every fixture log.
+    modes = {"QF-0": ("qualification.py", []), "BC-0": ("backend_contract.py", [])}
+    for name, log in logs.items():
+        modes[f"QF-1 {name}"] = ("qualification.py", [log])
+        modes[f"BC-1 {name}"] = ("backend_contract.py", [log])
+    exits = {}
+    for mode, (tool, argv) in modes.items():
+        cli = _tool_on_both(baseline_trees, tool, argv, cwd=tmp_path)
+        assert cli["candidate"] == cli["baseline"], f"{mode}:\n{_difference(cli)}"
+        exits[mode] = cli["baseline"].split("\n", 1)[0]
+        if mode.endswith("-0"):
+            assert "<ROOT>/policy/observations.jsonl" in cli["baseline"], mode
+    for name in ("unparseable", "non-object", "null", "absent"):
+        assert exits[f"QF-1 {name}"] == exits[f"BC-1 {name}"] == "exit 2", name
+    assert exits["QF-1 C0"] == exits["BC-1 C0"] == "exit 0"
+
+    def outcome(entry):
+        return entry.get("raised", ACCEPT)
+
+    for name, (rows, configuration_view, family_view, _conditions) in PARTITION_TABLE.items():
+        assert outcome(legacy[name]["configuration"]) == configuration_view, name
+        assert outcome(legacy[name]["family"]) == family_view, name
+        assert legacy[name]["priors"] == legacy[name]["family"], name
+
+    # The table's own consequences, on these fixtures (SB §4.5): a log both views
+    # accept has no quarantined row, a log with one is refused by at least one
+    # view, and deleting the quarantined lines leaves a log both views accept.
+    for name, (rows, configuration_view, family_view, conditions) in PARTITION_TABLE.items():
+        both_accept = configuration_view == family_view == ACCEPT
+        assert both_accept == (not conditions), name
+        admitted = _admitted_log(tmp_path / f"{name}-admitted.jsonl", rows, conditions)
+        q.qualifications_from_observations(admitted)
+        backend_contract.grades_from_observations(admitted)
+
+    partition = _new_name(backend_contract, "observation_row_conditions")
+    # A caller hands parsed objects only; an element that is not one is the
+    # caller's defect, refused in the owner's words with its line and type.
+    for number, element in ((2, [1, 2]), (7, None), (3, "row")):
+        with pytest.raises(backend_contract.BackendContractError) as refusal:
+            partition([(1, _qrow()), (number, element)])
+        assert type(refusal.value) is backend_contract.BackendContractError
+        assert str(refusal.value) == (
+            f"line {number} is a {type(element).__name__}, not an object")
+    for name, (rows, _c, _f, conditions) in PARTITION_TABLE.items():
+        found = partition(list(enumerate(rows, start=1)))
+        assert found == conditions, name
+        assert list(found) == sorted(found), f"{name}: keys are not in line order"
+        _assert_readers_equal_legacy_over(Path(logs[name]), tmp_path / f"{name}-admitted.jsonl",
+                                          _findings_for(conditions))
+
+
+def test_rows_both_legacy_readers_accept_are_never_quarantined(tmp_path):
+    """G-S6, the negative half: odd-looking rows that both legacy views accept
+    keep their 2.6.0 answers in both views, give no finding from any new reader,
+    and are ordinary dated events in activity."""
+    import activity
+
+    logs = {}
+    for name in BOTH_ACCEPT:
+        rows, configuration_view, family_view, conditions = PARTITION_TABLE[name]
+        assert (configuration_view, family_view, conditions) == (ACCEPT, ACCEPT, {}), name
+        log = logs[name] = _rows_log(tmp_path / f"{name}.jsonl", rows)
+        q.qualifications_from_observations(log)
+        backend_contract.grades_from_observations(log)
+
+        # In activity each is an ordinary dated event and nothing is counted.
+        root = tmp_path / f"activity-{name}"
+        root.mkdir()
+        _rows_log(root / "observations.jsonl",
+                  [dict(row, recorded_at=f"2026-05-0{n}T00:00:00+00:00")
+                   for n, row in enumerate(rows, start=1)])
+        events = activity.pack_events(root)
+        assert [e.kind for e in events] == ["observation recorded"] * len(rows), name
+
+    partition = _new_name(backend_contract, "observation_row_conditions")
+    for name, log in logs.items():
+        assert partition(list(enumerate(PARTITION_TABLE[name][0], start=1))) == {}, name
+        _assert_readers_equal_legacy_over(log, log, ())
+
+
+def test_an_invalidation_never_revives_a_quarantined_row(tmp_path):
+    """An invalidation is applied to the admitted rows only. A parseable row the
+    partition holds out (P4: a pool_id that is a list) is never
+    graded, never dropped BY the invalidation, and never counted toward its cap:
+    a log with that row grades exactly as the log with its line deleted."""
+    readers = _quarantine_readers()
+    older = QUARANTINE_COMPLETE.replace("build=1.2.3", "build=1.0.0")
+    unreadable = ["x"]
+
+    def invalidation(before):
+        return (Invalidation(surface="a-surface", family="a-family", client="a-client",
+                             model_observed="a-model", before_build=before,
+                             reason="the client changed what a dispatch means"),)
+
+    cases = {
+        # The quarantined row names the configuration the invalidation targets
+        # and survives it by build: counted, it would be a third observation.
+        "graded figure": ([_qrow(), _qrow(pool_id=unreadable), _qrow()],
+                          invalidation("1.0.0")),
+        # The quarantined row is the ADVERSE one the invalidation would drop:
+        # counted, it would cap `confirmed` at `provisional`.
+        "adverse cap": ([_qrow(), _qrow(configuration=older, outcome="contradicted",
+                                        pool_id=unreadable), _qrow()],
+                        invalidation("1.1.0")),
+    }
+    for name, (rows, invalidations) in cases.items():
+        log = _rows_log(tmp_path / f"{name}.jsonl", rows)
+        without = _admitted_log(tmp_path / f"{name}-without.jsonl", rows, {2: "P4"})
+
+        graded, findings = readers["qualifications"](log, invalidations=invalidations)
+        assert findings == _findings_for({2: "P4"}), name
+        assert len(findings) == 1, name
+        expected = q.qualifications_from_observations(without, invalidations=invalidations)
+        assert graded == expected, name
+        assert readers["qualifications"](without, invalidations=invalidations) == (expected, ()), name
+        assert set(graded) == set(expected), name
+        (grade,) = graded.values()
+        assert (grade.observations, grade.grade) == (2, "confirmed"), name
+
+        # The fixture matters: the legacy reader ACCEPTS this row (the family view
+        # is the one that refuses it), so over the full log it grades the row and
+        # answers differently.
+        assert q.qualifications_from_observations(log, invalidations=invalidations) != expected, name

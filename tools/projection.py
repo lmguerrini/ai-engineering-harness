@@ -391,26 +391,76 @@ def _contract_panel(contract_path: Path) -> tuple[Panel, object | None]:
     return panel, contract
 
 
-def _liveness_panel(record_path: Path) -> tuple[Panel, object | None]:
-    panel = Panel("coordinator state", group="now")
+#: How many quarantine findings a panel lists before counting the rest.
+_QUARANTINE_LISTED = 8
+
+
+def _coordinator_reading(record_path: Path):
+    """The ONE reading of the continuation record a projection is built from.
+
+    `(record, findings, report, failure)`: the admitted record, the wait
+    quarantine findings it was read with, its derived report, and the
+    exception that stopped the reading, if one did. Read and derived once per
+    projection, so the headline, the vocabulary and the coordinator panel are
+    three views of one derivation and cannot disagree — three derivations could,
+    across a clock tick or an artifact changing between them.
+    """
     if not record_path.is_file():
+        return None, (), None, None
+    import continuation
+
+    try:
+        record, findings = continuation.load_with_quarantine(record_path)
+    except Exception as exc:
+        return None, (), None, exc
+    try:
+        report = continuation.derive_with_quarantine(
+            record, findings, relative_to=record_path.parent)
+    except Exception as exc:
+        return None, findings, None, exc
+    return record, findings, report, None
+
+
+def _wait_count_entry(record_path: Path, findings) -> str:
+    count = len(findings)
+    return (f"{count} wait {'entry' if count == 1 else 'entries'} quarantined from "
+            f"{record_path}; closure blocked")
+
+
+def _quarantine_lines(panel: Panel, findings) -> None:
+    """The first findings, muted and labelled, then how many more there are."""
+    for finding in findings[:_QUARANTINE_LISTED]:
+        panel.say(finding, Tone.MUTED, label="quarantined", depth=1)
+    if len(findings) > _QUARANTINE_LISTED:
+        panel.say(f"{len(findings) - _QUARANTINE_LISTED} more", Tone.MUTED,
+                  label="quarantined", depth=1)
+
+
+def _liveness_panel(record_path: Path, *, reading=None) -> tuple[Panel, object | None]:
+    panel = Panel("coordinator state", group="now")
+    if reading is None:
+        reading = _coordinator_reading(record_path)
+    record, findings, report, failure = reading
+    if findings:
+        # THE COUNT COMES FIRST and survives everything after it: waits nobody
+        # could read are part of the coordinator's position, and a reading that
+        # dropped them in silence would be a resting state that is not one.
+        panel.unknown.append(_wait_count_entry(record_path, findings))
+    if failure is not None:
+        panel.unknown.append(f"the continuation record could not be derived: {failure}")
+        return panel, None
+    if record is None:
         panel.unknown.append(
             f"no continuation record at {record_path}; the coordinator's position cannot be read, "
             "which is not the same as there being nothing to do"
         )
         return panel, None
-    try:
-        import continuation
-
-        record = continuation.load(record_path)
-        report = continuation.derive(record, relative_to=record_path.parent)
-    except Exception as exc:
-        panel.unknown.append(f"the continuation record could not be derived: {exc}")
-        return panel, None
+    import continuation
 
     panel.say(record.capability, label="capability")
     panel.say(report.state, Tone.BAD if report.is_defect else Tone.PLAIN, label="state")
     panel.say(report.why, Tone.MUTED, depth=1)
+    _quarantine_lines(panel, findings)
     panel.summary, panel.summary_tone = report.state, (Tone.BAD if report.is_defect else Tone.PLAIN)
     if report.wake_required:
         panel.say("COORDINATOR_WAKE_REQUIRED", Tone.WARN, depth=1)
@@ -949,19 +999,30 @@ def _routing_panel(contract_path: Path, runtime_states=None) -> Panel:
 
     import qualification
 
+    # ONE READING OF THE LOG through the quarantine readers: a row nobody can
+    # read is held out of every figure below and counted, instead of refusing
+    # the whole log (D36), and the grades, priors, rows and count all describe
+    # that same reading. A log line that does not parse still refuses the whole
+    # log, in the same words.
     try:
-        graded = qualification.qualifications_from_observations(log)
-        priors = qualification.priors_from_observations(log)
-        rows = qualification._read_rows(log)
+        graded, priors, rows, quarantined = qualification._observation_reading(log)
     except Exception as exc:
         panel.unknown.append(f"the observation log could not be derived from: {exc}"[:200])
         panel.summary, panel.summary_tone = UNKNOWN, Tone.UNKNOWN
         return panel
+    if quarantined:
+        # An UNKNOWN, so the view's exit says it too: evidence with rows
+        # nobody could read is not evidence a route can close on.
+        panel.unknown.append(
+            f"{len(quarantined)} observation row(s) quarantined from {log}; closure blocked")
 
+    # Admitted rows only: a quarantined row never reaches the identity reader,
+    # which refuses some of them outright.
     complete = sum(1 for row in rows if qualification.identity_from_observation(row).complete)
     panel.say(f"{len(rows)}", label="observations", tone=Tone.PLAIN)
     panel.say(f"{complete} of {len(rows)}",
               Tone.GOOD if complete else Tone.WARN, label="complete identities")
+    _quarantine_lines(panel, quarantined)
     panel.figure("observations", str(len(rows)), band="telemetry", kind="routing")
     panel.figure("configuration-specific", str(len(graded)),
                  Tone.GOOD if graded else Tone.WARN, band="telemetry", kind="routing",
@@ -1027,6 +1088,9 @@ def _routing_panel(contract_path: Path, runtime_states=None) -> Panel:
 
     panel.summary = f"{len(graded)} configuration(s), {len(priors)} prior(s)"
     panel.summary_tone = Tone.GOOD if graded else Tone.WARN
+    if quarantined:
+        panel.summary = f"{len(quarantined)} quarantined; {panel.summary}"
+        panel.summary_tone = Tone.BAD
     return panel
 
 
@@ -1291,26 +1355,28 @@ def project(
     """
     base = Path(project_root)
     record_path = base / continuation_record
+    reading = _coordinator_reading(record_path)
+    record, _findings, report, _failure = reading
     contract_panel, _contract = _contract_panel(base / contract)
     # The liveness panel is built inside the same guard as the rest. It returns
     # the record as well, so it could not go through `_panel` — and being the
     # one panel outside the guard is how `attempt: "three"` still raised after
     # every other panel was covered.
     try:
-        liveness_panel, record = _liveness_panel(record_path)
+        liveness_panel, record = _liveness_panel(record_path, reading=reading)
     except Exception as exc:
         liveness_panel = Panel("coordinator state", group="now")
+        if reading[1]:
+            # The count is not lost to a rendering failure either.
+            liveness_panel.unknown.append(_wait_count_entry(record_path, reading[1]))
         liveness_panel.unknown.append(
             f"the coordinator's position could not be rendered from this record: "
             f"{type(exc).__name__}: {exc}"[:300])
         liveness_panel.summary, liveness_panel.summary_tone = UNKNOWN, Tone.UNKNOWN
-        try:
-            import continuation
-            record = continuation.load(record_path)
-        except Exception:
-            record = None
+        # The record the one reading produced, not a second reading of it.
+        record = reading[0]
     return Projection(
-        headline=_guarded(_headline, record, record_path,
+        headline=_guarded(lambda: _headline(record, record_path, report=report),
                           default=f"{UNKNOWN} — the headline could not be derived"),
         panels=[
             _pack_panel(Path(__file__).resolve().parent.parent),
@@ -1322,7 +1388,7 @@ def project(
             # reader found both, and would have found a third. A panel that
             # cannot be built reports that it could not be built, which is the
             # only behaviour a view of a broken record may have.
-            _panel(_states_panel, record, _report_or_none(record, record_path),
+            _panel(_states_panel, record, report,
                    title="the states this reading can report", group="now"),
             _panel(_audit_freshness_panel, record,
                    title="audit subject vs candidate", group="evidence"),
@@ -2066,7 +2132,7 @@ def _report_or_none(record, record_path: Path):
         return None
 
 
-def _headline(record, record_path=None) -> str:
+def _headline(record, record_path=None, *, report=None) -> str:
     """One line: is useful progress occurring, and if not, what is in the way.
 
     **Delegated, never decided here.** The words come from the state
@@ -2077,9 +2143,12 @@ def _headline(record, record_path=None) -> str:
     if record is None:
         return ("UNKNOWN — no continuation record. This is not 'nothing to do': it is 'the "
                 "coordinator's position cannot be read'.")
-    try:
-        import continuation
+    import continuation
 
+    if report is not None:
+        # The projection's one reading, derived once for every surface.
+        return _headline_sentence(continuation.State, report)
+    try:
         # WHERE THE RECORD WAS LOADED FROM, not what it says about itself.
         # `record_path` is optional and defaults to empty, so this fell back to
         # the PROCESS's directory: a record with a relative sentinel, projected
@@ -2093,7 +2162,11 @@ def _headline(record, record_path=None) -> str:
             else Path(record.record_path or ".").parent)
     except Exception as exc:
         return f"UNKNOWN — the record could not be derived: {exc}"
-    S = continuation.State
+    return _headline_sentence(continuation.State, report)
+
+
+def _headline_sentence(S, report) -> str:
+    """The headline's words for a derived report's state."""
     sentences = {
         S.WAITING_ON_IDENTIFIED_JOB: "WAITING — a named job is running and its deadline is below.",
         S.COMPLETED_NOT_CONSUMED: "A RESULT IS WAITING TO BE READ. The job finished; nobody has consumed it.",

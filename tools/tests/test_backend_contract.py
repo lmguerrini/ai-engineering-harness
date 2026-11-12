@@ -652,3 +652,148 @@ def test_the_cli_refuses_a_nonobject_log_without_a_traceback(tmp_path, capsys):
     assert "Traceback" not in captured.err
     assert captured.err.count("\n") == 1, "the refusal is one sentence, not a traceback"
 
+
+
+# =============================================================================
+# the family view's per-row quarantine (D36)
+#
+# `grades_with_quarantine` is `grades_from_observations` over the log with the
+# rows `observation_row_conditions` sets aside removed, plus one finding per
+# such row. `grades_from_observations` itself answers exactly as it did. The
+# new names are reached inside each test, so their absence fails that test and
+# not the import of this file. D36's checker and validated append are deferred;
+# this is not the whole of D36.
+# =============================================================================
+
+QUARANTINE_COMPLETE = (
+    "surface=a-surface family=a-family agent=a-client model=a-model model_observed=a-model "
+    "identity_method=execution_surface_turn_record auth=subscription effort_observed=high "
+    "isolation=read-only network=none build=1.2.3"
+)
+
+
+def _new_name(module, name):
+    """A name this release adds, reached inside the test that needs it."""
+    found = getattr(module, name, None)
+    assert found is not None, f"{module.__name__}.{name} does not exist"
+    return found
+
+
+def _signature_of(function):
+    """Each parameter as (name, kind, default, annotation source text), and the
+    return annotation's source text. The modules postpone annotations, so an
+    annotation IS its source text, quotes included where the source has them."""
+    import inspect
+
+    signature = inspect.signature(function)
+    return ([(p.name, p.kind.name,
+              "MISSING" if p.default is inspect.Parameter.empty else repr(p.default),
+              p.annotation) for p in signature.parameters.values()],
+            signature.return_annotation)
+
+
+def _qrow(**changes):
+    row = {"configuration": QUARANTINE_COMPLETE, "task_class": "T", "outcome": "validated"}
+    row.update(changes)
+    return row
+
+
+def _jsonl(path, rows):
+    import json
+
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def test_additive_family_grade_reader_matches_row_quarantine(tmp_path):
+    """Three rows the partition sets aside, each read by the family view: a
+    configuration that is not text and a list task class are findings here,
+    not exceptions; a row naming an identity field nothing reads is a finding
+    here WHILE the legacy family reader still counts it."""
+    import backend_contract
+
+    valid = _qrow()
+    log = _jsonl(tmp_path / "observations.jsonl",
+                 [valid, _qrow(configuration=5), _qrow(task_class=["x"])])
+    identity_log = _jsonl(tmp_path / "identity.jsonl",
+                          [valid, _qrow(identity={"bogus": "x"})])
+    broken = tmp_path / "broken.jsonl"
+    broken.write_text(_jsonl(tmp_path / "head.jsonl", [valid]).read_text(encoding="utf-8")
+                      + "{ not json\n", encoding="utf-8")
+
+    # The legacy reader first, unchanged: it raises on the first log, counts the
+    # unknown identity field on the second, and names the line on the third.
+    with pytest.raises(AttributeError):
+        grades_from_observations(log)
+    assert grades_from_observations(identity_log)[("a-family", "T")].validated == 2
+    with pytest.raises(BackendContractError) as legacy_refusal:
+        grades_from_observations(broken)
+
+    grades_with_quarantine = _new_name(backend_contract, "grades_with_quarantine")
+    partition = _new_name(backend_contract, "observation_row_conditions")
+    # The frozen signatures and exports (SB §3).
+    assert _signature_of(grades_with_quarantine) == (
+        [("source", "POSITIONAL_OR_KEYWORD", "MISSING", "str | Path")],
+        "'tuple[dict[tuple[str, str], TaskClassGrade], tuple[str, ...]]'")
+    assert _signature_of(partition) == (
+        [("rows", "POSITIONAL_OR_KEYWORD", "MISSING", "'Iterable[tuple[int, dict]]'")],
+        "'dict[int, str]'")
+    assert "grades_with_quarantine" in backend_contract.__all__
+    assert "observation_row_conditions" in backend_contract.__all__
+
+    grades, findings = grades_with_quarantine(log)
+    assert findings == ("line 2: P1 configuration is not text",
+                        "line 3: P3 task_class is a list or an object")
+    assert grades == grades_from_observations(_jsonl(tmp_path / "valid.jsonl", [valid]))
+
+    grades, findings = grades_with_quarantine(identity_log)
+    assert findings == ("line 2: P2 identity names a field nothing reads",)
+    assert grades[("a-family", "T")].validated == 1
+    assert grades[("a-family", "T")].observations == 1
+    assert grades_from_observations(identity_log)[("a-family", "T")].validated == 2, (
+        "reading through the new name changed what the legacy reader answers")
+
+    # A line that is not JSON still refuses the whole document, named at its line.
+    with pytest.raises(BackendContractError) as refusal:
+        grades_with_quarantine(broken)
+    assert str(refusal.value) == str(legacy_refusal.value)
+    assert "line 2 is not readable as an observation" in str(refusal.value)
+
+
+def test_family_reader_knows_the_same_identity_fields_as_qualification():
+    """`backend_contract` cannot import `qualification` (the import runs the
+    other way), so the partition carries its own copy of the identity-field
+    list. Stated twice is a drift hazard; this makes the drift loud."""
+    import backend_contract
+    import qualification
+
+    copy = getattr(backend_contract, "_KNOWN_IDENTITY_FIELDS", None)
+    assert copy is not None, "backend_contract._KNOWN_IDENTITY_FIELDS does not exist"
+    assert tuple(copy) == tuple(qualification.IDENTITY_FIELDS)
+
+
+def test_family_quarantine_reader_equals_legacy_on_clean_logs(tmp_path):
+    """The shipped log (read, never written) and the rows both legacy views
+    accept: the same grades as `grades_from_observations` and no finding."""
+    import hashlib
+
+    import backend_contract
+
+    grades_with_quarantine = _new_name(backend_contract, "grades_with_quarantine")
+    before = hashlib.sha256(OBSERVATIONS.read_bytes()).hexdigest()
+    assert grades_with_quarantine(OBSERVATIONS) == (grades_from_observations(OBSERVATIONS), ())
+    assert hashlib.sha256(OBSERVATIONS.read_bytes()).hexdigest() == before
+
+    both_accept = [
+        _qrow(identity="x"), _qrow(identity={"effort": ["x"]}), _qrow(task_class=5),
+        _qrow(task_class=None), _qrow(task_class=True), _qrow(pool_id=5), _qrow(task_class=""),
+        {"task_class": "T", "outcome": "validated"}, _qrow(pool_id=[]), _qrow(pool_id={}),
+        _qrow(pool_id=0), _qrow(task_class="UNKNOWN"), _qrow(task_class="unknown"),
+        _qrow(pool_id="UNKNOWN"),
+    ]
+    for number, row in enumerate(both_accept):
+        log = _jsonl(tmp_path / f"row-{number}.jsonl", [row])
+        assert grades_with_quarantine(log) == (grades_from_observations(log), ()), row
+    together = _jsonl(tmp_path / "together.jsonl",
+                      [_qrow(pool_id=5), _qrow(pool_id=True), _qrow(pool_id="p", task_class="U")])
+    assert grades_with_quarantine(together) == (grades_from_observations(together), ())

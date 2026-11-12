@@ -111,15 +111,17 @@ def test_routing_panel_keeps_historical_grade_beside_live_runtime_state(project_
     assert live.text.startswith("live runtime state: AVAILABLE")
     assert live.tone == projection.Tone.GOOD
     import qualification
-    original = qualification.qualifications_from_observations
+    original = getattr(qualification, "_observation_reading", None)
+    assert original is not None, "qualification._observation_reading does not exist"
     def unqualified(path):
-        return {key: dataclasses.replace(grade, grade="unprobed")
-                for key, grade in original(path).items()}
-    qualification.qualifications_from_observations = unqualified
+        grades, priors, rows, findings = original(path)
+        return ({key: dataclasses.replace(grade, grade="unprobed")
+                 for key, grade in grades.items()}, priors, rows, findings)
+    qualification._observation_reading = unqualified
     try:
         panel = projection._routing_panel(project_root / "PROJECT.yaml", [available])
     finally:
-        qualification.qualifications_from_observations = original
+        qualification._observation_reading = original
     live = next(line for line in panel.rows() if "live runtime state:" in line.text)
     assert live.text.startswith("live runtime state: UNQUALIFIED")
     assert live.tone != projection.Tone.GOOD
@@ -2250,3 +2252,600 @@ def test_an_exposed_window_is_labelled_with_its_own_freshness_not_its_pools(
     assert weekly[0] == weekly[1]
     assert f"· {verdict} (age " in weekly[0] and "UNAVAILABLE" not in weekly[0]
     assert "rolling_5h: UNAVAILABLE (not exposed by the source)" in rendered
+
+
+# --- quarantine, visible and blocking (D36) -------------------------------------------
+#
+# One coordinator reading feeds every state surface: `project()` loads and
+# derives once, through the quarantine readers, and hands that reading to the
+# headline, the vocabulary and the liveness panel. A quarantined wait or row is
+# an unknown — so it reaches the header, the attention list and the exit status
+# — and nothing set aside reaches a figure. Fixtures here carry no time fields
+# (human waits with no `declared_at`, records with no `updated_at`), because a
+# projection reads the wall clock and takes no `now`.
+
+QUARANTINE_GOOD_HUMAN = {"job_id": "human", "kind": "human", "expects": "a decision"}
+QUARANTINE_BAD_KIND = {"job_id": "x", "kind": "bogus-kind", "expects": "e"}
+QUARANTINE_COMPLETE = (
+    "surface=a-surface family=a-family agent=a-client model=a-model model_observed=a-model "
+    "identity_method=execution_surface_turn_record auth=subscription effort_observed=high "
+    "isolation=read-only network=none build=1.2.3"
+)
+QUARANTINE_T0 = 1792497600.0  # 2026-10-20T12:00:00Z, the dashboard's pinned moment
+
+#: The three records whose only defect is one malformed wait, and what the
+#: admitted part alone derives — the answer a liveness-only change would leak.
+F1_RECORDS = {
+    "F1a": ({"capability": "C", "terminal": True, "waits": [QUARANTINE_BAD_KIND]},
+            State.TERMINAL, "wait entry 1 (job_id x): IntegrityError: no such wait kind"),
+    "F1b": ({"capability": "C", "waits": [QUARANTINE_BAD_KIND]},
+            State.ACTIONABLE_WORK_READY,
+            "wait entry 1 (job_id x): IntegrityError: no such wait kind"),
+    "F1c": ({"capability": "C", "waits": [QUARANTINE_GOOD_HUMAN, QUARANTINE_BAD_KIND]},
+            State.BLOCKED_ON_HUMAN,
+            "wait entry 2 (job_id x): IntegrityError: no such wait kind"),
+}
+
+
+def _quarantine_project(root, record=None, rows=None, *, discovery=False):
+    root.mkdir(parents=True)
+    (root / "PROJECT.yaml").write_text(
+        "project:\n  name: example\n  repo_path: .\npublication:\n  intent: internal\n"
+        "routing:\n  observations: observations.jsonl\n"
+        + ("  discovery: discovery.json\n" if discovery else ""), encoding="utf-8")
+    if discovery:
+        (root / "discovery.json").write_text(json.dumps({
+            "schema": "runtime-pack-discovery-1", "producer": "a-client",
+            "models": [{"identifier": "a-model"}]}), encoding="utf-8")
+    if record is not None:
+        (root / "CONTINUATION.json").write_text(json.dumps(record), encoding="utf-8")
+    if rows is not None:
+        (root / "observations.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return root
+
+
+def _quarantine_row(**changes):
+    row = {"configuration": QUARANTINE_COMPLETE, "task_class": "T", "outcome": "validated"}
+    row.update(changes)
+    return row
+
+
+def _named_panel(view, title):
+    return next(panel for panel in view.panels if panel.title == title)
+
+
+def _new_continuation_name(name):
+    found = getattr(continuation, name, None)
+    assert found is not None, f"continuation.{name} does not exist"
+    return found
+
+
+# --- the 2.6.0 answer differential (the baseline trees) -------------------------------
+#
+# Defined here rather than shared, because the shared fixture module is not this
+# file's to edit. Both trees are `git archive` of the manifest's
+# `baseline_revision`; the candidate takes this working tree's `tools/*.py`.
+# Both sides run with one hash seed; the only text normalisation is each tree's
+# own root -> `<ROOT>`.
+
+def _projection_pack():
+    from pathlib import Path
+
+    return Path(__file__).resolve().parents[2]
+
+
+def _baseline_revision() -> str:
+    stated = str(json.loads((_projection_pack() / "PACK_MANIFEST.json")
+                            .read_text(encoding="utf-8")).get("baseline_revision") or "")
+    found = re.match(r"[0-9a-f]{40}", stated)
+    assert found, "PACK_MANIFEST.json baseline_revision does not begin with a full revision"
+    return found.group(0)
+
+
+def _quiet_env():
+    import os
+
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GIT_OPTIONAL_LOCKS="0",
+                PYTHONHASHSEED="0")
+
+
+@pytest.fixture(scope="module")
+def baseline_trees(tmp_path_factory):
+    import io
+    import shutil
+    import tarfile
+
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", _baseline_revision()], cwd=str(_projection_pack()),
+        capture_output=True, check=True, timeout=600, env=_quiet_env()).stdout
+    trees = {}
+    for side in ("baseline", "candidate"):
+        root = tmp_path_factory.mktemp(side)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(root, filter="data")
+        trees[side] = root
+    for source in sorted((_projection_pack() / "tools").glob("*.py")):
+        shutil.copyfile(source, trees["candidate"] / "tools" / source.name)
+    return trees
+
+
+def _frame_lines_normalised(text):
+    """The one further normalisation SB §11 allows, for a real CLI process
+    only: the line number of a traceback frame in a pack tool,
+    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
+    paths, quoted source lines, the exception line, stdout and the exit status
+    are compared as they are."""
+    import re
+
+    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+
+
+def _answer_text(done, root, *, cli=False):
+    """A process's answer, LOSSLESSLY: its bytes decoded with no newline
+    translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
+    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
+    stdout = done.stdout.decode("utf-8", "surrogateescape")
+    stderr = done.stderr.decode("utf-8", "surrogateescape")
+    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
+            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+    return _frame_lines_normalised(text) if cli else text
+
+
+def _assert_the_frame_line_normalisation_is_narrow():
+    """Its control: two tracebacks that differ only in a tool frame's line
+    number read the same; a different exception line, a different quoted
+    source line, or a line number outside a tool frame do not."""
+    def traceback(line, source="print(x[:48])", last="TypeError: 'int' object is not subscriptable",
+                  where='"<ROOT>/tools/qualification.py"'):
+        return (f"exit 1\n--- stdout\n--- stderr\nTraceback (most recent call last):\n"
+                f"  File {where}, line {line}, in _cli\n    {source}\n{last}\n")
+
+    assert _frame_lines_normalised(traceback(923)) == _frame_lines_normalised(traceback(930))
+    assert "line <LINE>, in _cli" in _frame_lines_normalised(traceback(923))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, last="ValueError: 'int' object is not subscriptable"))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, source="print(x[:49])"))
+    assert _frame_lines_normalised(traceback(5, where='"<ROOT>/other.py"')) != (
+        _frame_lines_normalised(traceback(6, where='"<ROOT>/other.py"')))
+    assert _frame_lines_normalised("line 923\n") == "line 923\n"
+
+
+def _difference(answers) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(
+        answers["baseline"].splitlines(keepends=True),
+        answers["candidate"].splitlines(keepends=True), "2.6.0", "candidate", n=1))[:3000]
+
+
+def test_quarantine_blocker_is_visible_in_projection(tmp_path, baseline_trees, capsys):
+    import qualification
+    from backend_contract import grades_from_observations
+
+    _assert_the_frame_line_normalisation_is_narrow()
+    # ZERO COUNT: every projection CLI mode is 2.6.0's, byte for byte — no
+    # stray "quarantined: 0", no new line, no new unknown. The records include
+    # the three F1 records with their malformed wait removed.
+    clean_records = {
+        "clean": {"capability": "C", "actionable": ["next"], "waits": [QUARANTINE_GOOD_HUMAN]},
+        "falsy waits": {"capability": "C", "waits": {}},
+    }
+    for name, (record, _state, _finding) in F1_RECORDS.items():
+        clean_records[f"{name} admitted"] = dict(
+            record, waits=[w for w in record["waits"] if w is not QUARANTINE_BAD_KIND])
+    theme = next(lens for lens in projection.LENSES if lens)
+    modes = {
+        "PJ-1": ["."],
+        "PJ-2": [".", "--html"],
+        "PJ-3": [".", "--html", "--title", "T", "--theme", theme, "--accent", "#000000"],
+        "PJ-4": [".", "--contract", "PROJECT.yaml", "--continuation", "CONTINUATION.json",
+                 "--capacity", "CAPACITY.json"],
+        "PJ-1 by path": None,
+    }
+    for index, (name, record) in enumerate(clean_records.items()):
+        root = _quarantine_project(tmp_path / f"clean-{index}", record,
+                                   [_quarantine_row(), _quarantine_row(identity="x"),
+                                    _quarantine_row(task_class="U", pool_id=0)], discovery=True)
+        (root / "CAPACITY.json").write_text(json.dumps({
+            "pools": [{"pool_id": "p", "kind": "independent", "window": "weekly",
+                       "remaining": 10, "unit": "requests"}],
+            "reserve": {"coordinator": 1}}), encoding="utf-8")
+        for mode, argv in modes.items():
+            argv = [str(root)] if argv is None else argv
+            answers = {}
+            for side, tree in baseline_trees.items():
+                done = subprocess.run(
+                    [sys.executable, "-B", str(tree / "tools" / "projection.py"), *argv],
+                    cwd=str(root), capture_output=True, timeout=600, env=_quiet_env())
+                answers[side] = _answer_text(done, tree, cli=True)
+            assert "model routing" in answers["baseline"], (name, mode)
+            assert answers["candidate"] == answers["baseline"], f"{name} {mode}:\n" + (
+                _difference(answers))
+
+    # Rows set aside: the count leads the routing panel's unknowns, the panel's
+    # summary says it in the BAD tone, the findings follow the identities line,
+    # and every figure is the admitted rows' alone.
+    cases = {
+        "P2 and P4": ([_quarantine_row(), _quarantine_row(identity={"bogus": "x"}),
+                       _quarantine_row(pool_id=["x"])],
+                      ["line 2: P2 identity names a field nothing reads",
+                       "line 3: P4 pool_id is a non-empty list or object"]),
+        "ten P1": ([_quarantine_row()] + [_quarantine_row(configuration=5)] * 10,
+                   [f"line {n}: P1 configuration is not text" for n in range(2, 10)]
+                   + ["2 more"]),
+    }
+    for index, (name, (rows, listed)) in enumerate(cases.items()):
+        root = _quarantine_project(tmp_path / f"rows-{index}", rows=rows)
+        valid_only = tmp_path / f"valid-{index}.jsonl"
+        valid_only.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+        graded = qualification.qualifications_from_observations(valid_only)
+        priors = grades_from_observations(valid_only)
+        quarantined = len(rows) - 1
+
+        view = projection.project(root)
+        panel = _named_panel(view, "model routing and what its evidence supports")
+        assert panel.unknown[:1] == [
+            f"{quarantined} observation row(s) quarantined from {root / 'observations.jsonl'}; "
+            "closure blocked"], name
+        assert panel.summary == (f"{quarantined} quarantined; {len(graded)} configuration(s), "
+                                 f"{len(priors)} prior(s)"), name
+        assert panel.summary_tone == projection.Tone.BAD, name
+        rows_said = panel.rows()
+        labels = [line.label for line in rows_said]
+        assert [line.text for line in rows_said if line.label == "observations"] == ["1"], name
+        assert [c.value for c in panel.cells if c.label == "observations"] == ["1"], name
+        assert [c.value for c in panel.cells if c.label == "configuration-specific"] == [
+            str(len(graded))], name
+        at = labels.index("complete identities")
+        assert rows_said[at].text == "1 of 1", name
+        said = rows_said[at + 1:at + 1 + len(listed)]
+        assert [(line.text, line.tone, line.label, line.depth) for line in said] == [
+            (text, projection.Tone.MUTED, "quarantined", 1) for text in listed], name
+        assert "nothing reads. Known" not in panel.render(), (
+            f"{name}: the panel read a quarantined row's identity")
+        assert panel.unknown[0] in view.unknowns
+        assert projection._cli([str(root)]) == 1
+        capsys.readouterr()
+
+
+#: The module the counting code looks itself up in. A swapped-in code object
+#: runs with the INSTRUMENTED function's globals, where none of this file's
+#: names exist, so its state lives in one registry reachable from anywhere.
+_CALL_REGISTRY = "_projection_oracle_call_registry"
+
+
+def _call_registry():
+    import types
+
+    registry = sys.modules.get(_CALL_REGISTRY)
+    if registry is None:
+        registry = types.ModuleType(_CALL_REGISTRY)
+        registry.entries, registry.wrapper_codes = {}, set()
+
+        def dispatch(key, frame, args, kwargs):
+            counter, label, original = registry.entries[key]
+            # The immediate caller: the first frame that is neither a counting
+            # wrapper nor this registry, so nested counters agree about it.
+            caller = frame.f_back
+            while caller is not None and (caller.f_code in registry.wrapper_codes
+                                          or caller.f_globals.get("__name__") == _CALL_REGISTRY):
+                caller = caller.f_back
+            counter.record(label, caller.f_globals.get("__name__") if caller else None)
+            return original(*args, **kwargs)
+
+        dispatch.__module__ = _CALL_REGISTRY
+        registry.dispatch = dispatch
+        sys.modules[_CALL_REGISTRY] = registry
+    return registry
+
+
+def _counting_code(key, freevars, *, generator=False):
+    """The code of a function that records its call under `key` and delegates.
+    It has exactly as many free variables as the function it replaces (whose
+    closure cells must still fit), never uses them, and binds no name a free
+    variable could share. For a generator function it is itself a generator
+    (the interpreter refuses to swap one kind of code for the other), so the
+    call is recorded when the generator is first advanced — once, however
+    often it yields."""
+    lines = ["def _outer():"]
+    lines += [f"    {name} = None" for name in freevars]
+    lines.append("    def counted(*_counted_args, **_counted_kwargs):")
+    if freevars:
+        lines.append("        (" + ", ".join(freevars) + ",)")
+    lines.append(f"        {'yield from' if generator else 'return'} "
+                 f"__import__('sys').modules[{_CALL_REGISTRY!r}].dispatch("
+                 f"{key!r}, __import__('sys')._getframe(0), _counted_args, _counted_kwargs)")
+    lines.append("    return counted")
+    namespace = {}
+    exec("\n".join(lines), namespace)
+    return namespace["_outer"]().__code__
+
+
+class _CallCounter:
+    """Count CALLS to callables, however a caller reached them.
+
+    A plain function is instrumented AS AN OBJECT: a private copy keeps its
+    original code, and the function's own `__code__` is replaced by code that
+    records the call and delegates to the copy. Every existing reference — the
+    owner module's attribute, a direct import, an alias prebound in any other
+    module, a `functools.partial`, a method, a function-local import — is the
+    same object, so every call counts, once, at entry (a generator once, when
+    first advanced, however often it yields). A callable with no code object to swap (a C-level
+    wrapper such as `functools.lru_cache`) cannot be instrumented that way; for
+    it, the nearest equivalent is used — every module-level name in every
+    loaded module that holds it is replaced by a counting proxy. A watched
+    legacy call is held against `consumer` only when that module's own code is
+    the immediate caller. Setup that fails part-way is rolled back, and every
+    code object and name is restored on exit, whatever happened."""
+
+    def __init__(self, functions, *, legacy=(), consumer="projection"):
+        self.functions, self.legacy, self.consumer = functions, legacy, consumer
+        self.calls = {label: 0 for label in functions}
+        self.legacy_from_consumer = []
+        self._undo = []
+
+    def record(self, label, caller):
+        self.calls[label] += 1
+        if label in self.legacy and caller == self.consumer:
+            self.legacy_from_consumer.append(label)
+
+    def __enter__(self):
+        import types
+
+        registry = _call_registry()
+        try:
+            for label, function in self.functions.items():
+                if isinstance(function, types.FunctionType):
+                    self._instrument(registry, label, function)
+                elif callable(function):
+                    self._replace_names(label, function)
+                else:
+                    raise TypeError(f"{label} is not callable, so it cannot be counted")
+        except BaseException:
+            self._restore()
+            raise
+        return self
+
+    def _instrument(self, registry, label, function):
+        import inspect
+        import types
+
+        if function.__code__.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
+            raise TypeError(f"{label} is a coroutine function; nothing here counts one")
+        original = types.FunctionType(function.__code__, function.__globals__, function.__name__,
+                                      function.__defaults__, function.__closure__)
+        original.__kwdefaults__ = function.__kwdefaults__
+        original.__qualname__ = function.__qualname__
+        key = f"{id(self)}:{label}"
+        code = _counting_code(key, function.__code__.co_freevars,
+                              generator=bool(function.__code__.co_flags & inspect.CO_GENERATOR))
+        registry.entries[key] = (self, label, original)
+        registry.wrapper_codes.add(code)
+        saved = function.__code__
+        function.__code__ = code
+
+        def undo():
+            function.__code__ = saved
+            registry.entries.pop(key, None)
+            registry.wrapper_codes.discard(code)
+        self._undo.append(undo)
+
+    def _replace_names(self, label, function):
+        def proxy(*args, **kwargs):
+            caller = sys._getframe(1).f_globals.get("__name__")
+            self.record(label, caller)
+            return function(*args, **kwargs)
+
+        for module in list(sys.modules.values()):
+            namespace = getattr(module, "__dict__", None)
+            if not isinstance(namespace, dict):
+                continue
+            for name, value in list(namespace.items()):
+                if value is function:
+                    namespace[name] = proxy
+                    self._undo.append(
+                        lambda namespace=namespace, name=name: namespace.__setitem__(
+                            name, function))
+
+    def _restore(self):
+        while self._undo:
+            self._undo.pop()()
+
+    def __exit__(self, *exc):
+        self._restore()
+        return False
+
+
+def test_one_coordinator_reading_feeds_every_projection_state_surface(
+        tmp_path, monkeypatch, capsys):
+    import inspect
+
+    import console
+    import live_dashboard
+    from errors import GateRefusal
+
+    # 2.6.0 first: `load` refuses each record, and the admitted part alone
+    # derives the state a liveness-only change would leak onto the headline.
+    roots = {}
+    for name, (record, admitted_state, _finding) in F1_RECORDS.items():
+        root = _quarantine_project(tmp_path / name, record)
+        with pytest.raises(GateRefusal):
+            continuation.load(root / "CONTINUATION.json")
+        admitted = dict(record, waits=[w for w in record["waits"] if w is not QUARANTINE_BAD_KIND])
+        (tmp_path / f"{name}-admitted.json").write_text(json.dumps(admitted), encoding="utf-8")
+        alone = continuation.derive(continuation.load(tmp_path / f"{name}-admitted.json"),
+                                    relative_to=root)
+        assert alone.state == admitted_state, name
+        roots[name] = root
+
+    # The derive-raise variant's record (asserted at the end): it loads with one
+    # finding once the quarantine reader exists, and its admitted part makes
+    # `derive` raise — here, on 2.6.0's own reader.
+    broken_wait = {"job_id": "j", "kind": "path_exists", "expects": "a report",
+                   "path": "missing.md", "not_beyond_seconds": 600, "pid": "++5"}
+    raising = _quarantine_project(tmp_path / "derive-raises",
+                                  {"capability": "C", "waits": [QUARANTINE_BAD_KIND, broken_wait]})
+    (tmp_path / "derive-raises-admitted.json").write_text(
+        json.dumps({"capability": "C", "waits": [broken_wait]}), encoding="utf-8")
+    admitted = continuation.load(tmp_path / "derive-raises-admitted.json")
+    with pytest.raises(ValueError) as failure:
+        continuation.derive(admitted, relative_to=raising)
+
+    # The instrument, shown able to see what it looks for: 2.6.0's projection
+    # calls the legacy reader from its own code.
+    import functools
+    import types
+
+    # THE INSTRUMENT ITSELF, pinned, before it is trusted with projection.
+    owner = types.ModuleType("counter_owner")
+    third = types.ModuleType("counter_third")
+    consumer = types.ModuleType("counter_consumer")
+    monkeypatch.setitem(sys.modules, "counter_owner", owner)
+    monkeypatch.setitem(sys.modules, "counter_third", third)
+    monkeypatch.setitem(sys.modules, "counter_consumer", consumer)
+    exec("def target(value=1):\n    return value\n"
+         "def pairs():\n    yield 1\n    yield 2\n", owner.__dict__)
+    target, pairs = owner.target, owner.pairs
+    target_code = target.__code__
+    third.alias = target                                   # prebound in a third module
+    bound = functools.partial(target, 7)                   # a partial made beforehand
+    exec("from counter_third import alias\n"
+         "def call_alias():\n    return alias(2)\n"
+         "def call_local():\n    from counter_third import alias as local\n    return local(3)\n"
+         "class Holder:\n    def method(self):\n        return alias(4)\n",
+         consumer.__dict__)
+
+    # Every way of reaching the function counts, one call each, and the
+    # caller is the module whose code made the call.
+    with _CallCounter({"target": target}, legacy=("target",),
+                      consumer="counter_consumer") as counter:
+        assert owner.target(1) == 1
+        assert third.alias(1) == 1
+        assert bound() == 7
+        assert consumer.call_alias() == 2
+        assert consumer.call_local() == 3
+        assert consumer.Holder().method() == 4
+    assert counter.calls == {"target": 6}
+    assert counter.legacy_from_consumer == ["target", "target", "target"]
+    assert target.__code__ is target_code
+
+    # A generator is one call however often it yields; a cached C-level
+    # wrapper, which has no code to swap, is two calls when called twice.
+    @functools.lru_cache(maxsize=None)
+    def cached(value):
+        return value
+
+    owner.cached, consumer.cached = cached, cached
+    with _CallCounter({"cached": cached, "pairs": pairs}) as counter:
+        consumer.cached(1)
+        owner.cached(1)                                    # a cache hit, still a call
+        assert list(pairs()) == [1, 2]
+    assert counter.calls == {"cached": 2, "pairs": 1}
+    assert (owner.cached, consumer.cached) == (cached, cached)
+
+    # Two counters nested on one function both count, and both unwind.
+    with _CallCounter({"target": target}) as outer:
+        target()
+        with _CallCounter({"target": target}, legacy=("target",),
+                          consumer="counter_consumer") as inner:
+            consumer.call_alias()
+        target()
+    assert (outer.calls, inner.calls) == ({"target": 3}, {"target": 1})
+    assert inner.legacy_from_consumer == ["target"]
+    assert target.__code__ is target_code
+
+    # Setup that fails part-way rolls back everything it had already done.
+    with pytest.raises(TypeError):
+        with _CallCounter({"target": target, "cached": cached, "nothing": 42}):
+            raise AssertionError("the block ran after a failed setup")
+    assert target.__code__ is target_code
+    assert (owner.cached, consumer.cached) == (cached, cached)
+    assert target(5) == 5 and not sys.modules[_CALL_REGISTRY].entries
+
+    load_with_quarantine = _new_continuation_name("load_with_quarantine")
+    derive_with_quarantine = _new_continuation_name("derive_with_quarantine")
+
+    for name, root in roots.items():
+        record_path = root / "CONTINUATION.json"
+        finding = F1_RECORDS[name][2]
+        count_entry = f"1 wait entry quarantined from {record_path}; closure blocked"
+
+        with _CallCounter({
+                "load_with_quarantine": load_with_quarantine,
+                "derive_with_quarantine": derive_with_quarantine,
+                "load": continuation.load, "derive": continuation.derive},
+                legacy=("load", "derive")) as counter:
+            view = projection.project(root)
+        assert {label: counter.calls[label] for label in (
+            "load_with_quarantine", "derive_with_quarantine")} == {
+            "load_with_quarantine": 1, "derive_with_quarantine": 1}, name
+        assert counter.legacy_from_consumer == [], (
+            f"{name}: projection still calls the legacy reader")
+
+        liveness = _named_panel(view, "coordinator state")
+        states = _named_panel(view, "the states this reading can report")
+        lines = liveness.rows()
+        at = [line.label for line in lines].index("state")
+        # S1, S6: the headline and its rendered line.
+        assert view.headline.partition(":")[0] == State.RECOVERY_REQUIRED, name
+        assert f"\n  {view.headline}\n" in view.render(), name
+        # S2: the vocabulary names RECOVERY_REQUIRED, and only it.
+        assert [line.label for line in states.rows() if line.text == "THIS ONE"] == [
+            State.RECOVERY_REQUIRED], name
+        # S3, S4, S5: the liveness state, summary, and the why that leads with the count.
+        assert lines[at].text == State.RECOVERY_REQUIRED, name
+        assert liveness.summary == State.RECOVERY_REQUIRED, name
+        assert lines[at + 1].text.startswith(
+            "1 wait entry quarantined; closure blocked. Of the admitted part alone: "), name
+        # The finding is said right after the why and before the wake line.
+        assert (lines[at + 2].text, lines[at + 2].label, lines[at + 2].tone,
+                lines[at + 2].depth) == (finding, "quarantined", projection.Tone.MUTED, 1), name
+        assert lines[at + 3].text == "COORDINATOR_WAKE_REQUIRED", name
+        # S7, S8: the page's state paragraph and its verdict class.
+        body = projection.render_body(view)
+        assert f"<p class=state>{State.RECOVERY_REQUIRED}</p>" in body, name
+        assert "<div class='cmd v-bad'>" in body, name
+        # S9: never the waiting instruction, which belongs to one other state.
+        assert view.next_action != "wait — see the deadline above", name
+        # The count: the liveness panel's first unknown, once in the view, once
+        # in the attention list.
+        assert liveness.unknown[:1] == [count_entry], name
+        assert [u for u in view.unknowns if u.startswith("1 wait entry quarantined from")] == [
+            count_entry], name
+        assert [line.text for line in view.attention].count(
+            f"coordinator state — {count_entry}") == 1, name
+        # No job cell for the quarantined entry; the admitted wait keeps its own.
+        jobs = [cell.fields.get("job") for cell in view.figure_of("job")]
+        assert "x" not in jobs, name
+        assert jobs == (["human"] if name == "F1c" else []), name
+        # S10: the console's site, not edited, reads the same state.
+        (site,) = console.survey([root])
+        assert (site.state, site.tone) == (State.RECOVERY_REQUIRED, projection.Tone.BAD), name
+        # S11: the live dashboard, for the same root.
+        registry = tmp_path / f"{name}-registry.json"
+        registry.write_text(json.dumps({"projects": [{"name": name, "root": str(root)}]}),
+                            encoding="utf-8")
+        (row,) = live_dashboard.build_snapshot(registry, now=QUARANTINE_T0)["projects"]
+        assert row["state"] == State.RECOVERY_REQUIRED, name
+        # S12: both exit statuses.
+        assert projection._cli([str(root)]) == 1, name
+        assert console._cli([str(root)]) == 1, name
+        capsys.readouterr()
+
+    # THE DERIVE-RAISE VARIANT: the record loads with one finding and its
+    # admitted part makes `derive` raise. The count is not lost behind the
+    # exception: it is the first unknown, the derivation failure the second.
+    root = raising
+    view = projection.project(root)
+    liveness = _named_panel(view, "coordinator state")
+    assert liveness.unknown[:2] == [
+        f"1 wait entry quarantined from {root / 'CONTINUATION.json'}; closure blocked",
+        f"the continuation record could not be derived: {failure.value}"]
+    assert view.headline == projection._headline(None)
+    assert inspect.signature(projection._headline).parameters["record"].default is (
+        inspect.Parameter.empty)
+    assert projection._cli([str(root)]) == 1
+    assert console._cli([str(root)]) == 1
+    capsys.readouterr()

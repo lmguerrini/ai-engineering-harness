@@ -795,3 +795,543 @@ def test_a_fifo_record_is_refused_without_blocking(tmp_path):
     with pytest.raises(PreconditionError) as caught:
         _watched(lambda: continuation.load(fifo, max_bytes=1024))
     assert "not a regular file" in caught.value.render()
+
+
+# --- per-entry quarantine of waits (D36) ------------------------------------------------
+#
+# `load_with_quarantine` admits a record whose only defect is one or more
+# malformed `waits` list entries, and returns one finding per entry it set
+# aside. Everything `load` accepts it accepts identically, with no finding;
+# everything else `load` refuses it refuses with the same exception. A record
+# read with findings is never saved, because saving it would drop them. The new
+# names are reached inside each test, so their absence fails that test only.
+
+QUARANTINE_GOOD = {"job_id": "human", "kind": "human", "expects": "a decision",
+                   "declared_at": "2026-05-01T00:00:00+00:00"}
+QUARANTINE_BAD_KIND = {"job_id": "x", "kind": "bogus-kind", "expects": "e"}
+QUARANTINE_NO_EXPECTS = {"job_id": "y", "kind": "human"}
+QUARANTINE_NOW = "2026-05-02T00:00:00+00:00"
+_NO_WAITS = object()
+
+
+def _new_name(module, name):
+    """A name this release adds, reached inside the test that needs it."""
+    found = getattr(module, name, None)
+    assert found is not None, f"{module.__name__}.{name} does not exist"
+    return found
+
+
+def _signature_of(function):
+    """Each parameter as (name, kind, default, annotation source text), and the
+    return annotation's source text. The modules postpone annotations, so an
+    annotation IS its source text, quotes included where the source has them."""
+    import inspect
+
+    signature = inspect.signature(function)
+    return ([(p.name, p.kind.name,
+              "MISSING" if p.default is inspect.Parameter.empty else repr(p.default),
+              p.annotation) for p in signature.parameters.values()],
+            signature.return_annotation)
+
+
+def _w(waits=_NO_WAITS, **fields):
+    document = {"capability": "C"}
+    if waits is not _NO_WAITS:
+        document["waits"] = waits
+    document.update(fields)
+    return document
+
+
+#: The records `load` accepts, falsy `waits` of every kind included.
+LOAD_ACCEPTS = {
+    "W0": _w(), "W1": _w({}), "W2": _w(None), "W3": _w(""), "W4": _w(0), "W5": _w([]),
+    "W6": _w(False), "W7": _w(0.0), "W12": _w([QUARANTINE_GOOD]),
+    "W18": _w(blockers={}), "W19": _w(blockers=""),
+}
+
+#: The records `load` refuses for a reason the wait partition does not cover.
+#: A truthy non-list `waits`, and a malformed wait in a record that has a
+#: whole-record defect as well, stay whole-record refusals.
+LOAD_REFUSES = {
+    "W8": _w("ab"), "W9": _w({"a": 1}), "W10": _w(5), "W11": _w(True),
+    "W17": _w(QUARANTINE_GOOD),
+    "W20": _w([QUARANTINE_BAD_KIND, QUARANTINE_GOOD], blockers=[{"kind": 5}]),
+    "W21": _w([QUARANTINE_BAD_KIND], actionable=[[]]),
+    "W22": {"waits": [QUARANTINE_BAD_KIND]},
+    "W24": _w([QUARANTINE_NO_EXPECTS], budgets="x"),
+    "missing capability": {"waits": []},
+    "malformed blocker": _w(blockers=[{"kind": 5}]),
+}
+
+#: The records whose malformed entries are quarantined, with the exact findings
+#: and the entries that remain.
+QUARANTINED_WAITS = {
+    "W13": ([QUARANTINE_GOOD, {}],
+            ("wait entry 2: TypeError: the entry does not have the fields a wait has",), [0]),
+    "W14": (["x"], ("wait entry 1: PreconditionError: a saved wait is an object",), []),
+    "W15": ([dict(QUARANTINE_GOOD, bogus=1)],
+            ("wait entry 1 (job_id human): TypeError: the entry does not have the fields a "
+             "wait has",), []),
+    "W16": ([dict(QUARANTINE_GOOD, job_id="no spaces allowed")],
+            ("wait entry 1: IntegrityError: a job id must be a short stable name",), []),
+    "W23": ([QUARANTINE_BAD_KIND, QUARANTINE_GOOD, QUARANTINE_NO_EXPECTS],
+            ("wait entry 1 (job_id x): IntegrityError: no such wait kind",
+             "wait entry 3 (job_id y): TypeError: the entry does not have the fields a wait has"),
+            [1]),
+    "bad before good": ([QUARANTINE_BAD_KIND, QUARANTINE_GOOD],
+                        ("wait entry 1 (job_id x): IntegrityError: no such wait kind",), [1]),
+}
+
+
+def _write_json(path, document):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def _assert_same_record(found, expected):
+    """Field by field, and type by type: a tuple that comes back a list is a
+    different record even where `==` would forgive it."""
+    import dataclasses
+
+    for field in dataclasses.fields(ContinuationRecord):
+        mine, theirs = getattr(found, field.name), getattr(expected, field.name)
+        assert mine == theirs, field.name
+        assert type(mine) is type(theirs), field.name
+    assert [type(w) for w in found.waits] == [type(w) for w in expected.waits]
+    assert [type(b.blocks) for b in found.blockers] == [type(b.blocks) for b in expected.blockers]
+
+
+def _sha256(path):
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _filesystem_verbs():
+    """Every way `os`, `os.path`, `pathlib`, `io`, `builtins` and `shutil` read,
+    probe, create or change a path — checked against what each module exposes
+    on this interpreter; a verb a platform lacks (the xattr calls on macOS, for
+    one) is simply not there to guard."""
+    import builtins
+    import io
+    import pathlib
+    import shutil
+
+    path_verbs = ("mkdir", "write_text", "write_bytes", "touch", "open", "read_text",
+                  "read_bytes", "exists", "is_file", "is_dir", "is_symlink", "is_mount",
+                  "is_junction", "is_block_device", "is_char_device", "is_fifo", "is_socket",
+                  "stat", "lstat", "resolve", "absolute", "cwd", "readlink", "iterdir", "glob",
+                  "rglob", "walk", "samefile", "unlink", "rmdir", "rename", "replace",
+                  "symlink_to", "hardlink_to", "chmod", "lchmod", "owner", "group", "copy",
+                  "copy_into", "move", "move_into")
+    os_verbs = ("open", "mkdir", "makedirs", "stat", "lstat", "fstat", "statvfs", "fstatvfs",
+                "access", "listdir", "scandir", "readlink", "walk", "fwalk", "rename",
+                "renames", "replace", "remove", "removedirs", "rmdir", "unlink", "chmod",
+                "lchmod", "chown", "lchown", "chflags", "lchflags", "utime", "link", "symlink",
+                "truncate", "pathconf", "getxattr", "listxattr", "setxattr", "removexattr",
+                "mkfifo", "mknod", "chdir", "getcwd", "getcwdb")
+    os_path_verbs = ("exists", "lexists", "isfile", "isdir", "islink", "ismount",
+                     "isjunction", "isdevdrive", "realpath", "getsize", "getmtime",
+                     "getatime", "getctime", "samefile")
+    shutil_verbs = ("copyfile", "copy", "copy2", "copystat", "copymode", "copytree", "move",
+                    "rmtree", "disk_usage")
+    return ([(pathlib.Path, verb, f"Path.{verb}") for verb in path_verbs]
+            + [(os, verb, f"os.{verb}") for verb in os_verbs]
+            + [(os.path, verb, f"os.path.{verb}") for verb in os_path_verbs]
+            + [(shutil, verb, f"shutil.{verb}") for verb in shutil_verbs]
+            + [(builtins, "open", "open"), (io, "open", "io.open"),
+               (io, "open_code", "io.open_code"),
+               (io, "FileIO", "io.FileIO")])
+
+
+class _no_filesystem_calls:
+    """Every read, metadata and write verb replaced by one that RECORDS the call
+    and raises, for the duration of the block. Recorded as well as raised, so
+    a caller that swallows the error is still caught by the record."""
+
+    def __init__(self, monkeypatch):
+        self.monkeypatch = monkeypatch
+        self.touched = []
+
+    def __enter__(self):
+        self.context = self.monkeypatch.context()
+        patched = self.context.__enter__()
+        for owner, verb, label in _filesystem_verbs():
+            if hasattr(owner, verb):
+                patched.setattr(owner, verb, self._refusing(label))
+        # A path's cached `info` reads the filesystem when asked (Python 3.14).
+        if isinstance(getattr(__import__("pathlib").Path, "info", None), property):
+            refuse = self._refusing("Path.info")
+            patched.setattr(__import__("pathlib").Path, "info",
+                            property(lambda path: refuse()))
+        return self.touched
+
+    def __exit__(self, *exc):
+        return self.context.__exit__(*exc)
+
+    def _refusing(self, label):
+        def refuse(*args, **kwargs):
+            self.touched.append(label)
+            raise AssertionError(f"{label} was called before the refusal")
+        return refuse
+
+
+def test_quarantined_wait_round_trips_without_silent_loss(tmp_path, monkeypatch):
+    """A record read with quarantined entries cannot be written back: the
+    refusal comes before any filesystem call, so an existing target keeps its
+    bytes and an absent one — even its directory — stays absent. Reading the
+    original again gives the same findings, because nothing was lost."""
+    import pathlib
+
+    # THE INSTRUMENT FIRST: a saver that probes its target — a `readlink`, an
+    # `lstat`, an `exists` — swallows whatever happens and then raises the
+    # expected refusal is still caught, because the guard records each call.
+    # This is the pre-refusal `readlink` mutant, demonstrated at the instrument.
+    import io
+
+    probed = tmp_path / "probed.json"
+
+    def probing_saver():
+        for probe in (lambda: os.readlink(probed), lambda: pathlib.Path(probed).readlink(),
+                      lambda: probed.lstat(), lambda: os.path.exists(probed),
+                      lambda: probed.is_symlink(), lambda: io.open(probed, "rb"),
+                      lambda: os.statvfs(probed),
+                      lambda: io.FileIO(probed)):
+            try:
+                probe()
+            except BaseException:
+                pass
+        raise PreconditionError("refused")
+
+    with _no_filesystem_calls(monkeypatch) as probes:
+        with pytest.raises(PreconditionError):
+            probing_saver()
+    assert probes == ["os.readlink", "Path.readlink", "Path.lstat", "os.path.exists",
+                      "Path.is_symlink", "io.open", "os.statvfs", "io.FileIO"]
+
+    from errors import GateRefusal
+
+    # 2.6.0 first: `load` refuses every one of these records, and accepts each
+    # once its malformed entries are removed.
+    for name, (waits, findings, kept) in QUARANTINED_WAITS.items():
+        source = _write_json(tmp_path / name / "CONTINUATION.json", _w(waits))
+        with pytest.raises(GateRefusal):
+            continuation.load(source)
+        continuation.load(_write_json(tmp_path / name / "REDUCED.json",
+                                      _w([waits[index] for index in kept])))
+
+    load_with_quarantine = _new_name(continuation, "load_with_quarantine")
+    save_with_quarantine = _new_name(continuation, "save_with_quarantine")
+    # The frozen signatures and exports (SB §3).
+    assert _signature_of(load_with_quarantine) == (
+        [("path", "POSITIONAL_OR_KEYWORD", "MISSING", "str | Path"),
+         ("max_bytes", "KEYWORD_ONLY", "None", "int | None")],
+        "'tuple[ContinuationRecord, tuple[str, ...]]'")
+    assert _signature_of(save_with_quarantine) == (
+        [("record", "POSITIONAL_OR_KEYWORD", "MISSING", "ContinuationRecord"),
+         ("quarantined", "POSITIONAL_OR_KEYWORD", "MISSING", "'tuple[str, ...]'"),
+         ("path", "POSITIONAL_OR_KEYWORD", "MISSING", "str | Path")], "Path")
+    for exported in ("load_with_quarantine", "save_with_quarantine", "derive_with_quarantine"):
+        assert exported in continuation.__all__, exported
+
+    for name, (waits, findings, kept) in QUARANTINED_WAITS.items():
+        source = tmp_path / name / "CONTINUATION.json"
+        record, found = load_with_quarantine(source)
+        assert found == findings, name
+        assert all(type(finding) is str and len(finding) <= 200 for finding in found)
+        _assert_same_record(record, continuation.load(tmp_path / name / "REDUCED.json"))
+
+        existing = _write_json(tmp_path / name / "existing.json", {"previous": "bytes"})
+        before = _sha256(existing)
+        fresh = tmp_path / name / "not-yet-created" / "CONTINUATION.json"
+
+        # NO FILESYSTEM CALL AT ALL before the refusal (SB §6.4): not a write,
+        # and not a read or a metadata probe of the target either.
+        with _no_filesystem_calls(monkeypatch) as touched:
+            for target in (existing, fresh):
+                with pytest.raises(PreconditionError) as refusal:
+                    save_with_quarantine(record, found, target)
+                assert refusal.value.cause == (
+                    "a record read with quarantined wait entries is not saved, because saving "
+                    "it would drop them")
+                assert refusal.value.detail == {"path": str(target),
+                                                "quarantined": len(findings)}
+        assert touched == [], f"{name}: filesystem calls before the refusal: {touched}"
+        assert _sha256(existing) == before
+        assert not fresh.parent.exists()
+        assert load_with_quarantine(source)[1] == findings, "reading again lost a finding"
+
+    # With nothing quarantined it IS `save`: the same bytes and the same return.
+    record = continuation.load(_write_json(tmp_path / "clean" / "CONTINUATION.json",
+                                           _w([QUARANTINE_GOOD], actionable=["next"])))
+    written = save_with_quarantine(record, (), tmp_path / "via-new" / "CONTINUATION.json")
+    legacy = continuation.save(record, tmp_path / "via-save" / "CONTINUATION.json")
+    assert written == tmp_path / "via-new" / "CONTINUATION.json"
+    assert written.read_bytes() == legacy.read_bytes()
+
+
+def test_wait_quarantine_reader_equals_load_on_every_record_load_accepts(tmp_path):
+    """Falsy `waits` of every kind, a clean wait, falsy blockers, and a record
+    as full as the pack writes: the same record, field by field and type by
+    type, and no finding; and with no finding the derivation is `derive`'s."""
+    records = {name: _write_json(tmp_path / name / "CONTINUATION.json", document)
+               for name, document in LOAD_ACCEPTS.items()}
+    full = tmp_path / "full"
+    full.mkdir()
+    (full / "done.md").write_text("a report", encoding="utf-8")
+    records["full"] = continuation.save(ContinuationRecord(
+        capability="CAP-FULL", updated_at="2026-05-01T12:00:00+00:00",
+        actionable=("first", "second"),
+        waits=(Wait(job_id="human", kind=WaitKind.HUMAN, expects="a decision",
+                    declared_at="2026-05-01T00:00:00+00:00"),
+               Wait(job_id="report", kind=WaitKind.PATH_EXISTS, expects="a report",
+                    path="done.md", not_beyond_seconds=600,
+                    declared_at="2026-05-01T00:00:00+00:00")),
+        blockers=(Blocker(kind="human", detail="a decision", hitl_row=2, blocks=("second",)),
+                  Blocker(kind="capacity", detail="a window", pool_id="p")),
+        record_path="governance.md", budgets={"cycles": {"used": 1, "ceiling": 3}},
+        evidence={"candidate": "abc", "suite": "green"}), full / "CONTINUATION.json")
+
+    expectations = {name: continuation.load(path) for name, path in records.items()}
+
+    load_with_quarantine = _new_name(continuation, "load_with_quarantine")
+    derive_with_quarantine = _new_name(continuation, "derive_with_quarantine")
+    assert _signature_of(derive_with_quarantine) == (
+        [("record", "POSITIONAL_OR_KEYWORD", "MISSING", "ContinuationRecord"),
+         ("quarantined", "POSITIONAL_OR_KEYWORD", "MISSING", "'tuple[str, ...]'"),
+         ("relative_to", "KEYWORD_ONLY", "'.'", "str | Path"),
+         ("now", "KEYWORD_ONLY", "None", "str | None")], "LivenessReport")
+    for name, path in records.items():
+        expected = expectations[name]
+        record, findings = load_with_quarantine(path)
+        assert findings == (), name
+        _assert_same_record(record, expected)
+        assert derive_with_quarantine(record, (), relative_to=path.parent,
+                                      now=QUARANTINE_NOW) == continuation.derive(
+            expected, relative_to=path.parent, now=QUARANTINE_NOW), name
+
+
+# --- the 2.6.0 answer differential (the baseline trees) -------------------------------
+#
+# Defined here rather than shared, because the shared fixture module is not this
+# file's to edit. Both trees are `git archive` of the manifest's
+# `baseline_revision`; the candidate takes this working tree's `tools/*.py`.
+# Both sides run with one hash seed; the only text normalisation is each tree's
+# own root -> `<ROOT>`.
+
+def _baseline_revision() -> str:
+    import re
+
+    stated = str(json.loads((PACK_TOOLS.parent / "PACK_MANIFEST.json").read_text(
+        encoding="utf-8")).get("baseline_revision") or "")
+    found = re.match(r"[0-9a-f]{40}", stated)
+    assert found, "PACK_MANIFEST.json baseline_revision does not begin with a full revision"
+    return found.group(0)
+
+
+def _quiet_env():
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GIT_OPTIONAL_LOCKS="0",
+                PYTHONHASHSEED="0")
+
+
+@pytest.fixture(scope="module")
+def baseline_trees(tmp_path_factory):
+    import io
+    import shutil
+    import tarfile
+
+    archive = subprocess.run(
+        ["git", "archive", "--format=tar", _baseline_revision()], cwd=str(PACK_TOOLS.parent),
+        capture_output=True, check=True, timeout=600, env=_quiet_env()).stdout
+    trees = {}
+    for side in ("baseline", "candidate"):
+        root = tmp_path_factory.mktemp(side)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+            bundle.extractall(root, filter="data")
+        trees[side] = root
+    for source in sorted(PACK_TOOLS.glob("*.py")):
+        shutil.copyfile(source, trees["candidate"] / "tools" / source.name)
+    return trees
+
+
+def _on_both(trees, argv, *, cwd):
+    """`argv(tools, side)` run on each tree as its own interpreter."""
+    answers = {}
+    for side, root in trees.items():
+        command = argv(root / "tools", side)
+        done = subprocess.run([sys.executable, "-B", *command], cwd=str(cwd),
+                              capture_output=True, timeout=600, env=_quiet_env())
+        # A real CLI process is a tool file run directly; a `-c` script is not.
+        answers[side] = _answer_text(done, root, cli=command[0] != "-c")
+    return answers
+
+
+def _frame_lines_normalised(text):
+    """The one further normalisation SB §11 allows, for a real CLI process
+    only: the line number of a traceback frame in a pack tool,
+    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
+    paths, quoted source lines, the exception line, stdout and the exit status
+    are compared as they are."""
+    import re
+
+    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+
+
+def _answer_text(done, root, *, cli=False):
+    """A process's answer, LOSSLESSLY: its bytes decoded with no newline
+    translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
+    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
+    stdout = done.stdout.decode("utf-8", "surrogateescape")
+    stderr = done.stderr.decode("utf-8", "surrogateescape")
+    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
+            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+    return _frame_lines_normalised(text) if cli else text
+
+
+def _assert_the_frame_line_normalisation_is_narrow():
+    """Its control: two tracebacks that differ only in a tool frame's line
+    number read the same; a different exception line, a different quoted
+    source line, or a line number outside a tool frame do not."""
+    def traceback(line, source="print(x[:48])", last="TypeError: 'int' object is not subscriptable",
+                  where='"<ROOT>/tools/qualification.py"'):
+        return (f"exit 1\n--- stdout\n--- stderr\nTraceback (most recent call last):\n"
+                f"  File {where}, line {line}, in _cli\n    {source}\n{last}\n")
+
+    assert _frame_lines_normalised(traceback(923)) == _frame_lines_normalised(traceback(930))
+    assert "line <LINE>, in _cli" in _frame_lines_normalised(traceback(923))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, last="ValueError: 'int' object is not subscriptable"))
+    assert _frame_lines_normalised(traceback(923)) != _frame_lines_normalised(
+        traceback(923, source="print(x[:49])"))
+    assert _frame_lines_normalised(traceback(5, where='"<ROOT>/other.py"')) != (
+        _frame_lines_normalised(traceback(6, where='"<ROOT>/other.py"')))
+    assert _frame_lines_normalised("line 923\n") == "line 923\n"
+
+
+def _difference(answers) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(
+        answers["baseline"].splitlines(keepends=True),
+        answers["candidate"].splitlines(keepends=True), "2.6.0", "candidate", n=1))[:3000]
+
+
+_LEGACY_RECORDS = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import continuation
+
+def raised(exc):
+    return {"raised": type(exc).__name__, "cause": getattr(exc, "cause", str(exc)),
+            "detail": repr(sorted(getattr(exc, "detail", {}).items()))}
+
+# Each side saves under ITS OWN tree root, so the returned path is compared
+# after the one root normalisation, like every other answer.
+saved_to = Path(sys.argv[1]).parent / "saved-records"
+records = json.loads(open(sys.argv[2], encoding="utf-8").read())
+out = {}
+for index, (name, path) in enumerate(records.items()):
+    entry = out[name] = {}
+    try:
+        record = continuation.load(path)
+    except Exception as exc:
+        entry["load"] = raised(exc)
+        continue
+    entry["load"] = repr(record)
+    try:
+        entry["derive"] = repr(continuation.derive(record, relative_to=Path(path).parent,
+                                                  now="2026-05-02T00:00:00+00:00"))
+    except Exception as exc:
+        entry["derive"] = raised(exc)
+    try:
+        target = continuation.save(record, saved_to / f"{index}" / "CONTINUATION.json")
+    except Exception as exc:
+        entry["save"] = raised(exc)
+    else:
+        # The saved file LOSSLESSLY: its bytes, not a text read that would
+        # forgive a CRLF or an encoding difference.
+        entry["save"] = {"returned": repr(target), "bytes": target.read_bytes().hex()}
+print(json.dumps(out, indent=1, sort_keys=True))
+"""
+
+
+def test_document_level_refusals_are_unchanged_by_the_wait_quarantine_reader(
+        tmp_path, baseline_trees):
+    """Everything `load` refuses outside the wait partition is refused with the
+    same exception: the same type, the same cause, the same detail. No
+    per-character or per-key finding for `"ab"` or `{"a": 1}`, and a record with
+    a bad wait AND a bad blocker keeps the wait's error, as `load` raises it."""
+    from errors import GateRefusal
+
+    _assert_the_frame_line_normalisation_is_narrow()
+    # 2.6.0 FIRST, on its own tree: `load`, `derive` (one fixed clock), `save`
+    # and both command-line modes over every wait fixture W0–W24 and the
+    # record-level refusals, against this tree's legacy functions.
+    everything = dict(LOAD_ACCEPTS, **LOAD_REFUSES)
+    everything.update({name: _w(waits) for name, (waits, _f, _k) in QUARANTINED_WAITS.items()})
+    paths = {name: str(_write_json(tmp_path / "legacy" / f"{index}" / "CONTINUATION.json",
+                                   document))
+             for index, (name, document) in enumerate(everything.items())}
+    for name, text in (("non-object", "[1]"), ("bad JSON", "{ not json")):
+        target = tmp_path / "legacy" / name.replace(" ", "-") / "CONTINUATION.json"
+        target.parent.mkdir(parents=True)
+        target.write_text(text, encoding="utf-8")
+        paths[name] = str(target)
+    paths["absent"] = str(tmp_path / "legacy" / "absent" / "CONTINUATION.json")
+    Path(paths["absent"]).parent.mkdir(parents=True)
+    manifest = _write_json(tmp_path / "legacy-records.json", paths)
+    answers = _on_both(baseline_trees, lambda tools, side: [
+        "-c", _LEGACY_RECORDS, str(tools), str(manifest)], cwd=tmp_path)
+    assert answers["baseline"].startswith("exit 0\n"), answers["baseline"][-2000:]
+    assert '"returned": "PosixPath(\'<ROOT>/saved-records/' in answers["baseline"]
+    assert '"raised"' in answers["baseline"]
+    assert answers["candidate"] == answers["baseline"], _difference(answers)
+
+    # CT-1 and CT-2 as the real processes (cwd = the record's directory, as the
+    # matrix runs them), stdout, stderr and exit status, on every record.
+    exits = {}
+    for name, path in paths.items():
+        where = Path(path).parent
+        for mode, argv in (("CT-1", ["CONTINUATION.json"]),
+                           ("CT-2", ["CONTINUATION.json", "--relative-to", "."])):
+            cli = _on_both(baseline_trees, lambda tools, side: [
+                str(tools / "continuation.py"), *argv], cwd=where)
+            assert cli["candidate"] == cli["baseline"], f"{mode} {name}:\n{_difference(cli)}"
+            exits[(mode, name)] = cli["baseline"].split("\n", 1)[0]
+    assert exits[("CT-1", "W12")] == "exit 3" and exits[("CT-1", "W0")] == "exit 0"
+
+    cases = {name: (_write_json(tmp_path / name.replace(" ", "-") / "CONTINUATION.json",
+                                document), {})
+             for name, document in LOAD_REFUSES.items()}
+    non_object = tmp_path / "non-object" / "CONTINUATION.json"
+    non_object.parent.mkdir()
+    non_object.write_text("[1]", encoding="utf-8")
+    bad_json = tmp_path / "bad-json" / "CONTINUATION.json"
+    bad_json.parent.mkdir()
+    bad_json.write_text("{ not json", encoding="utf-8")
+    cases.update({
+        "non-object": (non_object, {}),
+        "bad JSON": (bad_json, {}),
+        "absent": (tmp_path / "absent" / "CONTINUATION.json", {}),
+        "a bound that is not a number": (cases["W8"][0], {"max_bytes": True}),
+        "past the bound": (cases["W20"][0], {"max_bytes": 8}),
+    })
+    refusals = {}
+    for name, (path, options) in cases.items():
+        try:
+            continuation.load(path, **options)
+        except GateRefusal as exc:
+            refusals[name] = exc
+        else:
+            raise AssertionError(f"{name}: load accepted a record this case needs refused")
+
+    load_with_quarantine = _new_name(continuation, "load_with_quarantine")
+    for name, (path, options) in cases.items():
+        expected = refusals[name]
+        with pytest.raises(GateRefusal) as caught:
+            load_with_quarantine(path, **options)
+        assert type(caught.value) is type(expected), name
+        assert caught.value.cause == expected.cause, name
+        assert caught.value.detail == expected.detail, name
