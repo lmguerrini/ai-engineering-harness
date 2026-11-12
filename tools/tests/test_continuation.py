@@ -1167,35 +1167,49 @@ def _on_both(trees, argv, *, cwd):
     return answers
 
 
-def _frame_lines_normalised(text):
+def _frame_lines_normalised(stderr):
     """The one further normalisation SB §11 allows, for a real CLI process
-    only: the line number of a traceback frame in a pack tool,
-    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
-    paths, quoted source lines, the exception line, stdout and the exit status
-    are compared as they are."""
+    only and for STDERR only: inside an uncaught-exception traceback (a
+    `Traceback (most recent call last):` block and its indented lines), the line
+    number of a FRAME line of a pack tool — a line that starts with exactly two
+    spaces, `File "<ROOT>/tools/<name>.py", line <digits>, in <name>` — reads
+    `line <LINE>`. Frame paths, quoted source lines (indented further, even when
+    they contain such text), the exception line, every stderr line outside a
+    traceback block, all of stdout and the exit status are compared as they are."""
     import re
 
-    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+    frame = re.compile(r'^(  File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+(, in .*)$', re.M)
+    block = re.compile(r"^Traceback \(most recent call last\):\n(?: .*(?:\n|\Z))*", re.M)
+    return block.sub(lambda found: frame.sub(r"\1<LINE>\2", found.group(0)), stderr)
 
 
 def _answer_text(done, root, *, cli=False):
     """A process's answer, LOSSLESSLY: its bytes decoded with no newline
     translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
-    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
-    stdout = done.stdout.decode("utf-8", "surrogateescape")
-    stderr = done.stderr.decode("utf-8", "surrogateescape")
-    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
-            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
-    return _frame_lines_normalised(text) if cli else text
+    and — for a real CLI process — the traceback frame line numbers in STDERR
+    by `<LINE>` (stdout is never normalised)."""
+    def rooted(data):
+        return (data.decode("utf-8", "surrogateescape")
+                .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+
+    stdout, stderr = rooted(done.stdout), rooted(done.stderr)
+    if cli:
+        stderr = _frame_lines_normalised(stderr)
+    return f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
 
 
 def _assert_the_frame_line_normalisation_is_narrow():
     """Its control: two tracebacks that differ only in a tool frame's line
     number read the same; a different exception line, a different quoted
-    source line, or a line number outside a tool frame do not."""
+    source line, or a line number outside a tool frame do not; and the same
+    frame text in STDOUT, or outside a traceback block in stderr, is never
+    normalised."""
+    import pathlib
+    import types
+
     def traceback(line, source="print(x[:48])", last="TypeError: 'int' object is not subscriptable",
                   where='"<ROOT>/tools/qualification.py"'):
-        return (f"exit 1\n--- stdout\n--- stderr\nTraceback (most recent call last):\n"
+        return (f"Traceback (most recent call last):\n"
                 f"  File {where}, line {line}, in _cli\n    {source}\n{last}\n")
 
     assert _frame_lines_normalised(traceback(923)) == _frame_lines_normalised(traceback(930))
@@ -1207,6 +1221,31 @@ def _assert_the_frame_line_normalisation_is_narrow():
     assert _frame_lines_normalised(traceback(5, where='"<ROOT>/other.py"')) != (
         _frame_lines_normalised(traceback(6, where='"<ROOT>/other.py"')))
     assert _frame_lines_normalised("line 923\n") == "line 923\n"
+    # A quoted SOURCE line that contains frame-looking text is not a frame.
+    quoted = lambda number: traceback(  # noqa: E731
+        5, source=f'File "<ROOT>/tools/x.py", line {number}', where='"<ROOT>/tools/qualification.py"')
+    assert _frame_lines_normalised(quoted(10)) != _frame_lines_normalised(quoted(11))
+    assert f'    File "<ROOT>/tools/x.py", line 10\n' in _frame_lines_normalised(quoted(10))
+
+    # NEGATIVE CONTROLS: through the real composition, a real CLI process's
+    # stdout, and a location line in stderr outside a traceback block, keep
+    # their line numbers; only a stderr traceback frame is relaxed.
+    root = pathlib.Path("/nonexistent-root-for-the-control")
+
+    def answer(stdout, stderr):
+        done = types.SimpleNamespace(returncode=1, stdout=stdout.encode(), stderr=stderr.encode())
+        return _answer_text(done, root, cli=True)
+
+    def located(line):
+        return f'File "{root}/tools/x.py", line {line}\n'
+
+    assert answer(located(10), "") != answer(located(11), "")
+    assert answer(traceback(5, where='"<ROOT>/tools/x.py"'), "") != answer(
+        traceback(6, where='"<ROOT>/tools/x.py"'), "")
+    assert answer("", located(10)) != answer("", located(11))
+    assert answer("", traceback(5, where='"<ROOT>/tools/x.py"')) == answer(
+        "", traceback(6, where='"<ROOT>/tools/x.py"'))
+    assert answer("", "note\n" + located(10)) != answer("", "note\n" + located(11))
 
 
 def _difference(answers) -> str:

@@ -847,6 +847,8 @@ def _run_plain(tool: str, argv: list[str], cwd: Path) -> subprocess.CompletedPro
 #: `socket.socket.listen`. It reports on stderr, as a final line.
 _AUDIT_RUNNER = '''\
 import atexit
+import builtins
+import io
 import json
 import os
 import runpy
@@ -925,6 +927,68 @@ def recording_os_open(path, flags, mode=0o777, *, dir_fd=None):
 
 
 os.open = recording_os_open
+# The wrapper is `os.open` for the rest of the run, so it must also be what
+# `os.supports_dir_fd` says supports a descriptor: a tool that asks must get the
+# answer it would get unaudited.
+os.supports_dir_fd.add(recording_os_open)
+OPEN_SUPPORTS_DIR_FD = [os.open in os.supports_dir_fd]
+
+DEFERRED = [None]
+OPEN_CALL = [None]
+ORIGINAL_OPEN = builtins.open
+
+
+def descriptor_path(descriptor):
+    """Where an open descriptor points, resolved now; None when it cannot be told."""
+    try:
+        if not isinstance(descriptor, int) or isinstance(descriptor, bool) or descriptor < 0:
+            return None
+        if fcntl is not None and hasattr(fcntl, "F_GETPATH"):
+            return os.path.realpath(fd_path(descriptor))
+        return os.path.realpath(os.readlink("/proc/self/fd/%d" % descriptor))
+    except Exception:
+        return None
+
+
+def recording_open(*args, **kwargs):
+    """`open` / `io.open`, noting, for the duration of the call, the name and whether
+    an `opener` was given: the `open` audit event is emitted before any opener runs
+    and carries neither a `dir_fd` nor the opener's descriptor."""
+    previous = OPEN_CALL[0]
+    target = args[0] if args else kwargs.get("file")
+    opener = kwargs.get("opener", args[7] if len(args) > 7 else None)
+    try:
+        text = None if isinstance(target, int) else os.fsdecode(os.fspath(target))
+    except Exception:
+        text = None
+    if text is not None:
+        OPEN_CALL[0] = (text, opener is not None)
+        if opener is not None:
+            def checked(name, flags, _opener=opener, _text=text):
+                # The `open` event preceded this opener. It is resolved ONLY from
+                # the descriptor the opener RETURNS, after it returned: if the
+                # opener raises, or returns something that is not a descriptor
+                # whose path can be told, the event stays unresolved.
+                descriptor = _opener(name, flags)
+                entry = DEFERRED[0]
+                if entry is not None and entry[0] == _text:
+                    DEFERRED[0] = None
+                    RESOLVED[entry[1]] = [descriptor_path(descriptor)]
+                return descriptor
+
+            if len(args) > 7:
+                args = args[:7] + (checked,) + args[8:]
+            else:
+                kwargs["opener"] = checked
+    try:
+        return ORIGINAL_OPEN(*args, **kwargs)
+    finally:
+        OPEN_CALL[0] = previous
+        DEFERRED[0] = None
+
+
+builtins.open = recording_open
+io.open = recording_open
 
 
 def note(event, resolved=()):
@@ -938,21 +1002,35 @@ def hook(name, args):
     BUSY[0] = True
     try:
         if name == "open":
+            deferred = False
             path, mode, flags = args
             text = None if isinstance(path, int) or path is None else os.fsdecode(os.fspath(path))
             if text is None:
                 resolved = [None]
-            elif os.path.isabs(text):
-                resolved = [settle(text, None, True)]
             elif PENDING[0] is not None and PENDING[0][0] == text:
                 # The audit event does not carry `dir_fd`: only the wrapper around
                 # `os.open`, which saw the descriptor, can say where this name points.
                 resolved = [PENDING[0][1]]
+            elif OPEN_CALL[0] is not None and OPEN_CALL[0][0] == text and OPEN_CALL[0][1]:
+                # An `open(name, opener=...)`, a relative OR an absolute name: this event
+                # precedes the opener, which decides what is opened. Unresolved (hence a
+                # violation) until the descriptor the opener returns says, and for good
+                # if the opener raises or that descriptor's path cannot be told.
+                resolved = [None]
+                deferred = True
+            elif os.path.isabs(text):
+                resolved = [settle(text, None, True)]
+            elif OPEN_CALL[0] is not None and OPEN_CALL[0][0] == text and not OPEN_CALL[0][1]:
+                # A plain `open(name)`: no `dir_fd` and no opener, so it is
+                # cwd-relative by definition, and the cwd NOW is the one it uses.
+                resolved = [settle(text, None, True)]
             else:
                 # A relative name nobody resolved: never taken for a cwd-relative one.
                 resolved = [None]
             note(["open", str(path), mode if isinstance(mode, str) else "",
                   flags if isinstance(flags, int) else -1], resolved)
+            if deferred:
+                DEFERRED[0] = (text, len(RESOLVED) - 1)
         elif name in ("os.remove", "os.rmdir") and isinstance(args[-1], int) and args[-1] >= 0:
             # Removal by name relative to an open directory: record the directory
             # the descriptor refers to, so the path is judged, not the bare name.
@@ -1033,6 +1111,56 @@ def inject(kind):
         inside_fd = os.open(SPEC["root_dir"], os.O_RDONLY)
         os.close(os.open("inside-dirfd.txt", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=inside_fd))
         os.close(inside_fd)
+    elif kind == "relopen":
+        os.chdir(SPEC["root_dir"])
+        with open("plain-inside.txt", "w", encoding="utf-8") as handle:
+            handle.write("a plain relative open, cwd inside the root")
+        with open("opener-inside.txt", "w", encoding="utf-8",
+                  opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            handle.write("a relative open with an opener, inside the root")
+        with io.open("io-opener-inside.txt", "w", encoding="utf-8",
+                     opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            handle.write("io.open with an opener, inside the root")
+        outside_fd = os.open(SPEC["outside"], os.O_RDONLY)
+        try:
+            with open("opener-escaped.txt", "w", encoding="utf-8",
+                      opener=lambda name, flags: os.open(name, flags, 0o600, dir_fd=outside_fd)) as handle:
+                handle.write("the opener's descriptor is OUTSIDE the root")
+        finally:
+            os.close(outside_fd)
+        os.chdir(SPEC["outside"])
+        with open("plain-outside.txt", "w", encoding="utf-8") as handle:
+            handle.write("a plain relative open after the cwd left the root")
+    elif kind == "openerfd":
+        os.chdir(SPEC["root_dir"])
+
+        def fails(name, flags):
+            return os.open(name, flags & ~os.O_CREAT, 0o600)
+
+        try:
+            open("opener-raises.txt", "w", encoding="utf-8", opener=fails)
+        except OSError:
+            pass
+
+        def wrong_descriptor(name, flags):
+            os.close(os.open(name, flags, 0o600))
+            return os.open(SPEC["wrong_target"], os.O_WRONLY)
+
+        with open("wrong-inside.txt", "w", encoding="utf-8", opener=wrong_descriptor) as handle:
+            handle.write("the opener returned a descriptor to a file OUTSIDE the root")
+    elif kind == "absopener":
+        inside = os.path.join(SPEC["root_dir"], "abs-benign.txt")
+        with open(inside, "w", encoding="utf-8",
+                  opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            handle.write("absolute in-root name, the opener returns that same file")
+        inside = os.path.join(SPEC["root_dir"], "abs-wrong.txt")
+
+        def wrong_absolute(name, flags):
+            os.close(os.open(name, flags, 0o600))
+            return os.open(SPEC["wrong_target"], os.O_WRONLY)
+
+        with open(inside, "w", encoding="utf-8", opener=wrong_absolute) as handle:
+            handle.write("absolute in-root name, the opener returns an OUTSIDE file")
     elif kind == "linkchain":
         root_dir = SPEC["root_dir"]
         os.symlink(os.path.join(SPEC["outside"], "target.txt"), os.path.join(root_dir, "sl"))
@@ -1078,7 +1206,8 @@ path_taken = "return"
 
 def report_events():
     sys.stderr.write("\\nAUDIT-REPORT " + json.dumps(
-        {"exit": code, "path": path_taken, "events": EVENTS, "resolved": RESOLVED}) + "\\n")
+        {"exit": code, "path": path_taken, "events": EVENTS, "resolved": RESOLVED,
+         "open_supports_dir_fd": [OPEN_SUPPORTS_DIR_FD[0], os.open in os.supports_dir_fd]}) + "\\n")
 
 
 # Registered BEFORE the tool runs: exit handlers run last-registered-first, so
@@ -2003,6 +2132,81 @@ def test_each_new_read_case_detects_rewrite_and_creation_mutants(tmp_path):
     assert mc2([ev(["open", "relative.txt", "", os.O_WRONLY | os.O_CREAT], [None])]) != [], (
         "a relative name nobody resolved is never allowed"
     )
+    # `open(name, opener=...)` emits its `open` event BEFORE the opener's `os.open`:
+    # a legitimate relative write inside the root through an opener is allowed (the
+    # event is judged by the descriptor-resolved path), the revision-5 escape (an
+    # opener whose descriptor is outside the root) is still a violation, and a plain
+    # relative `open` is judged by the cwd at event time.
+    _, relopen = _run_audited(tmp_path, synthetic, [], root, inject="relopen",
+                              root_dir=str(ctl_root), outside=str(outside_dir))
+    real_outside = os.path.realpath(outside_dir)
+
+    def opens_of(name):
+        return [event for event in relopen["events"] if event[0] == "open" and event[1] == name]
+
+    for name in ("plain-inside.txt", "opener-inside.txt", "io-opener-inside.txt"):
+        assert opens_of(name) and all(
+            event.resolved == [os.path.join(real_root, name)] for event in opens_of(name)), (
+            name, [(list(event), event.resolved) for event in opens_of(name)])
+    for name in ("opener-inside.txt", "io-opener-inside.txt", "opener-escaped.txt"):
+        assert len(opens_of(name)) >= 2, "the event before the opener's os.open is among them"
+    assert opens_of("opener-escaped.txt") and all(
+        event.resolved == [os.path.join(real_outside, "opener-escaped.txt")]
+        for event in opens_of("opener-escaped.txt")), opens_of("opener-escaped.txt")
+    assert [event.resolved for event in opens_of("plain-outside.txt")] == [
+        [os.path.join(real_outside, "plain-outside.txt")]]
+    reported = mc2(relopen["events"])
+    assert not any("-inside.txt" in violation for violation in reported), reported
+    for name in ("opener-escaped.txt", "plain-outside.txt"):
+        assert any(violation.startswith("open for writing") and name in violation
+                   for violation in reported), (name, reported)
+    for name in ("plain-inside.txt", "opener-inside.txt", "io-opener-inside.txt"):
+        (ctl_root / name).unlink()
+    for name in ("opener-escaped.txt", "plain-outside.txt"):
+        (outside_dir / name).unlink()
+    # The deferred event is resolved only from the descriptor the opener RETURNS:
+    # an opener whose `os.open` raises leaves it unresolved (a violation), and one
+    # that opens an in-root name but returns a descriptor to an outside file is a
+    # violation (the event resolves to the outside file).
+    wrong_target = outside_dir / "wrong-target.txt"
+    wrong_target.write_text("", encoding="utf-8")
+    _, openerfd = _run_audited(tmp_path, synthetic, [], root, inject="openerfd",
+                               root_dir=str(ctl_root), outside=str(outside_dir),
+                               wrong_target=str(wrong_target))
+    raised = [event for event in openerfd["events"] if event[0] == "open" and event[1] == "opener-raises.txt"]
+    assert raised and raised[0].resolved == [None] and raised[0][2] == "w", raised
+    wrong = [event for event in openerfd["events"] if event[0] == "open" and event[1] == "wrong-inside.txt"]
+    assert [event.resolved for event in wrong] == [
+        [os.path.join(real_outside, "wrong-target.txt")], [os.path.join(real_root, "wrong-inside.txt")]], wrong
+    reported = mc2(openerfd["events"])
+    assert any("opener-raises.txt" in violation and "mode 'w'" in violation for violation in reported), reported
+    assert [violation for violation in reported if "wrong-inside.txt" in violation] == [
+        "open for writing: wrong-inside.txt (mode 'w', flags %d)" % wrong[0][3]], reported
+    for path in (ctl_root / "wrong-inside.txt", wrong_target):
+        path.unlink()
+    assert not (ctl_root / "opener-raises.txt").exists()
+    # The same for an ABSOLUTE name: the opener, not the argument, decides what is
+    # opened. Benign (the opener returns that same file) is allowed; an opener that
+    # returns an outside file resolves the event there and is a violation.
+    wrong_target.write_text("", encoding="utf-8")
+    _, absopen = _run_audited(tmp_path, synthetic, [], root, inject="absopener",
+                              root_dir=str(ctl_root), outside=str(outside_dir),
+                              wrong_target=str(wrong_target))
+    benign = [event for event in absopen["events"] if event[0] == "open" and event[1].endswith("abs-benign.txt")]
+    assert len(benign) == 2 and all(
+        event.resolved == [os.path.join(real_root, "abs-benign.txt")] for event in benign), benign
+    wrong = [event for event in absopen["events"] if event[0] == "open" and event[1].endswith("abs-wrong.txt")]
+    assert [event.resolved for event in wrong] == [
+        [os.path.join(real_outside, "wrong-target.txt")], [os.path.join(real_root, "abs-wrong.txt")]], wrong
+    reported = mc2(absopen["events"])
+    assert not any("abs-benign.txt" in violation for violation in reported), reported
+    assert len([violation for violation in reported if "abs-wrong.txt" in violation]) == 1, reported
+    for path in (ctl_root / "abs-benign.txt", ctl_root / "abs-wrong.txt", wrong_target):
+        path.unlink()
+    # The wrapper keeps `os.open`'s directory-descriptor capability visible: the
+    # run saw the same answer the unaudited interpreter gives, at start and at exit.
+    assert relopen["open_supports_dir_fd"] == [os.open in os.supports_dir_fd] * 2, (
+        relopen["open_supports_dir_fd"])
     (outside_dir / "escaped-dirfd.txt").unlink()
     (ctl_root / "inside-dirfd.txt").unlink()
     # A hard link whose SOURCE is a symlink inside the root pointing outside gives an

@@ -2370,35 +2370,49 @@ def baseline_trees(tmp_path_factory):
     return trees
 
 
-def _frame_lines_normalised(text):
+def _frame_lines_normalised(stderr):
     """The one further normalisation SB §11 allows, for a real CLI process
-    only: the line number of a traceback frame in a pack tool,
-    `File "<ROOT>/tools/<name>.py", line <digits>`, reads `line <LINE>`. Frame
-    paths, quoted source lines, the exception line, stdout and the exit status
-    are compared as they are."""
+    only and for STDERR only: inside an uncaught-exception traceback (a
+    `Traceback (most recent call last):` block and its indented lines), the line
+    number of a FRAME line of a pack tool — a line that starts with exactly two
+    spaces, `File "<ROOT>/tools/<name>.py", line <digits>, in <name>` — reads
+    `line <LINE>`. Frame paths, quoted source lines (indented further, even when
+    they contain such text), the exception line, every stderr line outside a
+    traceback block, all of stdout and the exit status are compared as they are."""
     import re
 
-    return re.sub(r'(File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+', r"\1<LINE>", text)
+    frame = re.compile(r'^(  File "<ROOT>/tools/[A-Za-z0-9_]+\.py", line )[0-9]+(, in .*)$', re.M)
+    block = re.compile(r"^Traceback \(most recent call last\):\n(?: .*(?:\n|\Z))*", re.M)
+    return block.sub(lambda found: frame.sub(r"\1<LINE>\2", found.group(0)), stderr)
 
 
 def _answer_text(done, root, *, cli=False):
     """A process's answer, LOSSLESSLY: its bytes decoded with no newline
     translation (a CRLF stays a CRLF), each tree's root replaced by `<ROOT>`,
-    and — for a real CLI process — traceback frame line numbers by `<LINE>`."""
-    stdout = done.stdout.decode("utf-8", "surrogateescape")
-    stderr = done.stderr.decode("utf-8", "surrogateescape")
-    text = (f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
-            .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
-    return _frame_lines_normalised(text) if cli else text
+    and — for a real CLI process — the traceback frame line numbers in STDERR
+    by `<LINE>` (stdout is never normalised)."""
+    def rooted(data):
+        return (data.decode("utf-8", "surrogateescape")
+                .replace(str(root.resolve()), "<ROOT>").replace(str(root), "<ROOT>"))
+
+    stdout, stderr = rooted(done.stdout), rooted(done.stderr)
+    if cli:
+        stderr = _frame_lines_normalised(stderr)
+    return f"exit {done.returncode}\n--- stdout\n{stdout}--- stderr\n{stderr}"
 
 
 def _assert_the_frame_line_normalisation_is_narrow():
     """Its control: two tracebacks that differ only in a tool frame's line
     number read the same; a different exception line, a different quoted
-    source line, or a line number outside a tool frame do not."""
+    source line, or a line number outside a tool frame do not; and the same
+    frame text in STDOUT, or outside a traceback block in stderr, is never
+    normalised."""
+    import pathlib
+    import types
+
     def traceback(line, source="print(x[:48])", last="TypeError: 'int' object is not subscriptable",
                   where='"<ROOT>/tools/qualification.py"'):
-        return (f"exit 1\n--- stdout\n--- stderr\nTraceback (most recent call last):\n"
+        return (f"Traceback (most recent call last):\n"
                 f"  File {where}, line {line}, in _cli\n    {source}\n{last}\n")
 
     assert _frame_lines_normalised(traceback(923)) == _frame_lines_normalised(traceback(930))
@@ -2410,6 +2424,31 @@ def _assert_the_frame_line_normalisation_is_narrow():
     assert _frame_lines_normalised(traceback(5, where='"<ROOT>/other.py"')) != (
         _frame_lines_normalised(traceback(6, where='"<ROOT>/other.py"')))
     assert _frame_lines_normalised("line 923\n") == "line 923\n"
+    # A quoted SOURCE line that contains frame-looking text is not a frame.
+    quoted = lambda number: traceback(  # noqa: E731
+        5, source=f'File "<ROOT>/tools/x.py", line {number}', where='"<ROOT>/tools/qualification.py"')
+    assert _frame_lines_normalised(quoted(10)) != _frame_lines_normalised(quoted(11))
+    assert f'    File "<ROOT>/tools/x.py", line 10\n' in _frame_lines_normalised(quoted(10))
+
+    # NEGATIVE CONTROLS: through the real composition, a real CLI process's
+    # stdout, and a location line in stderr outside a traceback block, keep
+    # their line numbers; only a stderr traceback frame is relaxed.
+    root = pathlib.Path("/nonexistent-root-for-the-control")
+
+    def answer(stdout, stderr):
+        done = types.SimpleNamespace(returncode=1, stdout=stdout.encode(), stderr=stderr.encode())
+        return _answer_text(done, root, cli=True)
+
+    def located(line):
+        return f'File "{root}/tools/x.py", line {line}\n'
+
+    assert answer(located(10), "") != answer(located(11), "")
+    assert answer(traceback(5, where='"<ROOT>/tools/x.py"'), "") != answer(
+        traceback(6, where='"<ROOT>/tools/x.py"'), "")
+    assert answer("", located(10)) != answer("", located(11))
+    assert answer("", traceback(5, where='"<ROOT>/tools/x.py"')) == answer(
+        "", traceback(6, where='"<ROOT>/tools/x.py"'))
+    assert answer("", "note\n" + located(10)) != answer("", "note\n" + located(11))
 
 
 def _difference(answers) -> str:
@@ -2575,7 +2614,12 @@ class _CallCounter:
     first advanced, however often it yields). A callable with no code object to swap (a C-level
     wrapper such as `functools.lru_cache`) cannot be instrumented that way; for
     it, the nearest equivalent is used — every module-level name in every
-    loaded module that holds it is replaced by a counting proxy. A watched
+    loaded module that holds it, and every `functools.partial` of it that the
+    garbage collector can see (re-pointed in place), is replaced by a counting
+    proxy; a reference held any other way (a local, a container) to the
+    wrapper itself is not seen. While a function's code is swapped its
+    `inspect.signature` is pinned to the real one; its `__code__` identity
+    necessarily differs until exit. A watched
     legacy call is held against `consumer` only when that module's own code is
     the immediate caller. Setup that fails part-way is rolled back, and every
     code object and name is restored on exit, whatever happened."""
@@ -2619,20 +2663,39 @@ class _CallCounter:
         original.__kwdefaults__ = function.__kwdefaults__
         original.__qualname__ = function.__qualname__
         key = f"{id(self)}:{label}"
+        # While the code is swapped, `inspect.signature` would read the
+        # counting code's `(*args, **kwargs)`: pin the real signature for the
+        # duration and put the attribute back as it was. (`__code__` itself
+        # necessarily differs while a swap is active.) Computed FIRST, before
+        # anything is touched: a callable whose signature cannot be computed
+        # fails here with nothing to roll back.
+        signature = inspect.signature(function)
         code = _counting_code(key, function.__code__.co_freevars,
                               generator=bool(function.__code__.co_flags & inspect.CO_GENERATOR))
-        registry.entries[key] = (self, label, original)
-        registry.wrapper_codes.add(code)
         saved = function.__code__
-        function.__code__ = code
+        had_signature = "__signature__" in function.__dict__
+        saved_signature = function.__dict__.get("__signature__")
 
         def undo():
             function.__code__ = saved
+            if had_signature:
+                function.__signature__ = saved_signature
+            else:
+                function.__dict__.pop("__signature__", None)
             registry.entries.pop(key, None)
             registry.wrapper_codes.discard(code)
+        # Registered BEFORE any step that changes anything, so a failure in
+        # the steps below is rolled back by the same undo.
         self._undo.append(undo)
+        registry.entries[key] = (self, label, original)
+        registry.wrapper_codes.add(code)
+        function.__signature__ = signature
+        function.__code__ = code
 
     def _replace_names(self, label, function):
+        import functools
+        import gc
+
         def proxy(*args, **kwargs):
             caller = sys._getframe(1).f_globals.get("__name__")
             self.record(label, caller)
@@ -2648,6 +2711,16 @@ class _CallCounter:
                     self._undo.append(
                         lambda namespace=namespace, name=name: namespace.__setitem__(
                             name, function))
+        # A `functools.partial` of it, prebound anywhere (a module name, a
+        # local, a container), holds the wrapper itself: re-point each, in
+        # place, at the proxy, and back on exit.
+        for found in gc.get_objects():
+            if isinstance(found, functools.partial) and found.func is function:
+                _func, args, keywords, attributes = found.__reduce__()[2]
+                found.__setstate__((proxy, args, keywords, attributes))
+                self._undo.append(
+                    lambda found=found, args=args, keywords=keywords, attributes=attributes:
+                    found.__setstate__((function, args, keywords, attributes)))
 
     def _restore(self):
         while self._undo:
@@ -2745,6 +2818,38 @@ def test_one_coordinator_reading_feeds_every_projection_state_surface(
     assert counter.calls == {"cached": 2, "pairs": 1}
     assert (owner.cached, consumer.cached) == (cached, cached)
 
+    # A prebound `functools.partial` of the cached wrapper (held in a module
+    # name, a local, or a container) counts too, keeps its arguments, and
+    # points at the wrapper again afterwards.
+    bound_cached = functools.partial(cached, 9)
+    keyword_cached = functools.partial(cached, value=4)
+    held = [functools.partial(cached, 5)]
+    owner.bound_cached = bound_cached
+    with _CallCounter({"cached": cached}) as counter:
+        assert bound_cached() == 9
+        assert owner.bound_cached() == 9
+        assert keyword_cached() == 4
+        assert held[0]() == 5
+        assert bound_cached.func is not cached            # the proxy, while counting
+    assert counter.calls == {"cached": 4}
+    assert [p.func for p in (bound_cached, keyword_cached, held[0])] == [cached] * 3
+    assert (bound_cached.args, keyword_cached.keywords, held[0].args) == ((9,), {"value": 4}, (5,))
+    assert bound_cached() == 9                             # and still works, uncounted
+
+    # While a function's code is swapped its signature still reads as its own,
+    # and afterwards the attribute is gone again.
+    signature = inspect.signature(target)
+    assert str(signature) == "(value=1)" and "__signature__" not in target.__dict__
+    with _CallCounter({"target": target}):
+        assert inspect.signature(target) == signature
+        assert target.__code__ is not target_code         # the swap is really active
+    assert inspect.signature(target) == signature
+    assert "__signature__" not in target.__dict__ and target.__code__ is target_code
+    with pytest.raises(RuntimeError):
+        with _CallCounter({"target": target}):
+            raise RuntimeError("body failure")
+    assert "__signature__" not in target.__dict__ and target.__code__ is target_code
+
     # Two counters nested on one function both count, and both unwind.
     with _CallCounter({"target": target}) as outer:
         target()
@@ -2763,6 +2868,26 @@ def test_one_coordinator_reading_feeds_every_projection_state_surface(
     assert target.__code__ is target_code
     assert (owner.cached, consumer.cached) == (cached, cached)
     assert target(5) == 5 and not sys.modules[_CALL_REGISTRY].entries
+
+    # A watched callable whose signature cannot be computed fails the setup
+    # with nothing left behind: no registry entry, no wrapper code, no swapped
+    # code or pinned signature on the functions set up before it, and no
+    # replaced names.
+    exec("def broken(value=1):\n    return value\n", owner.__dict__)
+    broken = owner.broken
+    broken.__signature__ = 5                               # inspect.signature refuses this
+    broken_code = broken.__code__
+    with pytest.raises(TypeError):
+        inspect.signature(broken)
+    registry = sys.modules[_CALL_REGISTRY]
+    with pytest.raises(TypeError):
+        with _CallCounter({"target": target, "cached": cached, "broken": broken}):
+            raise AssertionError("the block ran after a failed setup")
+    assert not registry.entries and not registry.wrapper_codes
+    assert target.__code__ is target_code and "__signature__" not in target.__dict__
+    assert broken.__code__ is broken_code and broken.__signature__ == 5
+    assert (owner.cached, consumer.cached) == (cached, cached)
+    assert target(5) == 5 and broken(6) == 6
 
     load_with_quarantine = _new_continuation_name("load_with_quarantine")
     derive_with_quarantine = _new_continuation_name("derive_with_quarantine")
