@@ -2849,3 +2849,79 @@ def test_one_coordinator_reading_feeds_every_projection_state_surface(
     assert projection._cli([str(root)]) == 1
     assert console._cli([str(root)]) == 1
     capsys.readouterr()
+
+
+# --- one reading of the observation log (SB §8.2/§8.3) --------------------------------
+#
+# A reader that shows figures AND findings must take both from ONE read of the
+# log: a second read could see a row the partition never saw, and that row would
+# then be counted with no finding beside it. The reads are counted at the
+# file-reading boundary (`Path.read_text`, `Path.read_bytes`, `Path.open`,
+# `open`, `os.open`), so the count does not depend on which private helper a
+# reader uses. The read COUNT is what pins the property; every read after the
+# first is answered from different content only so that the fixture can show a
+# different answer. Each target is read once BEFORE the probe is installed, so
+# a reader that caches by path and reads nothing fails the count.
+
+def _single_read_probe(monkeypatch, log, later_log):
+    """Count reads of `log`; the first sees `log`, every later one sees `later_log`."""
+    import builtins
+    import io
+    import os
+    import pathlib
+
+    target = os.path.realpath(log)
+    reads = []
+    inside = [0]
+
+    def watching(original, kind):
+        def wrapper(first, *args, **kwargs):
+            if (inside[0] or not isinstance(first, (str, bytes, os.PathLike))
+                    or os.path.realpath(first) != target):
+                return original(first, *args, **kwargs)
+            reads.append(kind)
+            inside[0] += 1
+            try:
+                return original(first if len(reads) == 1 else later_log, *args, **kwargs)
+            finally:
+                inside[0] -= 1
+        return wrapper
+
+    for owner, name in ((pathlib.Path, "read_text"), (pathlib.Path, "read_bytes"),
+                        (pathlib.Path, "open"), (builtins, "open"), (io, "open"),
+                        (os, "open")):
+        monkeypatch.setattr(owner, name, watching(getattr(owner, name), name))
+    return reads
+
+
+def test_the_routing_panel_takes_figures_and_count_from_one_reading(tmp_path, monkeypatch):
+    """The routing panel's figures, its quarantine count and its findings all
+    describe ONE read of the observation log. On any read after the first the
+    log gains a P2 row, a P4 row and a valid row; a panel that read twice would
+    show a figure or a count the other half did not see."""
+    first_rows = [_quarantine_row(), _quarantine_row()]
+    later_rows = first_rows + [_quarantine_row(identity={"bogus": "x"}),
+                               _quarantine_row(pool_id=["x"]), _quarantine_row()]
+    root = _quarantine_project(tmp_path / "project", rows=first_rows)
+    expected_root = _quarantine_project(tmp_path / "expected", rows=first_rows)
+    later_root = _quarantine_project(tmp_path / "later-project", rows=later_rows)
+    later = later_root / "observations.jsonl"
+
+    def shown(project_root):
+        panel = projection._routing_panel(project_root / "PROJECT.yaml")
+        return (panel.summary, panel.summary_tone, list(panel.unknown),
+                [(c.label, c.value) for c in panel.cells],
+                [(line.label, line.text, line.tone) for line in panel.rows()])
+
+    expected = shown(expected_root)
+    assert not any("quarantined" in text for text in expected[2]), "the first content is clean"
+    assert [value for label, value in expected[3] if label == "observations"] == ["2"]
+    # The later content can show differently (the fixture), though the count is what pins it.
+    assert shown(later_root) != expected
+
+    shown(root)  # warm-up on the same path
+    reads = _single_read_probe(monkeypatch, root / "observations.jsonl", later)
+    answer = shown(root)
+    monkeypatch.undo()
+    assert len(reads) == 1, f"the panel read the log {len(reads)} times: {reads}"
+    assert answer == expected

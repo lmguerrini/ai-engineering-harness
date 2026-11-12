@@ -5515,3 +5515,111 @@ def test_no_public_dataclass_changed_shape(tmp_path, baseline_trees):
                  "backend_contract.TaskClassGrade", "live_dashboard.RegistryEntry"):
         assert name in shapes, f"the sweep did not find {name}, so it reads less than it claims"
     assert answers["candidate"] == answers["baseline"], _difference(answers)
+
+
+# --- one reading of the observation log (SB §8.2/§8.3) --------------------------------
+#
+# A reader that shows figures AND findings must take both from ONE read of the
+# log: a second read could see a row the partition never saw, and that row would
+# then be counted with no finding beside it. The reads are counted at the
+# file-reading boundary (`Path.read_text`, `Path.read_bytes`, `Path.open`,
+# `open`, `os.open`), so the count does not depend on which private helper a
+# reader uses. The read COUNT is what pins the property; every read after the
+# first is answered from different content only so that the fixture can show a
+# different answer. Each target is read once BEFORE the probe is installed, so
+# a reader that caches by path and reads nothing fails the count.
+
+def _single_read_probe(monkeypatch, log, later_log):
+    """Count reads of `log`; the first sees `log`, every later one sees `later_log`."""
+    import builtins
+    import io
+    import os
+    import pathlib
+
+    target = os.path.realpath(log)
+    reads = []
+    inside = [0]
+
+    def watching(original, kind):
+        def wrapper(first, *args, **kwargs):
+            if (inside[0] or not isinstance(first, (str, bytes, os.PathLike))
+                    or os.path.realpath(first) != target):
+                return original(first, *args, **kwargs)
+            reads.append(kind)
+            inside[0] += 1
+            try:
+                return original(first if len(reads) == 1 else later_log, *args, **kwargs)
+            finally:
+                inside[0] -= 1
+        return wrapper
+
+    for owner, name in ((pathlib.Path, "read_text"), (pathlib.Path, "read_bytes"),
+                        (pathlib.Path, "open"), (builtins, "open"), (io, "open"),
+                        (os, "open")):
+        monkeypatch.setattr(owner, name, watching(getattr(owner, name), name))
+    return reads
+
+
+def test_quarantine_eligibility_report_reads_the_log_once(tmp_path, monkeypatch):
+    """The report and its findings come from ONE read of the log. On any read
+    after the first the log gains a P2 row, a P4 row and a valid row; a report
+    that read twice would grade a row the partition never saw."""
+    with_quarantine = _new_routing_name("eligibility_report_with_quarantine")
+    first_rows = [_quarantine_confirmed_row(), _quarantine_confirmed_row()]
+    later_rows = first_rows + [
+        dict(_quarantine_confirmed_row(), identity={"bogus": "x"}),
+        dict(_quarantine_confirmed_row(), pool_id=["x"]),
+        _quarantine_confirmed_row(),
+    ]
+    first = _quarantine_log(tmp_path / "first.jsonl", first_rows)
+    later = _quarantine_log(tmp_path / "later.jsonl", later_rows)
+    identity = routing.eligibility_report(first, task_class="T").rows[0].identity
+    keywords = dict(task_class="T", purpose=ROUTINE, manifests=[_provider_manifest()],
+                    authorised_pools=["vendor-a-membership"], environment={},
+                    runtime_states=[_runtime_for(identity, "AVAILABLE")])
+    expected = with_quarantine(first, **keywords)
+    assert expected[1] == ()
+    assert [row.eligible for row in expected[0].rows] == [True]
+    # The later content can answer differently (the fixture), though the count is what pins it.
+    assert with_quarantine(later, **keywords) != expected
+
+    log = _quarantine_log(tmp_path / "observations.jsonl", first_rows)
+    with_quarantine(log, **keywords)  # warm-up on the same path
+    reads = _single_read_probe(monkeypatch, log, later)
+    answer = with_quarantine(log, **keywords)
+    monkeypatch.undo()
+    assert len(reads) == 1, f"the report read the log {len(reads)} times: {reads}"
+    assert answer == expected
+    assert answer[1] == (), "a finding named a row from the later content"
+
+
+def test_legacy_eligibility_report_looks_its_reader_up_when_it_grades(tmp_path, monkeypatch):
+    """`eligibility_report` is the 2.6.0 function, and 2.6.0 looked
+    `qualification.qualifications_from_observations` up when the report reached
+    its grades — after the manifests were consumed — not when the call began.
+    Consuming `manifests` replaces that name; the replacement must be the one
+    called. The identical logic holds for the 2.6.0 tree's `routing.py`, whose
+    `eligibility_report` calls `qualification.qualifications_from_observations`
+    at the same point, after `_distinct_manifests(tuple(manifests))`."""
+    import qualification
+
+    log = _quarantine_log(tmp_path / "observations.jsonl", [_quarantine_confirmed_row()])
+    original = qualification.qualifications_from_observations
+    called = []
+
+    def replacement(*args, **kwargs):
+        called.append("replacement")
+        return {}
+
+    def manifests_that_replace_the_reader():
+        monkeypatch.setattr(qualification, "qualifications_from_observations", replacement)
+        return
+        yield  # a generator yielding nothing: the replacement is made while it is consumed
+
+    try:
+        report = routing.eligibility_report(
+            log, task_class="T", manifests=manifests_that_replace_the_reader())
+    finally:
+        monkeypatch.setattr(qualification, "qualifications_from_observations", original)
+    assert called == ["replacement"], "the reader looked up before the manifests were consumed"
+    assert report.rows == ()

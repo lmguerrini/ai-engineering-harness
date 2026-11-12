@@ -1754,3 +1754,99 @@ def test_an_invalidation_never_revives_a_quarantined_row(tmp_path):
         # is the one that refuses it), so over the full log it grades the row and
         # answers differently.
         assert q.qualifications_from_observations(log, invalidations=invalidations) != expected, name
+
+
+# --- one reading of the observation log (SB §8.2/§8.3) --------------------------------
+#
+# A reader that shows figures AND findings must take both from ONE read of the
+# log: a second read could see a row the partition never saw, and that row would
+# then be counted with no finding beside it. The reads are counted at the
+# file-reading boundary (`Path.read_text`, `Path.read_bytes`, `Path.open`,
+# `open`, `os.open`), so the count does not depend on which private helper a
+# reader uses. The read COUNT is what pins the property; every read after the
+# first is answered from different content only so that the fixture can show a
+# different answer. Each target is read once BEFORE the probe is installed, so
+# a reader that caches by path and reads nothing fails the count.
+
+def _single_read_probe(monkeypatch, log, later_log):
+    """Count reads of `log`; the first sees `log`, every later one sees `later_log`."""
+    import builtins
+    import io
+    import os
+    import pathlib
+
+    target = os.path.realpath(log)
+    reads = []
+    inside = [0]
+
+    def watching(original, kind):
+        def wrapper(first, *args, **kwargs):
+            if (inside[0] or not isinstance(first, (str, bytes, os.PathLike))
+                    or os.path.realpath(first) != target):
+                return original(first, *args, **kwargs)
+            reads.append(kind)
+            inside[0] += 1
+            try:
+                return original(first if len(reads) == 1 else later_log, *args, **kwargs)
+            finally:
+                inside[0] -= 1
+        return wrapper
+
+    for owner, name in ((pathlib.Path, "read_text"), (pathlib.Path, "read_bytes"),
+                        (pathlib.Path, "open"), (builtins, "open"), (io, "open"),
+                        (os, "open")):
+        monkeypatch.setattr(owner, name, watching(getattr(owner, name), name))
+    return reads
+
+
+def test_each_quarantine_reader_reads_the_log_once(tmp_path, monkeypatch):
+    """Figures and findings come from ONE read of the log, for every reader that
+    returns both. The log gains a P2 row, a P4 row and a valid row on any read
+    after the first: a reader that reads twice would grade a row the partition
+    never saw, or name a row it never graded, and the answer would differ from
+    the answer over the first content."""
+    first_rows = [_qrow(), _qrow()]
+    later_rows = first_rows + [_qrow(identity={"bogus": "x"}), _qrow(pool_id=["x"]), _qrow()]
+    first = _rows_log(tmp_path / "first.jsonl", first_rows)
+    later = _rows_log(tmp_path / "later.jsonl", later_rows)
+    unaffecting = (Invalidation(surface="a-surface", family="a-family", client="a-client",
+                                model_observed="a-model", before_build="1.0.0",
+                                reason="the client changed what a dispatch means"),)
+    readers = _quarantine_readers()
+    cases = {
+        "read_observations_with_quarantine": readers["read"],
+        "qualifications_with_quarantine": readers["qualifications"],
+        "qualifications_with_quarantine (invalidations)":
+            lambda path: readers["qualifications"](path, invalidations=unaffecting),
+        "priors_with_quarantine": readers["priors"],
+        "backend_contract.grades_with_quarantine": readers["grades"],
+        "_observation_reading": _new_name(q, "_observation_reading"),
+    }
+    for name, reader in cases.items():
+        expected = reader(first)
+        assert expected[-1] == (), name
+        # The later content can answer differently (the fixture), though the count is what pins it.
+        assert reader(later) != expected, name
+        log = _rows_log(tmp_path / "observations.jsonl", first_rows)
+        reader(log)  # warm-up on the same path: a cache by path must not stand in for the read
+        with monkeypatch.context() as patched:
+            reads = _single_read_probe(patched, log, later)
+            answer = reader(log)
+        assert len(reads) == 1, f"{name} read the log {len(reads)} times: {reads}"
+        assert answer == expected, name
+        assert answer[-1] == (), f"{name} named a row from the later content"
+
+    # The probe sees the os-level route too: one read through Path.read_text and
+    # one through os.open/os.read during a probed call count as two.
+    def stand_in(path):
+        Path(path).read_text(encoding="utf-8")
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.read(descriptor, 1)
+        finally:
+            os.close(descriptor)
+
+    with monkeypatch.context() as patched:
+        reads = _single_read_probe(patched, log, later)
+        stand_in(log)
+    assert len(reads) == 2, reads
