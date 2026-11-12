@@ -1,5 +1,176 @@
 # Changelog
 
+## 2.6.1 — one untrusted row or wait no longer hides the rest of a record, and the count blocks
+
+**State `IN_PROGRESS`** — not qualified and not frozen. No project may pin this
+line, and nothing here is a qualification result: the full suite has not been
+run on this tree as one, and a few instrument limits remain stated. The
+quarantine readers, five tests that pin their single read of the log, an
+extension of the read-only oracle, and a hardening of the call counter, the
+traceback comparison and the read-only audit are integrated (`docs/RP2.6.1-GATE.md` records
+what is done and what is not). 2.6.0 stays
+frozen, byte-identical and pinnable at `76a1356f`; existing pins stay there.
+
+**What changes, in plain words.** In 2.6.0 a continuation record was refused
+whole when one wait entry was malformed, and an observation log was refused
+whole when one row could not be trusted. A malformed wait made the projection,
+the console and the live dashboard show UNKNOWN for a record whose good parts
+were readable; a malformed observation row did the same in the projection, the
+console and the capability opening. This release adds readers that set aside the one
+untrusted row or wait, report why, count it, and derive everything else from
+what was admitted. A non-zero count blocks closure and is shown, never only
+warned. A quarantined element contributes to no figure. A record that cannot be
+parsed at all, or that has a document-level defect, is still refused exactly as
+before.
+
+**Grade: PATCH, PROVISIONAL.** The founder's ruling of 2026-11-11 opened this
+line as 2.6.1 and made the grade final only after the changed-answer list below
+and the compatibility evidence are independently verified. The reading under
+`DECISIONS.md` D11 is "enforcement of guarantees already promised": D36 decided
+in 2.6.0 that an untrusted element contributes nothing and that the count
+blocks. `DECISIONS.md` D28 requires a release that changes answers to say so
+beside the grade, and the 22 entries below are that statement. One class of
+change touches an input 2.6.0 accepted and displayed normally: a row in an
+observation log that carries one of the six qualification fields and matches a
+quarantine condition changes what the activity view and the console show
+(answers 8 and 15a to 15d). If the founder does not accept that class as
+enforcement of D36, the grade is MINOR. The callable surface adds names only;
+that comparison has not been re-run on the final tree, and the
+compatibility evidence on the complete fixture set has not been recorded.
+
+**2.6.1 does not deliver D36's checker and validated append.** D36 offers
+writers a checker and a validated append so that keeping a record current is
+cheaper than extending it by hand. That clause is deferred by the founder's
+ruling of 2026-11-11 and is not part of this line, so 2.6.1 does not fully
+implement D36. The scope of D36's quarantine is stated under D36 in
+`DECISIONS.md`: a row carrying none of the six qualification fields is an
+activity record, not a qualification observation, and the activity view and the
+console treat it as in 2.6.0.
+
+### What this release adds (`tools/release_delta.py` checks it)
+
+Ten public names, each added to its module's `__all__`; no existing name,
+signature, `__all__` entry or public dataclass changes.
+
+- `tools/backend_contract.py`: `observation_row_conditions` returns, for every
+  quarantined row, the physical line and the condition that held it out (pure,
+  no I/O); `grades_with_quarantine` returns the family grades over the admitted
+  rows and the findings.
+- `tools/qualification.py`: `read_observations_with_quarantine` returns the
+  admitted rows in file order and the findings; `qualifications_with_quarantine`
+  returns per-configuration grades over the admitted rows and the findings;
+  `priors_with_quarantine` returns exactly what
+  `backend_contract.grades_with_quarantine` returns.
+- `tools/continuation.py`: `load_with_quarantine` returns the admitted record
+  and the findings for the malformed wait entries; `derive_with_quarantine`
+  derives liveness from that record with the quarantine count blocking;
+  `save_with_quarantine` saves the record when there are no findings and
+  otherwise refuses before writing anything, so a quarantined entry is never lost
+  silently.
+- `tools/routing.py`: `eligibility_report_with_quarantine` returns the
+  eligibility report over the admitted rows and the findings;
+  `quarantine_closure_blockers` turns that report and the findings into the
+  blockers a closure shows.
+- `docs/RP2.6.1-GATE.md` is this line's gate record;
+  `docs/RP2.6.1-DESIGN-Q1-per-element-quarantine.md` is the design the readers
+  follow (the authoritative record) and
+  `docs/RP2.6.1-DESIGN-Q0-first-quarantine-design.md` is the first version, kept
+  as history with what falsified it. `DECISIONS.md` D36 gains the scope
+  statement above (a dated ruling, no new decision).
+
+The consumers `tools/projection.py`, `tools/capability_open.py`,
+`tools/live_dashboard.py` and `tools/activity.py` use the new readers; their
+public names and signatures are unchanged. `tools/console.py` and
+`tools/mission_control_server.py` are not edited and their answers change
+through them (answers 8 and 13). The test modules for these tools gain
+comparisons against the 2.6.0 tree on the cases both versions accept; one
+projection test moves the seam it replaces to the reading the routing panel now
+uses and keeps its assertions (answer 19).
+
+### What a consumer will notice
+
+Input classes, in plain words. A **wait record** is a continuation record that
+2.6.0 refuses and that loads once the malformed wait entries are removed. The
+admitted record can still fail to derive; rows 1 to 4 and 10 to 13 describe the
+case where it derives, and the paragraph after the table gives the other case. A
+**configuration log** is a declared observation log with no document-level
+defect and at least one row the per-configuration view refuses. A **family
+log** is such a log whose rows only the per-family view refuses. An **activity
+row** is a row, in any `observations.jsonl` under a project root, that carries
+at least one of the six qualification fields and matches a quarantine
+condition. A record refused for a malformed wait and also for a later
+whole-record defect, and a log with a document-level defect, keep the 2.6.0
+exception and text.
+
+| # | Input | Surface | 2.6.0 | 2.6.1 |
+|---|---|---|---|---|
+| 1 | wait record that derives | projection headline, the first rendered line, the state and sentence in text and HTML, verdict class | `UNKNOWN — no continuation record.` and the unknown verdict | `RECOVERY_REQUIRED` with the recovery sentence and the bad verdict |
+| 2 | wait record that derives | projection liveness panel | one `unknown`: the record could not be derived; empty summary | state `RECOVERY_REQUIRED`; why begins with the count of quarantined wait entries and says closure is blocked; coordinator wake; the admitted waits, categories, human-intervention and outstanding lines; next authorised action when an unblocked actionable exists; a count entry first and up to eight muted quarantined lines |
+| 3 | wait record that derives | state-vocabulary panel | `unknown`: no derived state | marks the current state, and the orphaned and superseded states, from the admitted record |
+| 4 | wait record that derives | audit subject versus candidate, durable worker output, background jobs, budgets and standing evidence, freshness of the reading | "no record" unknowns | readings of the admitted record, including the age of the record when it dates itself |
+| 5 | wait record, configuration log, family log | the projection's unknown list and its count in the header, attention, the situation, telemetry and identity cells, the next action | the 2.6.0 lists and counts | new lists and counts; an empty next action becomes the first unblocked actionable when one exists |
+| 6 | configuration log, family log | projection routing panel | `unknown`: the log could not be derived; summary `UNKNOWN` | the admitted figures and lines, a count entry first, muted quarantined lines, a quarantined/configurations/priors summary in the bad tone, and the routing telemetry cells |
+| 7 | all | projection exit status | 1 exactly when the view has unknowns | the same rule; 1 for every wait record, configuration log and family log (as in 2.6.0); an activity row does not reach the unknowns |
+| 8 | wait record, configuration log, family log, activity row | the console (state, sentence, tone, next action, job columns, attention counts, state distribution, worker tally, per-project page, the history page's dated-event chip and kind filter, the recent list) | the 2.6.0 values | follows answers 1 to 6, 14 and 15. Exit 1 exactly when a site has no view or has unknowns: 1 for the first three classes (as in 2.6.0); for an activity row alone, decided by the site's other unknowns, unchanged from 2.6.0 |
+| 9 | configuration log, family log | `capability_open.open_capability` routing result, `ReadinessReport` as a dictionary and rendered, `capability_open.py` and its `--json` form | finding that the declared log could not be derived; no notes | first finding gives the count and says closure is blocked, then up to eight findings and a remainder; notes over the admitted rows; `UNVERIFIABLE`, blocking, not ready, exit 1 (unchanged) |
+| 10 | wait record that derives | live dashboard project row (`build_snapshot`, the observer snapshot and its event stream, `live_dashboard.py --once`) | state `UNKNOWN` with the load error as reason; capability, next action, source time, age null; freshness `UNKNOWN`; work all null; workers unavailable; blockers, events and verification empty; one load-error warning | state `RECOVERY_REQUIRED` with a count-first reason; capability, next action, source time, freshness, workers, blockers, events and verification from the admitted record; progress, estimate, elapsed and tasks as the admitted overview supports (null without one); work as active null with queued, blocked and completed integers; warnings for capacity, wait findings, record warnings and the reserved count line last (in a degraded pass the degraded-registry label follows it); resources unchanged |
+| 11 | wait record that derives | snapshot `revision` | digest of the 2.6.0 content | changes with answer 10 |
+| 12 | all | `live_dashboard.py --once` exit | 0 after a snapshot | 0 (unchanged) |
+| 13 | wait record that derives | Mission Control (observer, `mission_control_server.py --once`, the server) | answer 10's 2.6.0 row; mission and coordination unavailable; its `revision` | answer 10's row; mission and coordination from the admitted record's evidence; a new `revision`; `--once` exit 0 (unchanged) |
+| 14 | wait record | `activity.pack_events` (the console timeline) | one `unreadable` event for the continuation record | the reading-written event when the record is dated; wait declared, deadline passed, output written and output completed events for admitted waits; one `unreadable` event per quarantined wait entry, sourced to the record and the entry's position |
+| 15a | activity row | `activity.pack_events` | the row's dated `observation recorded` event | no event dated by that row; one undated `unreadable` event for the log whose detail begins with the quarantined-row count and says closure is blocked |
+| 15b | activity row with no timestamp | `activity.pack_events` | one line-specific `unreadable` event: the row states no time | no line-specific event; the one count event per log only |
+| 15c | activity row past the event limit | `activity.pack_events` | no event for that row | the count event is emitted although the limit was reached, so the function can return more events than the limit (at most one more per log with a count) |
+| 15d | activity row, event limit reached in or after that log | `activity.pack_events` | a qualifying row's event used one limit slot | such a row uses no slot in its log, so a later row of that log that 2.6.0 skipped can now get its event; the count event uses one slot for later logs. Which rows past the old cut-off get events can differ |
+| 16 | none | the 2.6.0 legacy readers and command lines of `qualification` and `backend_contract`; `continuation.load`, `derive`, `save`, `reconcile`, `LivenessReport.render` and its command line; `routing.eligibility_report`, `as_dict`, `render` and every routing mode | — | no change, pinned by comparison against the 2.6.0 tree on the fixture set |
+| 17 | none | public surface | — | the ten names listed above; no removal, signature or public-dataclass change |
+| 18 | inputs whose derivation depends on time or on an artifact changing during one `project()` call | projection headline, vocabulary and liveness panel | three separate derivations could disagree across a clock tick or an artifact change, so the headline could say the record could not be derived while the liveness panel derived | one derivation, so the surfaces agree by construction; not observable on time-free fixtures |
+| 19 | code that replaced `qualification.qualifications_from_observations` at run time | projection routing panel | the panel called that public function, so a replacement steered it | the panel takes its grades from one quarantine-aware reading of the log and no longer calls that function; on every log 2.6.0 accepted the panel's answer is the same; the shipped test that replaced the function now replaces the private reading the panel consumes, with its assertions unchanged. A second read by the panel would let a row outside the counted reading be graded, which D36 forbids |
+
+**When the admitted record does not derive.** A wait record whose admitted part
+fails in `derive` keeps the count and loses the derived fields. The projection's
+headline and state-vocabulary panel keep their 2.6.0 text (no continuation record
+could be read), the liveness panel lists the count entry first and then
+"the continuation record could not be derived", with no derived lines, and the
+projection and console exits are 1. The live dashboard row has state `UNKNOWN`
+with the derive error as its reason and no next action. The work counts that
+need a derived report (active, queued, completed) are null while the blocked
+count comes from the record, and the workers, blockers, events and verification
+data are still read from the admitted record. It keeps the quarantine warnings
+(the reserved count line and the wait finding lines), and its capability, source
+time and freshness come from the admitted record; Mission Control follows that
+row. The activity view does not
+derive, so row 14 is the same in both cases. This qualifies rows 1 to 4 and 10 to
+13 rather than adding an entry: the list stays at 22.
+
+Not changed: a row that carries none of the six qualification fields keeps its
+2.6.0 activity event, the console's event count and its place in the recent
+list. The readers still refuse it for qualification purposes, as before.
+
+### Known limitations
+
+- **Unchanged from 2.6.0 and kept on purpose.** Running `tools/qualification.py`
+  from the command line on an observation log whose task class is an integer
+  ends in a traceback. This line pins 2.6.0's command-line answers, so the crash
+  is kept and compared as it is. It is disclosed here and left for a later release.
+- Whether `routing.py --eligibility` names observation quarantine is not changed
+  by this line; accepting that as a stated residual is a founder decision not yet
+  taken.
+- The checker and the validated append for writers are not delivered (above).
+- The read-only oracle is extended: it pins every command-line read mode of the
+  seven changed tools that have a command line (the activity module has none) and
+  covers six read surfaces left open in 2.6.0, each with executed rewrite and
+  creation controls. It reports that no write was observed on those cases; it does
+  not prove a tool read-only. Instrument limits that remain: the call counter does
+  not see a bare local reference to a cached function that is neither a module name
+  nor a partial, and a function's code identity differs while it is instrumented;
+  the single-read probe counts an open of the log even when it is used only for
+  metadata; and the read-only result for Mission Control's git-config read is
+  specific to the test's isolated temporary root. The full-suite qualification run
+  is not done.
+- `PACK_MANIFEST.json` `tests.passed` is the number of tests the suite collects on
+  this tree; it is not a pass count. The qualification runs are not done.
+
 ## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is
 
 **State `QUALIFIED_AND_FROZEN`** — frozen on `2026-11-10` by the founder's

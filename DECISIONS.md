@@ -1089,6 +1089,16 @@ read UNKNOWN on the shared console for days, while the positions were in fact re
 **Reverses on:** a quarantined element being found to have contributed to a derived figure — which is the
 class `projection becoming authority`, and a release-blocking defect.
 
+**Scope of D36 (founder ruling of 2026-11-11 under the human-decision matrix, row 7).** D36's quarantine governs qualification observations:
+rows of an observation log that carry at least one of the six qualification fields `configuration`, `identity`,
+`task_class`, `pool_id`, `qualification_basis`, `outcome`. A row in an `observations.jsonl` that carries none of
+those six fields — typically a timestamp and a subject — is an activity record, not a qualification observation:
+activity shows it as an ordinary event (dated when it states a time), and the console counts it and lists it among
+recent events, as in 2.6.0. The qualification readers still refuse it for qualification purposes, and it contributes
+to no qualification figure. The distinction is the absence of all six fields: a row that carries any one of them is a
+qualification observation and falls under D36 wherever it is read, activity included. 2.6.1 does not fully implement
+D36: the checker and the validated append offered to writers are deferred.
+
 ---
 
 ## D37 — genuine dormant templates may prove a second seam (RP2.6.0)

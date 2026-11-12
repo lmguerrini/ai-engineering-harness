@@ -1,4 +1,4 @@
-# Runtime Pack 2.6.0
+# Runtime Pack 2.6.1
 
 A coordinator-governance layer for AI-delegated engineering: durable structured
 context, Skills, and a small stateless toolbelt — no deterministic software
@@ -10,47 +10,34 @@ every audit round while its stateless checkers survived every one
 
 | | |
 |---|---|
-| Version | **2.6.0** — `VERSION` is the single machine-readable authority |
-| State | **QUALIFIED_AND_FROZEN** (`PACK_MANIFEST.json` `state`) — a project may pin this release at its verified freeze revision and digest at its next capability boundary. Its **MINOR** grade rests on the founder's explicit D11/D28 exception (`DECISIONS.md` D38, `2026-11-10`). It adds declared provider manifests, billing proof, capacity freshness, quarantining readers and a rendering-only overview. The founder took `policy/hitl-matrix.md` row 2 on `2026-11-10` against the named pre-freeze candidate. 2.5.0 remains frozen, byte-identical and pinnable at `aa55575b`; existing pins stay there |
-| Gate record | `docs/RP2.6.0-GATE.md` |
+| Version | **2.6.1** — `VERSION` is the single machine-readable authority |
+| State | **IN_PROGRESS** (`PACK_MANIFEST.json` `state`) — not qualified and not frozen; **no project may pin this line yet**. It is a repair line opened from the frozen 2.6.0 release: readers that refuse a whole record because of one untrusted row or wait now quarantine that element, count it, and block on the count (`DECISIONS.md` D36). It does **not** deliver D36's checker and validated append for writers, and it does not fully implement D36. The grade **PATCH** is **provisional** until the founder rules on it; the changed answers that ruling rests on are listed in the 2.6.1 entry of `CHANGELOG.md`. 2.6.0 remains frozen, byte-identical and pinnable at `76a1356f`; existing pins stay there |
+| Gate record | `docs/RP2.6.1-GATE.md` |
 | Identity | root path **+** version **+** full 40-character revision **+** manifest tree digest. All four, or the pin does not discriminate: the root says *which directory*, the rest say *what is in it* |
 
 Verify a checkout — run it, do not read it:
 
 ```bash
-python3 tools/pack_pin.py . --version 2.6.0 --sha '<FREEZE_SHA>' \
-    --digest '<FREEZE_DIGEST>' --state QUALIFIED_AND_FROZEN
+python3 tools/pack_pin.py . --version 2.6.1 --sha '<REVISION>' \
+    --digest '<DIGEST>' --state IN_PROGRESS
 ```
 
-Replace the two bracketed values with the actual freeze commit's full revision
-and recomputed digest recorded at qualification.
+Replace the two bracketed values with the checkout's own full revision and the
+digest recomputed over its tree. `--state` is the state this checkout actually
+declares. **A project may only adopt `QUALIFIED_AND_FROZEN`**, and this
+checkout declares `IN_PROGRESS`, so the command above verifies that the tree is
+the one named but does not establish that it may be adopted. It becomes
+adoptable only if the founder qualifies and freezes it at a later boundary,
+which has not happened. The frozen 2.6.0 release is verified the same way with
+its own version, revision and digest.
 
-`--state` is the state this checkout actually declares. **A project may only
-adopt `QUALIFIED_AND_FROZEN`**, and this release declares it, so the command
-above verifies the checkout and establishes that it is adoptable. The pin
-answers *is this the tree you named* and *may you pin it*. The freeze commit is
-the qualified pre-freeze candidate plus this recorded transition; a consumer
-pins the freeze commit's revision and recomputed digest, never the pre-freeze
-candidate's.
-
-Qualification of the named pre-freeze candidate recorded 30/30 in the
-per-commit integrity battery over `c120f03..d1c24f3` (81 passed, 2 skipped
-per commit); the exact-tip full suite collected and ran 5,871, with 0 failures,
-0 errors and 2 skips; browser layout checks passed 10/10 with 240 screenshots.
-These counts are the pre-freeze candidate's qualification evidence and need
-reconfirmation on the freeze commit.
-The independent cross-vendor review was static and read-only, on an export;
-its findings were proved from code, not executed. A full review of the billing,
-routing, capacity, registry and admission code returned NOT_READY with six
-findings; a re-check of the four repaired findings (routing, capacity and
-admission code) reported READY on unchanged surfaces. Two exceptions remain: no-policy legacy capacity calls may reach
-arithmetic despite unproved billing facts, and stale, unknown or unavailable observations
-may return `DISPATCH_SERIALLY` with `may_dispatch=True`; the eligibility report
-refuses stale/unavailable rows. The founder accepted the `tools/mission_control/`
-interface with notes. Browser checks did not establish Safari, real-device or
-interaction behavior; the 320 px navigation strip and clipped closed-select
-text remain limitations. The read-only oracle covers its enumerated tools.
-Publication and consumer migration require separate decisions.
+Nothing has been measured on this tree as a qualification result yet. The
+quarantine readers, five hardening tests that pin their single read of the log,
+an extension of the read-only oracle, and a hardening of the call counter, the
+traceback comparison and the read-only audit are integrated; the full-suite
+qualification run is not done, and a few instrument limits remain stated
+(`docs/RP2.6.1-GATE.md` records each). Publication and consumer
+migration require separate decisions.
 
 Use the `pack_pin.py` **inside the release being verified**: the digest framing
 is release-local and named in the manifest's `digest_algorithm`, so a
