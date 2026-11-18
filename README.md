@@ -31,7 +31,7 @@ adoptable only if the founder qualifies and freezes it at a later boundary,
 which has not happened. The frozen 2.6.0 release is verified the same way with
 its own version, revision and digest.
 
-The fresh-clone pre-freeze suite at `f073b63` collected and ran 5,915 items (5,913 passed, 2 skipped, no failures or duplicates). The
+The fresh-clone pre-freeze suite at `84156f5` ran all collected items without failures or duplicates. Revision `c5414a1` changes only the four release documents from that tested revision. The
 quarantine readers, five hardening tests that pin their single read of the log,
 an extension of the read-only oracle, and a hardening of the call counter, the
 traceback comparison and the read-only audit are integrated; the full-suite

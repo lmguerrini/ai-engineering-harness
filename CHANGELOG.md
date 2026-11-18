@@ -3,9 +3,8 @@
 ## 2.6.1 — one untrusted row or wait no longer hides the rest of a record, and the count blocks
 
 **State `IN_PROGRESS`** — not qualified and not frozen. No project may pin this
-line until a separate freeze GO. A fresh clone of `f073b63` collected and
-ran all 5,915 collected items in eight chunks: 5,913 passed, 2 skipped, no failures, errors or
-duplicates. The instrument limits remain stated. The
+line until a separate freeze GO. A fresh clone of `84156f5` ran all collected items without failures, errors or
+duplicates; that revision predates the docs-only changes at `c5414a1`. The instrument limits remain stated. The
 quarantine readers, five tests that pin their single read of the log, an
 extension of the read-only oracle, and a hardening of the call counter, the
 traceback comparison and the read-only audit are integrated (`docs/RP2.6.1-GATE.md` records
@@ -26,7 +25,9 @@ before.
 
 **Grade: PATCH, affirmed under the founder's D36-enforcement ruling.**
 The changed-answer list below, the bounded differential, independent review
-and exact-tip suite support the ruling. The reading under
+and the suite on `84156f5` support the ruling. Revision `c5414a1` changes only
+`CHANGELOG.md`, `PACK_MANIFEST.json`, `README.md` and `docs/RP2.6.1-GATE.md`
+from that tested revision; the freeze commit requires a new suite run. The reading under
 `DECISIONS.md` D11 is "enforcement of guarantees already promised": D36 decided
 in 2.6.0 that an untrusted element contributes nothing and that the count
 blocks. `DECISIONS.md` D28 requires a release that changes answers to say so
@@ -38,8 +39,10 @@ quarantine condition changes what the activity view and the console show
 (answers 8 and 15a to 15d). If the founder does not accept that class as
 enforcement of D36, it is an incompatible answer change, which D11 and D28
 grade MAJOR unless the founder rules an explicit exception as D38 did for 2.6.0
-only. The callable surface adds names only; the comparison on the committed tip
-found exactly ten added public names and ten added star exports in the
+only. The callable surface adds names only. The additions could meet D11's MINOR
+definition of a new backward-compatible capability; the founder's PATCH ruling treats them as the API needed to enforce D36's already-promised
+guarantee. The comparison on the committed tip
+found added public names and matching star exports in the
 production modules (the other entries it lists are names in test modules), with
 no removal, relocation, signature or annotation change. A bounded compatibility
 differential compared 31 records, 64 logs and 17 consumer sites between the
@@ -48,8 +51,7 @@ sites or in four legacy command-line error outputs; the legacy answers on the
 records and logs did not differ. Thirteen differences are release-identity
 changes outside the CA rows. Four legacy CLI tracebacks differ only in frame
 line numbers, which the founder ruled outside the answer contract; stdout, exit,
-exception type and message match. The full suite's 5,915 collected and run
-items include 5,913 passes and 2 skips on the pre-freeze tip.
+exception type and message match. The pre-freeze suite result belongs to `84156f5`; it is not a test of the later documentation or freeze edits.
 
 **2.6.1 does not deliver D36's checker and validated append.** D36 offers
 writers a checker and a validated append so that keeping a record current is
@@ -61,11 +63,14 @@ activity record, not a qualification observation, and the activity view and the
 console treat it as in 2.6.0.
 
 `routing.py --eligibility` still uses the legacy report and does not name
-observation quarantine; the founder accepted this D16 residual. WP3's adopted
+observation quarantine; the founder accepted this `--eligibility` residual. The adopted
 schema boundary adds no persisted record shape or default payload key, so no
-2.6.0-to-2.6.1 data migration is required. The staged outgoing scan found only
-the four generic `~/.claude/` adapter paths already in 2.6.0; its row is
-informational under the founder's ruling. Commit, integrity and publication
+2.6.0-to-2.6.1 data migration is required. The staged outgoing scan found the generic `~/.claude/` adapter paths
+already in 2.6.0; its row is informational under the founder's ruling. A
+separate full-history range scan found local-path findings in the manifest,
+live dashboard and tests, including placeholder traceback frames and a
+`/proc/self/fd/%d` test string. Publication requires adjudication of that
+range; the staged ruling does not clear it. Commit, integrity and publication
 gates remain as stated in the gate record.
 
 ### What this release adds (`tools/release_delta.py` checks it)
@@ -151,7 +156,7 @@ exception and text.
 The release identity also changes: `VERSION` moves from 2.6.0 to 2.6.1; the
 manifest moves from `QUALIFIED_AND_FROZEN` to `IN_PROGRESS`, changes
 `qualified_at` from 2026-11-10 to not yet qualified, updates its tree digest,
-records `tests.passed` 5,871 → 5,915, and points to the 2.6.1 gate and design
+updates the collection count in `tests.passed`, and points to the 2.6.1 gate and design
 records with 2.6.0 as its baseline. The pack panel accordingly changes its
 version, state, summary, tone and digest, and its adoptability answer moves from
 pinnable to `NO`. On the projection's HTML page and in the console, that warn
@@ -195,8 +200,7 @@ list. The readers still refuse it for qualification purposes, as before.
   these crashes are kept and compared as they are. They are disclosed here and
   left for a later release.
 - Whether `routing.py --eligibility` names observation quarantine is not changed
-  by this line; accepting that as a stated residual is a founder decision not yet
-  taken.
+  by this line; the founder accepted that stated residual on 2026-11-18.
 - The checker and the validated append for writers are not delivered (above).
 - The read-only oracle is extended: it pins every command-line read mode of the
   seven changed tools that have a command line (the activity module has none) and
@@ -207,10 +211,10 @@ list. The readers still refuse it for qualification purposes, as before.
   nor a partial, and a function's code identity differs while it is instrumented;
   the single-read probe counts an open of the log even when it is used only for
   metadata; and the read-only result for Mission Control's git-config read is
-  specific to the test's isolated temporary root. The pre-freeze suite ran 5,915 collected items; the freeze-commit run
+  specific to the test's isolated temporary root. The pre-freeze suite ran all collected items on `84156f5`; the freeze-commit run
   remains to be recorded.
 - `PACK_MANIFEST.json` `tests.passed` is the number of tests the suite collects on
-  this tree; it is not a pass count. The pre-freeze run is recorded; the freeze-commit run remains.
+  this tree; it is not a pass count. The pre-freeze run is recorded for `84156f5`; the freeze-commit run remains.
 
 ## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is
 
