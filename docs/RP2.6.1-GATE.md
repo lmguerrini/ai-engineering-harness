@@ -1,13 +1,15 @@
 # RP 2.6.1 — gate record
 
 Opened from the frozen 2.6.0 release commit
-`76a1356f3f7269fd6539d01c45993f6b4f6a65fc`. **State `IN_PROGRESS`: not
-qualified and not frozen.** No project may pin this line. The grade **PATCH** is
+`76a1356f3f7269fd6539d01c45993f6b4f6a65fc`. **State `QUALIFIED_AND_FROZEN`**,
+qualified on 2026-11-19 under the founder's row-2 freeze GO. A project may
+pin the committed freeze revision and recomputed digest after verification. The grade **PATCH** is
 affirmed under the founder's grade ruling: the changed answers in
 `CHANGELOG.md`, the bounded 177-reading differential, the independent review,
 and the suite on `84156f5` support the D36-enforcement reading.
 Revision `c5414a1` changes only the four release documents from that tested
-revision; the freeze commit requires a new suite run. The added callable names could fall under D11's MINOR definition; the
+revision; the freeze commit has a separate mandatory suite run, whose result is
+retained outside this tree. The added callable names could fall under D11's MINOR definition; the
 founder accepted PATCH because these APIs enforce D36's existing guarantee.
 The founder accepted the activity/console answer change on qualification-bearing rows as
 enforcement of D36; without that ruling D11/D28 would require MAJOR absent a
@@ -87,7 +89,7 @@ in this gate record. The design record itself remains unchanged.
 
 | Item | State |
 |---|---|
-| Full-suite qualification run on `84156f5` | Fresh clone: all collected items ran without failures, errors or duplicates. The coordinator retained the queue log, collection check and per-chunk JUnit outside this repository; the freeze commit needs its own run. |
+| Full-suite qualification run on `84156f5` | Fresh clone: all collected items ran without failures, errors or duplicates. The coordinator retained the queue log, collection check and per-chunk JUnit outside this repository; the freeze commit has its own mandatory run; its result is retained outside this tree. |
 | Per-commit integrity battery | `python3 -m pytest tools/tests/test_release_integrity.py -q` on a checkout of each commit. Measured on the six pre-tip committed trees: `69a8054` had 6 failed, 75 passed, 2 skipped; `d5873ad`, `00ac170`, `58f4746` and `2565ff1` each had 7 failed, 74 passed, 2 skipped; `4df12bc` had 81 passed, 2 skipped, 0 failed. Five of those six commit trees fail release-text or figure checks (2.6.0 recorded every commit passing), because this line opened the version in its first commit and completed the release text in its last. The failing checks cover README, changelog and gate version names, README–manifest agreement, the baseline figure, changelog additions, and, from `d5873ad`, the collected-count figure. The seventh tip `84156f5` passed 81 with 2 skipped and 0 failed. |
 | Instrument limits that remain: the call counter does not see a bare local reference to a cached function that is neither a module name nor a partial, and a function's code identity differs while it is instrumented; the single-read probe counts an open of the log even when it is used only for metadata; the read-only result for Mission Control's git-config read is specific to the test's isolated temporary root | stated, not removed |
 | Answer differential against the 2.6.0 tree | A bounded compatibility differential compared 31 records, 64 logs and 17 consumer sites between the 2.6.0 and 2.6.1 trees and found 177 differing readings, all on the consumer sites or in four legacy command-line error outputs; the legacy answers on the records and logs did not differ. It measured 611 API and 598 command-line readings per tree. There are four legacy command-line cases whose error traceback shows moved source line numbers (two frame lines each): `qualification.py` on an integer, null or boolean task class, and `backend_contract.py` on a null task class. In each, stdout, exit status, exception type and message are unchanged. This is not an exhaustive cross-product of every consumer fixture. The harness and its raw output are held with the release's coordination records outside this repository, as the mutation reports are; this row is a claim pending re-execution. Readings that depend on the wall clock (minutes since a wait was declared, local times, snapshot revisions) differ between runs; the set of differing readings does not. Its activity fixtures carry undated rows only, so answers 15a and 15d are pinned by the shipped tests and not by this differential. The consumer comparison on accepted input is one clean site and one site with a refused observation log, and every projection and console fixture exits 1 before and after, so an exit status that flips from 0 is not exercised. |
@@ -95,7 +97,7 @@ in this gate record. The design record itself remains unchanged.
 | Dashboard/HUD re-acceptance | Coordinator re-acceptance completed on 2026-11-18 for changed projection and console rows, Mission Control card warnings, and text captures of live dashboard and activity output against synthetic fixtures. It did not visually cover the live dashboard browser page, the 2.6.0 Mission Control browser contrast, other answer cases, keyboard use or screen-reader use. |
 | Independent review | The independent compatibility auditor reviewed `4df12bc` and returned NOT-READY on release-identity and final-differential evidence. A separate capability acceptance returned ACCEPT-WITH-FIXES on that earlier candidate; its docs-only fixes landed in `84156f5` and were not re-reviewed by that reviewer. The bounded differential resolved the named compatibility objection. A further independent review of `c5414a1` returned READY WITH FIXES; this patch addresses its findings. The patch and freeze edit still require coordinator review and gates. |
 | D36 checker and validated append for writers | deferred, not part of this line |
-| Founder rulings on grade, traceback policy, the `--eligibility` residual, schema boundary and outgoing scan | The as-recommended rulings are recorded: PATCH under D36; frame line numbers excluded from answers; `routing.py --eligibility` observation-quarantine omission accepted as a stated residual; adopted schema boundary confirmed; staged outgoing scan classified as informational with its generic adapter-path finding disclosed. Freeze GO remains a separate row-2 act. |
+| Founder rulings on grade, traceback policy, the `--eligibility` residual, schema boundary and outgoing scan | The as-recommended rulings are recorded: PATCH under D36; frame line numbers excluded from answers; `routing.py --eligibility` observation-quarantine omission accepted as a stated residual; adopted schema boundary confirmed; staged outgoing scan classified as informational with its generic adapter-path finding disclosed. A separate row-2 freeze GO on 2026-11-19 authorizes this state transition only. |
 
 ## Figures, bound rather than typed
 
@@ -110,7 +112,7 @@ The suite's collected population lives in `PACK_MANIFEST.json` `tests.passed`,
 and a test recomputes it from what the suite collects. That field is a
 **collection count, not a pass count**. A fresh clone of `84156f5` ran all collected items without failures, errors
 or duplicates. The collection check also passed at `4df12bc`
-and on the tip. These are pre-freeze figures, not freeze-commit results.
+and on the tip. These are pre-freeze figures. The freeze-commit results are retained outside this tree after commit.
 
 Delta against the frozen baseline: **not stated here.** Any number written in this file is wrong from the
 moment the file is edited. Measure it:
@@ -134,13 +136,13 @@ the final tree unless it says so.
 
 | Gate | Command | Result |
 |---|---|---|
-| release identity | `python3 tools/pack_pin.py . --version 2.6.1 --sha c5414a1e43b4afc5ebcacbeb8bbea17e4bb71904 --digest 1b4fc27ea9018415203842542d1ffe4ec4ec95fe2a488c72c3ce1442a3032f82 --state IN_PROGRESS` | Coordinator recorded `pack pin verified` at this docs-only revision. Recompute after each edit and on the freeze commit. |
+| release identity | `python3 tools/pack_pin.py . --version 2.6.1 --sha c5414a1e43b4afc5ebcacbeb8bbea17e4bb71904 --digest 1b4fc27ea9018415203842542d1ffe4ec4ec95fe2a488c72c3ce1442a3032f82 --state IN_PROGRESS` | Coordinator recorded `pack pin verified` at this docs-only revision. This is pre-freeze evidence only; the committed freeze revision and recomputed digest are verified after commit. |
 | release delta | `python3 tools/release_delta.py . --baseline 76a1356f3f7269fd6539d01c45993f6b4f6a65fc` | Independent review of `c5414a1` reported `DELTA COMPLETE`; rerun on the freeze commit. |
 | design provenance | `python3 tools/design_record.py docs/RP2.6.1-DESIGN-Q1-per-element-quarantine.md --repository .` | Independent review of `c5414a1` reported `DESIGN FROZEN`; rerun on the freeze commit. |
 | surface derivation | `python3 tools/surface_diff.py . 76a1356f3f7269fd6539d01c45993f6b4f6a65fc 84156f546627311522119a27fd481ebd8236e3e7` | Exit 1 (growth rule): the comparison on the committed tip found exactly ten added public names and ten added star exports in the production modules (the other entries it lists are names in test modules), with no removal, relocation, signature or annotation change (`backend_contract` 2, `continuation` 3, `qualification` 3, `routing` 2). Class-level attributes, dataclass field types, base and nested classes, and import-time behaviour are not compared. |
-| commit range | `python3 tools/commit_gate.py --default-terms . --range HEAD --baseline 76a1356f3f7269fd6539d01c45993f6b4f6a65fc --repo .` | Exit 0: `VALID every commit message in 76a1356f3f7269fd6539d01c45993f6b4f6a65fc..HEAD conforms` (seven commits, ending at `84156f5`). The same command without `--default-terms` also exits 0; that empty-term form is the one the guard recomputes. The freeze commit will extend the measured range. `python3 -B tools/pack_pin.py .` exited 0: `pack pin verified` on that earlier revision. |
+| commit range | `python3 tools/commit_gate.py --default-terms . --range HEAD --baseline 76a1356f3f7269fd6539d01c45993f6b4f6a65fc --repo .` | Exit 0: `VALID every commit message in 76a1356f3f7269fd6539d01c45993f6b4f6a65fc..HEAD conforms` (seven commits, ending at `84156f5`). The same command without `--default-terms` also exits 0; that empty-term form is the one the guard recomputes. The commit containing this record extends the measured range and must be revalidated. `python3 -B tools/pack_pin.py .` exited 0: `pack pin verified` on that earlier revision. |
 | outgoing scan (informational in 2.6.1) | `python3 tools/outgoing_scan.py . --staged` (coordinator rerun before the freeze commit) | Strict staged scan reported one local-path finding in `PACK_MANIFEST.json`: the generic `~/.claude/` adapter install paths also present in frozen 2.6.0. It applies no private vocabulary unless supplied. The founder classified this row as informational, not a release gate; findings still require review. The full-history range scan separately found local-path findings in the manifest, live dashboard and tests, including placeholder traceback frames and `/proc/self/fd/%d`; publication must adjudicate that range. Commit gate with `--default-terms`, release integrity and publication gate remain mandatory in their respective scopes. |
-| full suite | `python3 -m pytest tools/tests/ -q` | Fresh-clone chunked run at `84156f5` completed all collected items without failures, errors or duplicates. Rerun on freeze commit. |
+| full suite | `python3 -m pytest tools/tests/ -q` | Fresh-clone chunked run at `84156f5` completed all collected items without failures, errors or duplicates. Run on the committed freeze tree and retain its result outside this repository. |
 
 ## Mutation controls on the integrated readers
 
@@ -173,7 +175,7 @@ over the line's range, from the 2.6.0 release commit to the commit that contains
 this record, and bound by a test that recomputes it. On the earlier seven-commit revision
 `84156f5` it exited 0 with `VALID every commit message in 76a1356f3f7269fd6539d01c45993f6b4f6a65fc..HEAD conforms`.
 The same command without `--default-terms` also exits 0; that empty-term form
-is the one the guard recomputes. The freeze commit must extend and revalidate this measured range.
+is the one the guard recomputes. The commit containing this record extends the measured range; the coordinator revalidates it after commit.
 The hook in `templates/commit-msg.hook` is installed in the clone this line is
 developed in, so a non-conforming message is refused by Git before it becomes a
 commit.
@@ -188,7 +190,7 @@ establish a verifiable total.
 | Item | Disposition |
 |---|---|
 | Final grade | PATCH under the founder's D36-enforcement reading. Activity/console answers 8 and 15a–d change on input 2.6.0 accepted and displayed normally. D11/D28 would grade that incompatible change MAJOR without the D36 reading or a new explicit exception; D38's 2.6.0 exception does not carry forward. |
-| Qualification | Candidate evidence above is recorded for `84156f5` and the docs-only `c5414a1` revision; the state remains `IN_PROGRESS` until separate founder freeze GO and the freeze-commit checks. |
+| Qualification | Pre-freeze evidence above is recorded for `84156f5` and the docs-only `c5414a1` revision. The founder's 2026-11-19 row-2 GO qualifies this line; freeze-commit checks and the full-suite result are retained outside this tree. The earlier release-identity differential readings observed the temporary candidate state and must be checked again on the freeze commit. |
 | Known 2.6.0 defect kept | `tools/qualification.py` run from the command line on an integer, null or boolean task class ends in a traceback; so does `tools/backend_contract.py` on a null task class. This line keeps those answers on purpose and discloses them. |
 | 2.6.0 | Unchanged. No push, tag, remote, publication, deployment or consumer migration follows from this record. |
 

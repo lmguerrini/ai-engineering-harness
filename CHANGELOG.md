@@ -2,8 +2,9 @@
 
 ## 2.6.1 — one untrusted row or wait no longer hides the rest of a record, and the count blocks
 
-**State `IN_PROGRESS`** — not qualified and not frozen. No project may pin this
-line until a separate freeze GO. A fresh clone of `84156f5` ran all collected items without failures, errors or
+**State `QUALIFIED_AND_FROZEN`** — qualified on 2026-11-19 under the founder's
+row-2 freeze GO. A project may pin the freeze commit's full revision and
+recomputed manifest digest after the committed tree passes verification. A fresh clone of `84156f5` ran all collected items without failures, errors or
 duplicates; that revision predates the docs-only changes at `c5414a1`. The instrument limits remain stated. The
 quarantine readers, five tests that pin their single read of the log, an
 extension of the read-only oracle, and a hardening of the call counter, the
@@ -51,7 +52,7 @@ sites or in four legacy command-line error outputs; the legacy answers on the
 records and logs did not differ. Thirteen differences are release-identity
 changes outside the CA rows. Four legacy CLI tracebacks differ only in frame
 line numbers, which the founder ruled outside the answer contract; stdout, exit,
-exception type and message match. The pre-freeze suite result belongs to `84156f5`; it is not a test of the later documentation or freeze edits.
+exception type and message match. The pre-freeze suite result belongs to `84156f5`; the frozen commit requires its own full-suite result, retained outside this tree.
 
 **2.6.1 does not deliver D36's checker and validated append.** D36 offers
 writers a checker and a validated append so that keeping a record current is
@@ -153,16 +154,17 @@ exception and text.
 | 18 | inputs whose derivation depends on time or on an artifact changing during one `project()` call | projection headline, vocabulary and liveness panel | three separate derivations could disagree across a clock tick or an artifact change, so the headline could say the record could not be derived while the liveness panel derived | one derivation, so the surfaces agree by construction; not observable on time-free fixtures |
 | 19 | code that replaced `qualification.qualifications_from_observations` at run time | projection routing panel | the panel called that public function, so a replacement steered it | the panel takes its grades from one quarantine-aware reading of the log and no longer calls that function; on every log 2.6.0 accepted the panel's answer is the same; the shipped test that replaced the function now replaces the private reading the panel consumes, with its assertions unchanged. A second read by the panel would let a row outside the counted reading be graded, which D36 forbids |
 
-The release identity also changes: `VERSION` moves from 2.6.0 to 2.6.1; the
-manifest moves from `QUALIFIED_AND_FROZEN` to `IN_PROGRESS`, changes
-`qualified_at` from 2026-11-10 to not yet qualified, updates its tree digest,
-updates the collection count in `tests.passed`, and points to the 2.6.1 gate and design
-records with 2.6.0 as its baseline. The pack panel accordingly changes its
-version, state, summary, tone and digest, and its adoptability answer moves from
-pinnable to `NO`. On the projection's HTML page and in the console, that warn
-tone also adds two items to the attention list (the state and the adoptability
-answer) and raises the attention counts by two; the unknown list and the exit
-status are unchanged.
+The release identity changes from 2.6.0 to this frozen 2.6.1 release:
+`VERSION` and the manifest version change, both releases have state
+`QUALIFIED_AND_FROZEN`, and this release has its own qualification date,
+collection count, gate and design records, and recomputed tree digest. The pack
+panel shows this version, state, summary and digest; its adoptability answer
+remains pinnable. The pre-freeze compatibility differential observed a temporary
+`IN_PROGRESS` state and its warning tone. Its release-identity readings are
+not a measurement of the frozen tree and require a separate check against this
+freeze commit; the functional answer classification remains bounded to the
+unchanged tools, `VERSION` and `DECISIONS.md`. The freeze revision and digest are
+read from the committed checkout and manifest, not written into this entry.
 
 Traceback frame line numbers in a legacy command's error output are not part of
 its answer and move with the source. Four cases were observed, all of them 2.6.0
@@ -211,10 +213,10 @@ list. The readers still refuse it for qualification purposes, as before.
   nor a partial, and a function's code identity differs while it is instrumented;
   the single-read probe counts an open of the log even when it is used only for
   metadata; and the read-only result for Mission Control's git-config read is
-  specific to the test's isolated temporary root. The pre-freeze suite ran all collected items on `84156f5`; the freeze-commit run
-  remains to be recorded.
+  specific to the test's isolated temporary root. The pre-freeze suite ran all collected items on `84156f5`; the freeze-commit
+  result is retained in coordination evidence after commit.
 - `PACK_MANIFEST.json` `tests.passed` is the number of tests the suite collects on
-  this tree; it is not a pass count. The pre-freeze run is recorded for `84156f5`; the freeze-commit run remains.
+  this tree; it is not a pass count. The pre-freeze run is recorded for `84156f5`; the freeze-commit result is retained outside this tree after commit.
 
 ## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is
 

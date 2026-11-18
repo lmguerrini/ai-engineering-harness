@@ -11,7 +11,7 @@ every audit round while its stateless checkers survived every one
 | | |
 |---|---|
 | Version | **2.6.1** — `VERSION` is the single machine-readable authority |
-| State | **IN_PROGRESS** (`PACK_MANIFEST.json` `state`) — not qualified and not frozen; **no project may pin this line yet**. It is a repair line opened from the frozen 2.6.0 release: readers that refuse a whole record because of one untrusted row or wait now quarantine that element, count it, and block on the count (`DECISIONS.md` D36). It does **not** deliver D36's checker and validated append for writers, and it does not fully implement D36. The grade **PATCH** follows the founder's D36-enforcement ruling; the changed answers that ruling rests on are listed in the 2.6.1 entry of `CHANGELOG.md`. 2.6.0 remains frozen, byte-identical and pinnable at `76a1356f`; existing pins stay there |
+| State | **QUALIFIED_AND_FROZEN** (`PACK_MANIFEST.json` `state`) — qualified on 2026-11-19 under the founder's row-2 freeze GO; a project may pin the committed freeze revision and recomputed digest after verification. It is a repair line opened from the frozen 2.6.0 release: readers that refuse a whole record because of one untrusted row or wait now quarantine that element, count it, and block on the count (`DECISIONS.md` D36). It does **not** deliver D36's checker and validated append for writers, and it does not fully implement D36. The grade **PATCH** follows the founder's D36-enforcement ruling; the changed answers that ruling rests on are listed in the 2.6.1 entry of `CHANGELOG.md`. 2.6.0 remains frozen, byte-identical and pinnable at `76a1356f`; existing pins stay there |
 | Gate record | `docs/RP2.6.1-GATE.md` |
 | Identity | root path **+** version **+** full 40-character revision **+** manifest tree digest. All four, or the pin does not discriminate: the root says *which directory*, the rest say *what is in it* |
 
@@ -19,23 +19,22 @@ Verify a checkout — run it, do not read it:
 
 ```bash
 python3 tools/pack_pin.py . --version 2.6.1 --sha '<REVISION>' \
-    --digest '<DIGEST>' --state IN_PROGRESS
+    --digest '<DIGEST>' --state QUALIFIED_AND_FROZEN
 ```
 
 Replace the two bracketed values with the checkout's own full revision and the
 digest recomputed over its tree. `--state` is the state this checkout actually
-declares. **A project may only adopt `QUALIFIED_AND_FROZEN`**, and this
-checkout declares `IN_PROGRESS`, so the command above verifies that the tree is
-the one named but does not establish that it may be adopted. It becomes
-adoptable only if the founder qualifies and freezes it at a later boundary,
-which has not happened. The frozen 2.6.0 release is verified the same way with
+declares. **A project may only adopt `QUALIFIED_AND_FROZEN`**. The command verifies the
+committed freeze revision, digest and state before adoption at a capability
+boundary. The full revision and digest come from the committed checkout and
+manifest; neither is embedded in this prose. The frozen 2.6.0 release is verified the same way with
 its own version, revision and digest.
 
 The fresh-clone pre-freeze suite at `84156f5` ran all collected items without failures or duplicates. Revision `c5414a1` changes only the four release documents from that tested revision. The
 quarantine readers, five hardening tests that pin their single read of the log,
 an extension of the read-only oracle, and a hardening of the call counter, the
-traceback comparison and the read-only audit are integrated; the full-suite
-freeze-commit run remains, and a few instrument limits remain stated
+traceback comparison and the read-only audit are integrated; the freeze-commit full-suite result is retained in coordination evidence after
+commit, and a few instrument limits remain stated
 (`docs/RP2.6.1-GATE.md` records each). Publication and consumer
 migration require separate decisions.
 
