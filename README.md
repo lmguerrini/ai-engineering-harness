@@ -11,7 +11,7 @@ every audit round while its stateless checkers survived every one
 | | |
 |---|---|
 | Version | **2.6.1** — `VERSION` is the single machine-readable authority |
-| State | **IN_PROGRESS** (`PACK_MANIFEST.json` `state`) — not qualified and not frozen; **no project may pin this line yet**. It is a repair line opened from the frozen 2.6.0 release: readers that refuse a whole record because of one untrusted row or wait now quarantine that element, count it, and block on the count (`DECISIONS.md` D36). It does **not** deliver D36's checker and validated append for writers, and it does not fully implement D36. The grade **PATCH** is **provisional** until the founder rules on it; the changed answers that ruling rests on are listed in the 2.6.1 entry of `CHANGELOG.md`. 2.6.0 remains frozen, byte-identical and pinnable at `76a1356f`; existing pins stay there |
+| State | **IN_PROGRESS** (`PACK_MANIFEST.json` `state`) — not qualified and not frozen; **no project may pin this line yet**. It is a repair line opened from the frozen 2.6.0 release: readers that refuse a whole record because of one untrusted row or wait now quarantine that element, count it, and block on the count (`DECISIONS.md` D36). It does **not** deliver D36's checker and validated append for writers, and it does not fully implement D36. The grade **PATCH** follows the founder's D36-enforcement ruling; the changed answers that ruling rests on are listed in the 2.6.1 entry of `CHANGELOG.md`. 2.6.0 remains frozen, byte-identical and pinnable at `76a1356f`; existing pins stay there |
 | Gate record | `docs/RP2.6.1-GATE.md` |
 | Identity | root path **+** version **+** full 40-character revision **+** manifest tree digest. All four, or the pin does not discriminate: the root says *which directory*, the rest say *what is in it* |
 
@@ -31,11 +31,11 @@ adoptable only if the founder qualifies and freezes it at a later boundary,
 which has not happened. The frozen 2.6.0 release is verified the same way with
 its own version, revision and digest.
 
-Nothing has been measured on this tree as a qualification result yet. The
+The fresh-clone pre-freeze suite at `f073b63` collected and ran 5,915 items (5,913 passed, 2 skipped, no failures or duplicates). The
 quarantine readers, five hardening tests that pin their single read of the log,
 an extension of the read-only oracle, and a hardening of the call counter, the
 traceback comparison and the read-only audit are integrated; the full-suite
-qualification run is not done, and a few instrument limits remain stated
+freeze-commit run remains, and a few instrument limits remain stated
 (`docs/RP2.6.1-GATE.md` records each). Publication and consumer
 migration require separate decisions.
 

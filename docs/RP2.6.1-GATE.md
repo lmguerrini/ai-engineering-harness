@@ -3,9 +3,14 @@
 Opened from the frozen 2.6.0 release commit
 `76a1356f3f7269fd6539d01c45993f6b4f6a65fc`. **State `IN_PROGRESS`: not
 qualified and not frozen.** No project may pin this line. The grade **PATCH** is
-**provisional**: the founder's ruling of 2026-11-11 made it final only after the
-changed-answer list in the 2.6.1 entry of `CHANGELOG.md` and the compatibility
-evidence are independently verified, and neither has been completed. This record
+affirmed under the founder's G-V1 ruling: the 22 changed answers in
+`CHANGELOG.md`, the bounded 177-reading differential, the independent review,
+and the exact-tip suite support the D36-enforcement reading. The founder
+accepted the activity/console answer change on qualification-bearing rows as
+enforcement of D36; without that ruling D11/D28 would require MAJOR absent a
+new explicit exception. The four moved legacy traceback frame line numbers
+are not an answer under the founder's ruling; stdout, exit, exception type and
+message are unchanged. This record
 states only what is true on the tree it ships in; a figure is either measured
 here and says how, or is marked as not yet measured.
 
@@ -76,15 +81,15 @@ history with what falsified it.
 
 | Item | State |
 |---|---|
-| Full-suite qualification run on this tree | not run |
-| Per-commit integrity battery | `python3 -m pytest tools/tests/test_release_integrity.py -q` on a checkout of each commit. Measured on all six committed trees: `fdb707c` had 6 failed, 75 passed, 2 skipped; `8d4c82f`, `d57c754`, `10c63f5` and `59f4540` each had 7 failed, 74 passed, 2 skipped; `8827264` had 81 passed, 2 skipped, 0 failed. Five of the six commit trees fail release-text or figure checks (2.6.0 recorded every commit passing), because this line opened the version in its first commit and completed the release text in its last. The failing checks cover README, changelog and gate version names, README–manifest agreement, the baseline figure, changelog additions, and, from `8d4c82f`, the collected-count figure. |
+| Full-suite qualification run on `f073b63` | Fresh clone, 5,915 collected and run across eight chunks: 5,913 passed, 2 skipped, 0 failures, errors or duplicates. The coordinator's retained suite queue log, check summary and per-chunk JUnit; the freeze commit needs its own run. |
+| Per-commit integrity battery | `python3 -m pytest tools/tests/test_release_integrity.py -q` on a checkout of each commit. Measured on the six pre-tip committed trees: `fdb707c` had 6 failed, 75 passed, 2 skipped; `8d4c82f`, `d57c754`, `10c63f5` and `59f4540` each had 7 failed, 74 passed, 2 skipped; `8827264` had 81 passed, 2 skipped, 0 failed. Five of those six commit trees fail release-text or figure checks (2.6.0 recorded every commit passing), because this line opened the version in its first commit and completed the release text in its last. The failing checks cover README, changelog and gate version names, README–manifest agreement, the baseline figure, changelog additions, and, from `8d4c82f`, the collected-count figure. The seventh tip `f073b63` passed 81 with 2 skipped and 0 failed. |
 | Instrument limits that remain: the call counter does not see a bare local reference to a cached function that is neither a module name nor a partial, and a function's code identity differs while it is instrumented; the single-read probe counts an open of the log even when it is used only for metadata; the read-only result for Mission Control's git-config read is specific to the test's isolated temporary root | stated, not removed |
 | Answer differential against the 2.6.0 tree | A bounded compatibility differential compared 31 records, 64 logs and 17 consumer sites between the 2.6.0 and 2.6.1 trees and found 177 differing readings, all on the consumer sites or in four legacy command-line error outputs; the legacy answers on the records and logs did not differ. It measured 611 API and 598 command-line readings per tree. There are four legacy command-line cases whose error traceback shows moved source line numbers (two frame lines each): `qualification.py` on an integer, null or boolean task class, and `backend_contract.py` on a null task class. In each, stdout, exit status, exception type and message are unchanged. This is not an exhaustive cross-product of every consumer fixture. The harness and its raw output are held with the release's coordination records outside this repository, as the mutation reports are; this row is a claim pending re-execution. Readings that depend on the wall clock (minutes since a wait was declared, local times, snapshot revisions) differ between runs; the set of differing readings does not. Its activity fixtures carry undated rows only, so answers 15a and 15d are pinned by the shipped tests and not by this differential. The consumer comparison on accepted input is one clean site and one site with a refused observation log, and every projection and console fixture exits 1 before and after, so an exit status that flips from 0 is not exercised. |
-| Callable-surface comparison against 2.6.0 on the committed tip | `python3 tools/surface_diff.py . 76a1356f3f7269fd6539d01c45993f6b4f6a65fc 88272640288dcb768c7f94e9ed784dc57ec36198` exited 1 under the growth rule. The comparison on the committed tip found exactly ten added public names and ten added star exports in the production modules (the other entries it lists are names in test modules), with no removal, relocation, signature or annotation change: `backend_contract` 2, `continuation` 3, `qualification` 3, `routing` 2. The tool does not compare class-level attributes, dataclass field types, base or nested classes, or import-time behaviour. |
-| Browser and HUD re-acceptance of the changed dashboard rows and warning forms | not done |
-| Independent review of the final tree | not done |
+| Callable-surface comparison against 2.6.0 on the committed tip | `python3 tools/surface_diff.py . 76a1356f3f7269fd6539d01c45993f6b4f6a65fc f073b63b9c7897ca254ce0e937ebe8cf1b7c8622` exited 1 under the growth rule. The comparison on the committed tip found exactly ten added public names and ten added star exports in the production modules (the other entries it lists are names in test modules), with no removal, relocation, signature or annotation change: `backend_contract` 2, `continuation` 3, `qualification` 3, `routing` 2. The tool does not compare class-level attributes, dataclass field types, base or nested classes, or import-time behaviour. |
+| Dashboard/HUD re-acceptance | The changed rows and warning forms remain a bounded acceptance item for the coordinator to record before freeze; the suite checks their functional oracles, not visual acceptance. |
+| Independent review of the final tree | Capability auditor: ACCEPT-WITH-FIXES, no blocker; the reported fixes landed in `f073b63`. Scope and original verdict remain in the coordination review record. |
 | D36 checker and validated append for writers | deferred, not part of this line |
-| Founder ruling on the grade, on accepting the unnamed-quarantine residual in the routing eligibility command line, and on the freeze | not taken |
+| Founder rulings on grade, traceback policy, D16, WP3 and outgoing scan | The as-recommended rulings are recorded: PATCH under D36; frame line numbers excluded from answers; `routing.py --eligibility` observation-quarantine omission accepted as a stated residual; WP3 adopted design confirmed; staged outgoing scan classified as informational with its generic adapter-path finding disclosed. Freeze GO remains a separate row-2 act. |
 
 ## Figures, bound rather than typed
 
@@ -97,11 +102,10 @@ adapters outside this envelope are counted by the same rule and disclosed in
 
 The suite's collected population lives in `PACK_MANIFEST.json` `tests.passed`,
 and a test recomputes it from what the suite collects. That field is a
-**collection count on this tree, not a pass count**: a collection-only run
-(`python3 -m pytest tools/tests/ --collect-only -q`) on the tree at `10c63f5`
-collected 5,915 items. The collected-count test passed at the release-edits
-commit `8827264` with 5,915. No full-suite run of those items is recorded in this
-document.
+**collection count, not a pass count**. A fresh clone of `f073b63`
+collected and ran all 5,915 items in eight chunks: 5,913 passed, 2 skipped,
+0 failures, errors or duplicates. The collection check also passed at `8827264`
+and on the tip. These are pre-freeze figures, not freeze-commit results.
 
 Delta against the frozen baseline: **not stated here.** Any number written in this file is wrong from the
 moment the file is edited. Measure it:
@@ -125,13 +129,13 @@ the final tree unless it says so.
 
 | Gate | Command | Result |
 |---|---|---|
-| release identity | `python3 tools/pack_pin.py . --version 2.6.1 --sha <revision> --digest <digest> --state IN_PROGRESS` | not yet run; the digest is recomputed over the final tree |
+| release identity | `python3 tools/pack_pin.py . --version 2.6.1 --sha f073b63b9c7897ca254ce0e937ebe8cf1b7c8622 --digest 2ac9a0bd4e179ecf6a0b516fd283c9b10d93a6b2aabd5041175bd87f5231885b --state IN_PROGRESS` | Coordinator recorded `pack pin verified` at the seven-commit tip. Recompute on the freeze commit. |
 | release delta | `python3 tools/release_delta.py . --baseline 76a1356f3f7269fd6539d01c45993f6b4f6a65fc` | not yet run on the final tree |
 | design provenance | `python3 tools/design_record.py docs/RP2.6.1-DESIGN-Q1-per-element-quarantine.md --repository .` | `DESIGN FROZEN` on the tree these edits were made in; not re-run on the final tree |
-| surface derivation | `python3 tools/surface_diff.py . 76a1356f3f7269fd6539d01c45993f6b4f6a65fc 88272640288dcb768c7f94e9ed784dc57ec36198` | Exit 1 (growth rule): the comparison on the committed tip found exactly ten added public names and ten added star exports in the production modules (the other entries it lists are names in test modules), with no removal, relocation, signature or annotation change (`backend_contract` 2, `continuation` 3, `qualification` 3, `routing` 2). Class-level attributes, dataclass field types, base and nested classes, and import-time behaviour are not compared. |
-| commit range | `python3 tools/commit_gate.py --default-terms . --range HEAD --baseline 76a1356f3f7269fd6539d01c45993f6b4f6a65fc --repo .` | Exit 0: `VALID every commit message in 76a1356f3f7269fd6539d01c45993f6b4f6a65fc..HEAD conforms` (six commits, ending at `8827264`). The same command without `--default-terms` also exits 0; that empty-term form is the one the guard recomputes. The commit carrying this record is a seventh commit, not covered by the six commits measured, and is re-measured after it is made. `python3 -B tools/pack_pin.py .` exited 0: `pack pin verified` on the six-commit tip. |
-| outgoing scan | `python3 tools/outgoing_scan.py . --staged` before every commit (the repository is a required positional argument) | not yet recorded on the final tree. The printed command applies the empty term set unless a project vocabulary or terms are supplied; it checks credentials, local paths and identifiers, and does not apply `policy/private-terms.default.json`. To apply a vocabulary, pass `--project <PROJECT.yaml>` or `--term`. Which vocabulary this gate applies is the coordinator's choice and is not decided here |
-| full suite | `python3 -m pytest tools/tests/ -q` | not run |
+| surface derivation | `python3 tools/surface_diff.py . 76a1356f3f7269fd6539d01c45993f6b4f6a65fc f073b63b9c7897ca254ce0e937ebe8cf1b7c8622` | Exit 1 (growth rule): the comparison on the committed tip found exactly ten added public names and ten added star exports in the production modules (the other entries it lists are names in test modules), with no removal, relocation, signature or annotation change (`backend_contract` 2, `continuation` 3, `qualification` 3, `routing` 2). Class-level attributes, dataclass field types, base and nested classes, and import-time behaviour are not compared. |
+| commit range | `python3 tools/commit_gate.py --default-terms . --range HEAD --baseline 76a1356f3f7269fd6539d01c45993f6b4f6a65fc --repo .` | Exit 0: `VALID every commit message in 76a1356f3f7269fd6539d01c45993f6b4f6a65fc..HEAD conforms` (seven commits, ending at `f073b63`). The same command without `--default-terms` also exits 0; that empty-term form is the one the guard recomputes. The freeze commit will extend the measured range. `python3 -B tools/pack_pin.py .` exited 0: `pack pin verified` on the seven-commit tip. |
+| outgoing scan (informational in 2.6.1) | `python3 tools/outgoing_scan.py . --staged` (coordinator rerun before the freeze commit) | Strict staged scan reported one local-path finding in `PACK_MANIFEST.json`: the four generic `~/.claude/` adapter install paths also present in frozen 2.6.0. It applies no private vocabulary unless supplied. The founder classified this row as informational, not a release gate; findings still require review. Commit gate with `--default-terms`, release integrity and publication gate remain mandatory in their respective scopes. |
+| full suite | `python3 -m pytest tools/tests/ -q` | Fresh-clone eight-chunk equivalent at `f073b63`: 5,915 collected and run; 5,913 passed, 2 skipped; 0 failures, errors or duplicates. Rerun on freeze commit. |
 
 ## Mutation controls on the integrated readers
 
@@ -161,11 +165,10 @@ it is not recorded as one.
 COMMIT-RANGE GATE: REPORTS NO VIOLATION OVER THIS LINE — measured by
 `python3 tools/commit_gate.py --default-terms . --range HEAD --baseline 76a1356f3f7269fd6539d01c45993f6b4f6a65fc --repo .`
 over the line's range, from the 2.6.0 release commit to the commit that contains
-this record, and bound by a test that recomputes it. On the release-edits commit
-`8827264` it exited 0 with `VALID every commit message in 76a1356f3f7269fd6539d01c45993f6b4f6a65fc..HEAD conforms`.
+this record, and bound by a test that recomputes it. On the seven-commit tip
+`f073b63` it exited 0 with `VALID every commit message in 76a1356f3f7269fd6539d01c45993f6b4f6a65fc..HEAD conforms`.
 The same command without `--default-terms` also exits 0; that empty-term form
-is the one the guard recomputes. The commit carrying this record is a seventh
-commit, not covered by the six commits measured, and is re-measured after it is made.
+is the one the guard recomputes. The freeze commit must extend and revalidate this measured range.
 The hook in `templates/commit-msg.hook` is installed in the clone this line is
 developed in, so a non-conforming message is refused by Git before it becomes a
 commit.
@@ -179,7 +182,22 @@ establish a verifiable total.
 
 | Item | Disposition |
 |---|---|
-| Final grade | Provisional PATCH. One class of change (the activity view and the console on a log row that carries a qualification field and matches a quarantine condition) alters an answer on input 2.6.0 accepted and displayed normally. If the founder does not accept that class as enforcement of D36, it is an incompatible answer change, which D11 and D28 grade MAJOR unless the founder rules an explicit exception as D38 did for 2.6.0 only. |
-| Qualification | Not started on this tree. The figures and gates above become results only when they are run and recorded here. |
+| Final grade | PATCH under the founder's D36-enforcement reading. Activity/console answers 8 and 15a–d change on input 2.6.0 accepted and displayed normally. D11/D28 would grade that incompatible change MAJOR without the D36 reading or a new explicit exception; D38's 2.6.0 exception does not carry forward. |
+| Qualification | Candidate evidence above is recorded for `f073b63`; the state remains `IN_PROGRESS` until separate founder freeze GO and the freeze-commit checks. |
 | Known 2.6.0 defect kept | `tools/qualification.py` run from the command line on an integer, null or boolean task class ends in a traceback; so does `tools/backend_contract.py` on a null task class. This line keeps those answers on purpose and discloses them. |
 | 2.6.0 | Unchanged. No push, tag, remote, publication, deployment or consumer migration follows from this record. |
+
+## Accepted residuals and migration boundary
+
+`routing.py --eligibility` still calls `eligibility_report`, so it does not name
+observation quarantine; `eligibility_report_with_quarantine` and
+`quarantine_closure_blockers` are separate APIs. This D16 residual was accepted,
+not silently removed. WP3's adopted schema boundary is confirmed: no persisted
+record field, default payload key or CLI flag was added; no 2.6.0-to-2.6.1 data
+migration is required. The checker and validated append clause of D36 remains
+deferred. A 2.6.0 rollback restores the preserved 2.6.0 pin and verifies that
+release; 2.6.1's readers do not write a new schema that 2.6.0 cannot read.
+
+The staged outgoing finding is informational under the founder's ruling. It
+does not relax commit-message vocabulary, pack pin and integrity, release delta,
+design provenance, or the separate publication namespace and remote checks.

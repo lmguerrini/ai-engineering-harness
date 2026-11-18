@@ -3,8 +3,9 @@
 ## 2.6.1 — one untrusted row or wait no longer hides the rest of a record, and the count blocks
 
 **State `IN_PROGRESS`** — not qualified and not frozen. No project may pin this
-line, and nothing here is a qualification result: the full suite has not been
-run on this tree as one, and a few instrument limits remain stated. The
+line until a separate freeze GO. A fresh clone of `f073b63` collected and
+ran all 5,915 collected items in eight chunks: 5,913 passed, 2 skipped, no failures, errors or
+duplicates. The instrument limits remain stated. The
 quarantine readers, five tests that pin their single read of the log, an
 extension of the read-only oracle, and a hardening of the call counter, the
 traceback comparison and the read-only audit are integrated (`docs/RP2.6.1-GATE.md` records
@@ -23,9 +24,9 @@ warned. A quarantined element contributes to no figure. A record that cannot be
 parsed at all, or that has a document-level defect, is still refused exactly as
 before.
 
-**Grade: PATCH, PROVISIONAL.** The founder's ruling of 2026-11-11 opened this
-line as 2.6.1 and made the grade final only after the changed-answer list below
-and the compatibility evidence are independently verified. The reading under
+**Grade: PATCH, affirmed under the founder's D36-enforcement ruling.**
+The changed-answer list below, the bounded differential, independent review
+and exact-tip suite support the ruling. The reading under
 `DECISIONS.md` D11 is "enforcement of guarantees already promised": D36 decided
 in 2.6.0 that an untrusted element contributes nothing and that the count
 blocks. `DECISIONS.md` D28 requires a release that changes answers to say so
@@ -44,7 +45,11 @@ no removal, relocation, signature or annotation change. A bounded compatibility
 differential compared 31 records, 64 logs and 17 consumer sites between the
 2.6.0 and 2.6.1 trees and found 177 differing readings, all on the consumer
 sites or in four legacy command-line error outputs; the legacy answers on the
-records and logs did not differ.
+records and logs did not differ. Thirteen differences are release-identity
+changes outside the CA rows. Four legacy CLI tracebacks differ only in frame
+line numbers, which the founder ruled outside the answer contract; stdout, exit,
+exception type and message match. The full suite's 5,915 collected and run
+items include 5,913 passes and 2 skips on the pre-freeze tip.
 
 **2.6.1 does not deliver D36's checker and validated append.** D36 offers
 writers a checker and a validated append so that keeping a record current is
@@ -54,6 +59,14 @@ implement D36. The scope of D36's quarantine is stated under D36 in
 `DECISIONS.md`: a row carrying none of the six qualification fields is an
 activity record, not a qualification observation, and the activity view and the
 console treat it as in 2.6.0.
+
+`routing.py --eligibility` still uses the legacy report and does not name
+observation quarantine; the founder accepted this D16 residual. WP3's adopted
+schema boundary adds no persisted record shape or default payload key, so no
+2.6.0-to-2.6.1 data migration is required. The staged outgoing scan found only
+the four generic `~/.claude/` adapter paths already in 2.6.0; its row is
+informational under the founder's ruling. Commit, integrity and publication
+gates remain as stated in the gate record.
 
 ### What this release adds (`tools/release_delta.py` checks it)
 
@@ -194,10 +207,10 @@ list. The readers still refuse it for qualification purposes, as before.
   nor a partial, and a function's code identity differs while it is instrumented;
   the single-read probe counts an open of the log even when it is used only for
   metadata; and the read-only result for Mission Control's git-config read is
-  specific to the test's isolated temporary root. The full-suite qualification run
-  is not done.
+  specific to the test's isolated temporary root. The pre-freeze suite ran 5,915 collected items; the freeze-commit run
+  remains to be recorded.
 - `PACK_MANIFEST.json` `tests.passed` is the number of tests the suite collects on
-  this tree; it is not a pass count. The qualification runs are not done.
+  this tree; it is not a pass count. The pre-freeze run is recorded; the freeze-commit run remains.
 
 ## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is
 
