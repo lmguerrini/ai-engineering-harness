@@ -48,10 +48,10 @@ the system's own rules.
 *The six roles and how one task passes between them; the numbers follow the six steps above. The Runtime Pack
 (this repository) is the set of rules and checks that govern the AI roles; it starts nothing by itself.*
 
-- **Stable: 2.5.0** — `QUALIFIED_AND_FROZEN` since 2026-09-10 (it passed its release checks and was frozen by a
-  recorded human decision; a fix would be a new release), on branch `stable/2.5.0`.
-- **Development: 2.6.0** — `IN_PROGRESS` on the default branch `main`: unfinished; not qualified, not frozen,
-  not for projects to adopt.
+- **Latest release: 2.6.0** — `QUALIFIED_AND_FROZEN` since 2026-11-10 (it passed its release checks and was frozen by
+  a recorded human decision; a fix would be a new release), on the default branch `main` and on branch `stable/2.6.0`. It is graded MINOR under a
+  documented exception ([section 11](#11-status-and-roadmap)).
+- **Previous release: 2.5.0** — `QUALIFIED_AND_FROZEN` since 2026-09-10 and unchanged, on branch `stable/2.5.0`.
 
 **Requirements:** macOS first (on other systems, governed Git reads, explained in section 6, are refused) · Python
 3.12 or newer (the tools need no extra packages; the tests need pytest) · Git.
@@ -113,7 +113,8 @@ routed by recorded results, independent review, written evidence, fixed budgets 
 The two dashboard images on this page, at the top and in section 4, are design concepts with synthetic data: they
 are not screenshots, and not everything they show exists yet. Today, the harness shows a project's state as a
 read-only web page, rebuilt from the project's files by `tools/projection.py --html`; `tools/console.py` shows
-several projects at once.
+several projects at once. The live dashboard (`tools/live_dashboard.py`) and the read-only Mission Control interface
+(`tools/mission_control_server.py`) serve the same state on the local machine only.
 
 Its main boundaries are:
 
@@ -174,8 +175,8 @@ The coordinator dispatches workers. The pack has no background dispatcher or ser
 
 ## 4. A unit of work, end to end
 
-These steps are `SHIPPED` in 2.5.0. The 2.6.0 line refines routing and billing checks; it does not change the
-basic flow.
+These steps are `SHIPPED` in 2.5.0 and carry into 2.6.0. The 2.6.0 release refines routing, billing and capacity
+checks and adds machine admission, artifact and temporary-scope tooling; it does not change the basic flow.
 
 1. **Pin and open.** A project contract (`PROJECT.yaml`) records the exact release. `tools/pack_pin.py` checks it.
    `tools/capability_open.py` combines pin, adapter, project context and design readiness for one block of work.
@@ -227,9 +228,9 @@ configuration has worked for a type of task; it does not endorse a whole model f
 - **Ability and availability are separate.** Evidence that a configuration can do a task does not show that it
   can start now (`tools/routing.py`).
 - **The log is authoritative.** Dispatch observations go into append-only `policy/observations.jsonl` (62 rows at
-  the 2.6.0 checkpoint). The routing table is rebuilt from those rows. Tests compare its figures with the log.
+  the 2.6.0 freeze). The routing table is rebuilt from those rows. Tests compare its figures with the log.
   Adverse observations remain visible.
-- **Independence is judged by model vendor on the 2.6.0 line.** A different gateway does not make the same
+- **Independence is judged by model vendor from 2.6.0.** A different gateway does not make the same
   vendor's model independent (D30). The line also rehearsed registering a third model family, reported
   unauthorised and then authorised, with no vendor name reaching the routing or provider-manifest tools.
 
@@ -246,8 +247,9 @@ If a required fact cannot be established safely, a gate refuses the operation an
 - **Private vocabulary is checked in context.** Credentials, machine paths, identifiers, prompts, session state
   and quota history must stay out of version control. A tiered vocabulary distinguishes commit-message terms
   from terms that are noise in content (`skills/core/public-safety.md`, D9, D16).
-- **Billing must be proven on the 2.6.0 line.** A route is refused unless its billing is shown to be an
-  authorised subscription or local pool, regardless of credentials in the environment (D29, D32).
+- **Billing must be proven from 2.6.0.** A route is refused unless its billing is shown to be an
+  authorised subscription, an explicitly authorised prepaid balance or a local pool, regardless of credentials in the
+  environment (D29, D32).
 - **Autonomy has limits.** Repair and audit counters can stop work. A 17-row matrix names the decisions a person
   makes, including pushes, credentials, destructive actions, scope, budgets and exceptions
   (`policy/hitl-matrix.md`).
@@ -256,9 +258,9 @@ If a required fact cannot be established safely, a gate refuses the operation an
 
 A frozen release never changes. Each project records which one it uses and checks that identity.
 
-<img src="assets/pinned-projects.svg" width="100%" alt="Diagram of two example projects pinning one frozen release. Runtime Pack 2.5.0 is qualified and was frozen by a person's decision; a fix is a new release. Project A and Project B each pin it by four fields (root path, version, revision and tree digest), check the pin with the release's own pin tool, and keep their own records: scope, progress, findings and decisions; their runs never change the pack. A project cannot adopt Runtime Pack 2.6.0, which is in development and not qualified, because it is not frozen.">
+<img src="assets/pinned-projects.svg" width="100%" alt="Diagram of two example projects pinning one frozen release. Runtime Pack 2.5.0 is qualified and was frozen by a person's decision; a fix is a new release. Project A and Project B each pin it by four fields (root path, version, revision and tree digest), check the pin with the release's own pin tool, and keep their own records: scope, progress, findings and decisions; their runs never change the pack. Runtime Pack 2.6.0 is also qualified and frozen; a project may move to it deliberately, at a capability boundary, and keeps its pin on 2.5.0 until it does.">
 
-*Projects pin one frozen release and keep their own records; the 2.6.0 development line cannot be adopted.*
+*Projects pin one frozen release and keep their own records; 2.5.0 and 2.6.0 are both frozen, and a project moves between them deliberately.*
 
 - **One version and manifest.** `VERSION` names the version. `PACK_MANIFEST.json` records its state, file-tree
   fingerprint, qualified test population and gate record. A human freezes a named candidate after its gate.
@@ -279,7 +281,7 @@ Clone the repository with GitHub's **Code** button. From your local checkout, ru
 
 ```text
 cd ai-engineering-harness
-git switch stable/2.5.0     # the latest QUALIFIED_AND_FROZEN release; main is development
+git switch stable/2.6.0    # the frozen 2.6.0 release; stable/2.5.0 is the previous frozen release
 
 # macOS: governed Git reads forbid child processes, and Apple's /usr/bin/git is a shim
 # that may need to start one (xcodebuild) to find the real binary. Put the real git
@@ -294,8 +296,8 @@ python3 tools/pack_pin.py . --version "$(cat VERSION)" --sha "$(git rev-parse HE
 # .venv/ is ignored, and exempt from the pin check:
 python3 -m venv .venv && . .venv/bin/activate
 python3 -m pip install pytest
-python3 -m pytest tools/tests/test_commit_gate.py -q   # 88 tests, under a minute
-python3 -m pytest tools/tests/ -q                      # the full suite: under 30 minutes
+python3 -m pytest tools/tests/test_commit_gate.py -q   # 88 tests
+python3 -m pytest tools/tests/ -q                      # the full suite: about 25 minutes
 ```
 
 On macOS, `xcode-select -p` locates the active developer tools, and the PATH step selects their real `git` for
@@ -316,7 +318,7 @@ fix(gitread): refuse helper programs named by repository configuration
 - Pin the refusal with a regression test.
 EOF
 python3 tools/commit_gate.py --default-terms . /tmp/msg.txt
-# vocabulary: 35 term(s), 15 identity-only term(s), 7 pattern(s), 1 identity-only pattern(s); read from …
+# vocabulary: 37 term(s), 16 identity-only term(s), 7 pattern(s), 1 identity-only pattern(s); read from …
 # VALID
 ```
 
@@ -342,9 +344,14 @@ it pinned ([section 7](#7-releases-pinning-and-multiple-projects)).
 
 The pack has tests of normal behaviour, tests designed to break its guards and independent AI review.
 
-- **The suite.** On `stable/2.5.0`, 3,011 pytest tests pass. On `main` (2.6.0), 3,317 of 3,319 tests pass; the other
-  2 are skipped by the line's own conditions, because they check records the line has not produced yet. Measured on
-  macOS with Python 3.14.0 and Git 2.50.1. Passing tests do not qualify a development line.
+- **The suite.** On `stable/2.5.0`, 3,011 pytest tests pass. On `main` (2.6.0), `5,869` of
+  `5,871` tests pass and `2` are skipped by their own conditions, measured on
+  `macOS 15.8.1 on arm64, Python 3.14.0, Node 24.11.0`. The test counts recorded in `CHANGELOG.md`, `PACK_MANIFEST.json` and
+  `docs/RP2.6.0-GATE.md` are the qualification evidence of the release's pre-freeze candidate in its development
+  repository, whose files differ from this one's. The collected test count is the same here, as
+  `tools/tests/test_release_integrity.py` checks; the pass, skip and environment figures above are this repository's own.
+  The `tests.passed` field of `PACK_MANIFEST.json` records the collected population (5,871), not a guarantee that every
+  test passes on every host.
 - **Tests of the tests.** A meta-test checks for assertions that cannot fail
   (`tools/tests/test_no_oracle_is_vacuous.py`). Mutation tests break guards on purpose to see whether the tests
   catch the change (`docs/acceptance/rp2.5.0-mutation.py`).
@@ -381,21 +388,29 @@ commitment.
 | 2.3.0 | 2026-09-05 · durable execution, liveness, capacity, history safety | QUALIFIED_AND_FROZEN |
 | 2.4.0 | 2026-09-05 · qualification by configuration | QUALIFIED_AND_FROZEN |
 | 2.4.1 | — · Git read repairs; convergence blocker | never released (IN_PROGRESS) |
-| **2.5.0** | 2026-09-10 · constructed Git read boundary | QUALIFIED_AND_FROZEN — latest stable |
-| 2.6.0 | 2026-09-19 → 2026-09-20 · providers, billing, capacity freshness | IN_PROGRESS — development on `main`, not a release |
+| 2.5.0 | 2026-09-10 · constructed Git read boundary | QUALIFIED_AND_FROZEN — previous release |
+| **2.6.0** | 2026-09-19 → 2026-11-10 · providers, billing, capacity freshness, machine admission, artifacts, Mission Control | QUALIFIED_AND_FROZEN — latest release (MINOR, under a documented exception) |
 
 See [release notes](RELEASE_NOTES.md) for each version and `CHANGELOG.md` for the full record. The recorded work
-spans 270 historical commits and five qualified releases through 2.5.0.
+spans 327 historical commits and six qualified releases through 2.6.0.
 
-**2.5.0** is the version to run and evaluate. Its governed Git reads use a constructed directory and deny child
+**2.6.0** is the latest release and is on `main` and on `stable/2.6.0`. It was frozen on 2026-11-10 by a recorded human decision against a
+named pre-freeze candidate. A project may pin the tip of `stable/2.6.0` at its next capability boundary and verify it with
+the release's own `tools/pack_pin.py`; the manifest records this repository's own digest (section 7). The root
+`README.md` is the frozen release text: where its verify command shows `<FREEZE_SHA>` and `<FREEZE_DIGEST>`, use the
+pinned commit's id (`git rev-parse stable/2.6.0`) and the digest its manifest records. The history commit titled "chore(release): qualify and freeze release 2.6.0"
+(`9844c60a563b`) records the development repository's digest and does not verify against its own tree here. The grade is **MINOR** by an explicit decision rather than by the ordinary rule: some answers on the adopted 2.5.0 contract change, which D11 and D28 would ordinarily grade MAJOR, and `DECISIONS.md` D38 (2026-11-10) records the exception.
+The exception covers the changed direct-construction requirement for refusing `Decision` instances, the default temporary-scope behaviour, vendor-slug refusal, bounded ranked-report text, and observation-log exception type and wording. The opt-in `CAPACITY.json` writer has a disclosed rollback cost: a project returning to the 2.5.0 pin
+restores its capacity file from before the migration, because changing the pin alone does not. The gate record is
+`docs/RP2.6.0-GATE.md`.
+
+**2.5.0**, the previous frozen release, stays on `stable/2.5.0`, unchanged, and every project pinned to it stays
+pinned to exactly what it verified. Its governed Git reads use a constructed directory and deny child
 programs. Its gate record includes a differential against 2.4.0 (the same reads run on both releases and their
 answers compared) over 49 fixture repositories and 200 read forms. It also includes a hostile-repository matrix,
 mutation tests and two independent certifications that ended ready.
 
-**2.6.0** remains `IN_PROGRESS`: not qualified, not frozen and not adoptable. Its gate record is
-`docs/RP2.6.0-GATE.md` on `main`.
-
-**On the development line already (with tests)**
+**What 2.6.0 adds (with tests)**
 
 - Providers are declared as validated manifests, with a billing-route check (`tools/provider_manifest.py`).
 - Review independence is judged by model vendor, and routing can report eligible configurations
@@ -404,16 +419,35 @@ mutation tests and two independent certifications that ended ready.
   freshness can be checked
   (`tools/resource_observation.py`). Capacity pools use that freshness, and one validated writer updates the
   capacity record (`tools/capacity.py`, `tools/capacity_record.py`).
-- A read-only-mode test covers each touched tool. A rehearsal registered a third model family without any vendor
-  name reaching the routing or provider-manifest tools.
+- A read-only-mode test covers the tools it enumerates (`tools/tests/test_readonly_modes.py`). A rehearsal registered a
+  third model family without any vendor name reaching the routing or provider-manifest tools.
+- Machine admission: a pre-dispatch gate that admits, defers or refuses a task from observed machine capacity,
+  with a 30 GiB floor of physically free storage by default (`tools/machine_admission.py`).
+- Artifact lifecycle reporting, an append-only artifact registry with integrity status, and owned temporary scopes
+  with a ledger (`tools/artifact_lifecycle.py`, `tools/artifact_registry.py`, `tools/temp_scope.py`).
+- Mission Control: a read-only browser interface served on the loopback address only, and a live dashboard
+  (`tools/mission_control/`, `tools/live_dashboard.py`).
 
-**Not done yet**
+**Documented exceptions and limits of 2.6.0** (`CHANGELOG.md`, `docs/RP2.6.0-GATE.md`)
 
-- Quarantine for evidence rows and waits; bounded gate waits with a truthful `PAUSED` state; the rendering-only
-  overview.
-- The cost-policy check before capacity arithmetic, which is only partly in place.
-- An adapter function-probe basis and the sterile scratch repair.
-- Closure audits, cross-vendor certification and a recorded human freeze decision.
+- Without a cost policy, legacy subscription and prepaid capacity calls can still reach arithmetic although their
+  billing facts are unproved.
+- A stale, unknown (future-dated included) or unavailable capacity observation can still return `DISPATCH_SERIALLY`
+  with `may_dispatch=True`; the eligibility report separately makes such rows ineligible.
+- The read-only CLI oracle covers its enumerated tools only. The independent cross-vendor review was static and
+  read-only. Browser checks did not establish Safari, real-device or interaction behaviour, and the 320 px
+  navigation strip and clipped closed-select text remain accepted layout limitations.
+- The live dashboard page (`tools/dashboard.html`) had no browser acceptance: its checks are offline and unit-level
+  only.
+
+**Not part of 2.6.0**
+
+- Bounded gate waits with a truthful `PAUSED` state, and quarantine for evidence rows and wait records (capacity
+  records are quarantined per element in 2.6.0).
+- An adapter function-probe basis.
+- Extending the read-only CLI oracle beyond its enumerated tools.
+
+The gate record's description of the release subject and `DECISIONS.md` D36 name some of these as originally planned.
 
 `PLANNED` evolution candidates in `PACK_MANIFEST.json` include a durable event log, a multi-year activity
 calendar, measured yield from same-family and cross-vendor audits, an execution-trace check shipped as a tool,
@@ -425,7 +459,7 @@ and read-only enumeration of a bundle's objects. Each has a trigger. The manifes
   toolbelt is portable Python.
 - **Local and single-user:** this is not a hosted service, multi-user platform or worker dispatcher.
 - **Separate adapters:** worker adapters are installed outside the pack and pinned by digest.
-- **Development line:** 2.6.0 is unfinished; [section 11](#11-status-and-roadmap) lists the gaps.
+- **Known limits of 2.6.0:** [section 11](#11-status-and-roadmap) lists its documented exceptions and accepted limitations.
 - **Test notes:** Git identity, timing-sensitive tests and hidden Unicode fixtures are covered in
   [section 10](#10-evidence-tests-and-independent-review).
 
@@ -449,19 +483,19 @@ ai-engineering-harness/
 
 **In numbers**
 
-| Measure | 2.5.0 / 2.6.0 line |
+| Measure | 2.5.0 / 2.6.0 |
 |---|---|
-| Tool modules | 40 / 42 |
-| Lines of tool code | 29,780 / 33,372 |
-| Test modules | 52 / 55 |
-| Lines of tests | 33,282 / 37,151 |
-| Files in `templates/` | 24 / 27 |
-| Recorded decisions | 28 / 36 |
+| Tool modules | 40 / 53 |
+| Lines of tool code | 29,780 / 46,484 |
+| Test modules | 52 / 74 |
+| Lines of tests | 33,282 / 64,478 |
+| Files in `templates/` | 24 / 28 |
+| Recorded decisions | 28 / 38 |
 
 `policy/` holds routing evidence, budgets, approvals and private-term defaults. `templates/` holds files that
 projects copy and fill in. `docs/` holds gate records, designs and acceptance checks. `.github/` holds this page and
 its images, the release notes and [notes on this repository's history](PUBLIC_EDITION.md). Decisions are numbered
-D1–D28 in 2.5.0 and D1–D36 on the 2.6.0 line.
+D1–D28 in 2.5.0 and D1–D38 in 2.6.0.
 
 ## 14. Licence
 

@@ -416,19 +416,20 @@ answers on the adopted 2.5.0 contract. These are the observable migration change
   default read path are executed against a fixture governance directory and must leave it byte-identical;
   two negative controls prove the check discriminates. It changes no tool.
 
-### Public edition — development history, not a release (2026-10-11)
+### Public edition — as published (2026-10-11, updated 2026-11-18)
 
-This tree is the **public edition** of the 2.6.0 line at the checkpoint where it was paused. It is `IN_PROGRESS`:
-not qualified, not frozen and not to be pinned. Its history was rewritten for publication, so its commit ids and its
-tree digest differ from the private line's, and the manifest records this tree's own digest. It adds documentation
-and changes no tool:
+This tree is the **public edition** of the 2.6.0 release. It is `QUALIFIED_AND_FROZEN`, as recorded above; a project
+pins the tip of `stable/2.6.0`. Its history was rewritten for publication, so its commit ids and its tree digest differ from
+the private line's, and the manifest records this tree's own digest. Statements in the entries above that the release
+is unpublished, or that a project pins the freeze commit, describe the development repository; in this edition a project
+pins the tip of `stable/2.6.0`, and the freeze commit does not verify here. It adds documentation and changes no tool:
 
 - `.github/README.md` — the public landing page;
 - `.github/assets/architecture.svg` — the landing page's diagram of the six roles (added 2026-10-17, redrawn 2026-10-18 and 2026-10-19);
 - `.github/assets/dashboard-concept.svg` — a project-level verification concept: an illustrative interface with synthetic data (added 2026-10-18, redrawn 2026-10-19);
 - `.github/assets/mission-control-concept.svg` — a Mission Control concept: an overall dashboard across several projects, with synthetic data (added 2026-10-19);
 - `.github/assets/pinned-projects.svg` — a diagram of projects pinning one frozen release (added 2026-10-19);
-- `.github/RELEASE_NOTES.md` — a summary of every release from 2.0.0 to 2.5.0 and of this line's state;
+- `.github/RELEASE_NOTES.md` — a summary of every release from 2.0.0 to 2.6.0;
 - `.github/PUBLIC_EDITION.md` — how the history was prepared, what was preserved and what was sanitized.
 
 Drawings of the repository layout and an illustration of the read-only dashboard, each with a narrow version

@@ -1,4 +1,4 @@
-# Release notes — Runtime Pack 2.0.0 → 2.5.0, and 2.6.0 in development
+# Release notes — Runtime Pack 2.0.0 → 2.6.0
 
 Runtime Pack is the versioned core of the AI Engineering Harness (`ai-engineering-harness`).
 
@@ -19,12 +19,65 @@ Public commits are the commits of *this* repository (see the public-edition note
 | 2.3.0 | 2026-09-05 | QUALIFIED_AND_FROZEN | 2,036 | `e96fc4e9ce01` |
 | 2.4.0 | 2026-09-05 | QUALIFIED_AND_FROZEN | 2,626 | `a0c8d9bc7a48` |
 | 2.4.1 | — | never released (`IN_PROGRESS`) | 2,863 | `262ed9f9392b` |
-| **2.5.0** | **2026-09-10** | **QUALIFIED_AND_FROZEN — current stable** | **3,011** | `c2fcf9cedf17` |
-| 2.6.0 | — | `IN_PROGRESS` — development, paused at a checkpoint; not qualified | 3,319 at the checkpoint (0 failing, 2 skipped) | `b7f85623ebe7` |
+| 2.5.0 | 2026-09-10 | QUALIFIED_AND_FROZEN — previous release | 3,011 | `c2fcf9cedf17` (the release commit as transformed; it does not verify here); pin the tip of `stable/2.5.0` |
+| **2.6.0** | **2026-11-10** | **QUALIFIED_AND_FROZEN — latest release (MINOR, documented exception)** | **`5,871`** | `9844c60a563b` (the freeze commit as transformed; it does not verify here); pin the tip of `stable/2.6.0` |
 
 ---
 
-## 2.5.0 — the boundary stops describing Git and starts constructing the repository  *(current stable)*
+## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is  *(latest release)*
+
+**State.** `QUALIFIED_AND_FROZEN` on 2026-11-10, frozen by a recorded human decision against a named pre-freeze candidate;
+opened on 2026-09-19 from the 2.5.0 release commit. A project may pin the tip of `stable/2.6.0` at its next
+capability boundary and verify it with `tools/pack_pin.py`; this repository's manifest records its own digest. The grade is **MINOR** by an explicit decision rather than by the ordinary rule: some answers on the adopted 2.5.0 contract change, which D11 and D28 would ordinarily grade MAJOR, and `DECISIONS.md` D38 (2026-11-10) records the exception.
+The exception covers the changed direct-construction requirement for refusing `Decision` instances, the default temporary-scope behaviour, vendor-slug refusal, bounded ranked-report text, and observation-log exception type and wording.
+**Why.** The cross-vendor audit leg was qualified on one configuration, every failover was a human decision,
+cross-pool routing was being re-implemented outside the pack, and projects had extended the capacity record with
+fields the frozen reader refused (D29–D38).
+**Capabilities.** A provider is one declared, validated manifest with no slots and no count
+(`tools/provider_manifest.py`); a billing-route fingerprint under which anything not proven to be an authorised subscription,
+an explicitly authorised prepaid balance or a local pool is `NOT_ROUTABLE`, and a metered route stays denied whatever credentials the environment holds; cross-vendor
+independence computed on the model vendor rather than the gateway, and a vendor-independent eligibility report that
+lists and explains but neither dispatches nor ranks (`tools/routing.py --eligibility`); provider-quota and human
+capacity readings whose freshness is judged at read time, and the single validated writer of the capacity record
+(`tools/resource_observation.py`, `tools/capacity.py`, `tools/capacity_record.py`); a pre-dispatch machine admission
+gate with a 30 GiB floor of physically free storage by default (`tools/machine_admission.py`); a report-only artifact
+lifecycle inventory, an append-only artifact registry with integrity status and owned temporary scopes with a ledger
+(`tools/artifact_lifecycle.py`, `tools/artifact_registry.py`, `tools/temp_scope.py`); a read-only Mission Control
+browser interface on the loopback address and a live dashboard (`tools/mission_control/`, `tools/live_dashboard.py`);
+a read-only-mode oracle over the tools it enumerates; workspace closure refuses privately classified files that were
+newly staged (`tools/workspace_report.py`); dormant, unauthorised provider templates that route nothing, and a
+rehearsal in which a new vendor registers; a read-only runtime inventory reader (`tools/provider_state.py`) that refuses
+a configuration the inventory reports absent or refusing.
+**Verification.** Tests on this repository's tree: `5,869` of `5,871` pass and
+`2` are skipped by their own conditions, measured on `macOS 15.8.1 on arm64, Python 3.14.0, Node 24.11.0`. The changelog
+and `docs/RP2.6.0-GATE.md` record the qualification evidence of the release's pre-freeze candidate in its development
+repository, whose files differ from this one's. The collected test count is the same here, as
+`tools/tests/test_release_integrity.py` checks; the pass, skip and environment figures above are this repository's own.
+The `tests.passed` field of `PACK_MANIFEST.json` records the collected population (5,871), not a guarantee that every
+test passes on every host.
+**Compatibility.** MINOR under the documented exception above. Some answers on the adopted 2.5.0 contract change
+(listed under *What a consumer will notice* in the changelog); a project returning to the 2.5.0 pin restores its
+capacity file from before the migration. 2.5.0 stays frozen and unchanged on `stable/2.5.0` (tip `a6b39657f3a15924872fae8238d279e6d7835dda`, manifest digest
+`16ec8bb7608705bfda9666c5aabdd95c8042b3df76276315d54f29f32153e00b`).
+**Known limitations.** Without a cost policy, legacy subscription and prepaid capacity calls can still reach arithmetic
+although their billing facts are unproved. A stale, unknown (future-dated included) or unavailable capacity observation
+can still return `DISPATCH_SERIALLY` with `may_dispatch=True`; the eligibility report separately makes such rows
+ineligible. The read-only CLI oracle covers its enumerated tools only. The independent cross-vendor review was static
+and read-only. Browser checks did not establish Safari, real-device or interaction behaviour, and the 320 px navigation
+strip and clipped closed-select text remain accepted layout limitations. The live dashboard page (`tools/dashboard.html`)
+had no browser acceptance: its checks are offline and unit-level only. The static cross-vendor review did not cover
+the Mission Control interface, which was accepted by a recorded human decision with notes after browser layout checks.
+The artifact registry's initialisation needs the exclusive rename that macOS provides and refuses with
+`UNSUPPORTED_PLATFORM` where it is unavailable. Temporary-scope cleanup is not enabled automatically. Allocated bytes
+are not unique physical recovery, because APFS clones are counted per file. No console or browser path supplies a
+provider runtime inventory yet. The MINOR exception covers 2.6.0 only and sets no precedent for later changes to
+constructor requirements, default storage, refusals, rendering or exception types.
+**Deferred.** Not part of 2.6.0: bounded gate waits with a truthful `PAUSED` state, quarantine for evidence rows and
+wait records (capacity records are quarantined per element in 2.6.0), an adapter function-probe basis, and extending the
+read-only CLI oracle beyond its enumerated tools. The gate record's description of the release subject and
+`DECISIONS.md` D36 name some of these as originally planned.
+
+## 2.5.0 — the boundary stops describing Git and starts constructing the repository  *(previous release)*
 
 **Capabilities.** Every governed local Git read now runs against a *constructed* git directory (`tools/sterile.py`):
 a blank configuration, the subject's objects attached, refs/HEAD/index copied, so no file the inspected repository
@@ -109,29 +162,6 @@ its stateless checkers survived. A disposable fixture project was taken end to e
 execution and closed.
 
 ---
-
-## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is  *(IN_PROGRESS — not a release)*
-
-**State.** Opened on 2026-09-19 from the 2.5.0 release commit and paused at a checkpoint on 2026-09-20 (branch
-`main`, public commit `b7f85623ebe7`). Not qualified, not frozen and not adoptable: its manifest says
-`IN_PROGRESS`, its gate record lists what is not yet done, and no freeze decision exists. Every figure below describes
-the checkpoint, not a release.
-**Why.** The cross-vendor audit leg depended on one configuration drawing on one shared account-level pool, every
-failover was a human decision, cross-pool routing was being re-implemented outside the pack, and projects had extended
-the capacity record with fields the frozen reader refused (D29–D36).
-**Landed so far.** A provider is one declared, validated manifest with no slots and no count
-(`tools/provider_manifest.py`); a billing-route fingerprint under which anything not proven subscription or local is
-`NOT_ROUTABLE`, and a metered route stays denied whatever credentials the environment holds; cross-vendor
-independence computed on the model vendor rather than the gateway, and a vendor-independent eligibility report that
-lists and explains but neither dispatches nor ranks (`tools/routing.py --eligibility`); provider-quota and human
-capacity readings whose freshness is judged at read time, and the single validated writer of the capacity record
-(`tools/resource_observation.py`, `tools/capacity.py`, `tools/capacity_record.py`); a read-only-mode oracle over every
-touched tool; a dormant, unauthorised provider template that proves a new vendor registers without routing anything.
-**Not landed.** Of the design's thirteen frozen oracles, three have no implementation yet (quarantine for evidence
-rows and waits, bounded gate waits with a `PAUSED` state, the overview panel) and a fourth only in part (the
-cost-policy check before capacity arithmetic). No closure audit, cross-vendor certification or freeze has taken place.
-**Verification at the checkpoint.** Tests: 3,317 of 3,319 pytest tests pass on macOS with Python 3.14.0 and Git 2.50.1, and 2 are skipped by the line's own conditions because they check records the line has not produced yet; passing tests do not qualify a development line. The line's commit range conforms to the pack's commit
-contract; its version grade is to be derived at a freeze that has not happened (expected MINOR).
 
 ## Planned
 

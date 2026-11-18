@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="590" viewBox="0 0 1000 590" role="img" aria-labelledby="title desc">
 <title id="title">One frozen Runtime Pack release, several independently pinned projects</title>
-<desc id="desc">Runtime Pack 2.5.0 is qualified and was frozen by a person's decision; it never changes, and a fix is a new release. Project A and Project B each pin Runtime Pack 2.5.0 by its exact identity (root path, version, revision and tree digest), check that pin with the release's own pin tool, and keep their own records: scope, progress, findings and decisions. Their runs never change the pack. Runtime Pack 2.6.0 is in development and not qualified; a pin to it is refused because it is not frozen.</desc>
+<desc id="desc">Runtime Pack 2.5.0 is qualified and was frozen by a person's decision; it never changes, and a fix is a new release. Project A and Project B each pin Runtime Pack 2.5.0 by its exact identity (root path, version, revision and tree digest), check that pin with the release's own pin tool, and keep their own records: scope, progress, findings and decisions. Their runs never change the pack. Runtime Pack 2.6.0 is also qualified and frozen; a project may move to it deliberately, at a capability boundary.</desc>
 <rect x="0.5" y="0.5" width="999" height="589" rx="20" fill="#000000" stroke="#2b2b2b" stroke-width="1"/>
 <path d="M263 300 V201" fill="none" stroke="#8a8a8a" stroke-width="1.25"/>
 <path d="M259 201 L263 194 L267 201 Z" fill="#8a8a8a" stroke="none" stroke-width="1"/>
@@ -8,20 +8,19 @@
 <path d="M625 300 V201" fill="none" stroke="#8a8a8a" stroke-width="1.25"/>
 <path d="M621 201 L625 194 L629 201 Z" fill="#8a8a8a" stroke="none" stroke-width="1"/>
 <text x="633" y="253" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" fill="#9c9c9c">pins</text>
-<path d="M825 300 V204" fill="none" stroke="#6a6a6a" stroke-width="1.3" stroke-dasharray="5 5"/>
-<path d="M820 193 L830 203" fill="none" stroke="#9c9c9c" stroke-width="1.5"/>
-<path d="M830 193 L820 203" fill="none" stroke="#9c9c9c" stroke-width="1.5"/>
-<text x="840" y="210" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#9c9c9c">refused: not frozen</text>
+<path d="M825 300 V201" fill="none" stroke="#8a8a8a" stroke-width="1.25"/>
+<path d="M821 201 L825 194 L829 201 Z" fill="#8a8a8a" stroke="none" stroke-width="1"/>
+<text x="840" y="210" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#9c9c9c">may move here</text>
 <rect x="54.5" y="34.5" width="615" height="159" rx="12" fill="#141414" stroke="#e8e8e8" stroke-width="1.5"/>
 <text x="78" y="67" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#7c7c7c" font-weight="600" letter-spacing="1">QUALIFIED_AND_FROZEN</text>
 <text x="78" y="107" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="27" fill="#ffffff" font-weight="600">Runtime Pack 2.5.0</text>
 <text x="78" y="147" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="15" fill="#b8b8b8">frozen by a person's decision</text>
 <text x="78" y="174" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="15" fill="#b8b8b8">never changes; a fix is a new release</text>
-<rect x="708.5" y="46.5" width="237" height="139" rx="12" fill="#0c0c0c" stroke="#6a6a6a" stroke-width="1" stroke-dasharray="5 5"/>
-<text x="726" y="73" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#7c7c7c" font-weight="600" letter-spacing="1">IN_PROGRESS</text>
-<text x="726" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="17" fill="#9c9c9c" font-weight="600">Runtime Pack 2.6.0</text>
-<text x="726" y="131" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9c9c9c">development, not qualified</text>
-<text x="726" y="157" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9c9c9c">cannot be adopted</text>
+<rect x="708.5" y="46.5" width="237" height="139" rx="12" fill="#141414" stroke="#e8e8e8" stroke-width="1.5"/>
+<text x="726" y="73" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#7c7c7c" font-weight="600" letter-spacing="1">QUALIFIED_AND_FROZEN</text>
+<text x="726" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="17" fill="#ffffff" font-weight="600">Runtime Pack 2.6.0</text>
+<text x="726" y="131" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9c9c9c">frozen by a person's decision</text>
+<text x="726" y="157" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" fill="#9c9c9c">adopted deliberately</text>
 <rect x="54.5" y="300.5" width="417" height="259" rx="12" fill="#0c0c0c" stroke="#4d4d4d" stroke-width="1"/>
 <text x="74" y="339" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="23" fill="#ffffff" font-weight="600">Project A</text>
 <rect x="67.5" y="357.5" width="391" height="91" rx="8" fill="#1a1a1a" stroke="#2e2e2e" stroke-width="1"/>
