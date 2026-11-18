@@ -29,14 +29,22 @@ and the compatibility evidence are independently verified. The reading under
 `DECISIONS.md` D11 is "enforcement of guarantees already promised": D36 decided
 in 2.6.0 that an untrusted element contributes nothing and that the count
 blocks. `DECISIONS.md` D28 requires a release that changes answers to say so
-beside the grade, and the 22 entries below are that statement. One class of
+beside the grade, and the 22 entries below, together with the release-identity
+paragraph that follows them, are that statement. One class of
 change touches an input 2.6.0 accepted and displayed normally: a row in an
 observation log that carries one of the six qualification fields and matches a
 quarantine condition changes what the activity view and the console show
 (answers 8 and 15a to 15d). If the founder does not accept that class as
-enforcement of D36, the grade is MINOR. The callable surface adds names only;
-that comparison has not been re-run on the final tree, and the
-compatibility evidence on the complete fixture set has not been recorded.
+enforcement of D36, it is an incompatible answer change, which D11 and D28
+grade MAJOR unless the founder rules an explicit exception as D38 did for 2.6.0
+only. The callable surface adds names only; the comparison on the committed tip
+found exactly ten added public names and ten added star exports in the
+production modules (the other entries it lists are names in test modules), with
+no removal, relocation, signature or annotation change. A bounded compatibility
+differential compared 31 records, 64 logs and 17 consumer sites between the
+2.6.0 and 2.6.1 trees and found 177 differing readings, all on the consumer
+sites or in four legacy command-line error outputs; the legacy answers on the
+records and logs did not differ.
 
 **2.6.1 does not deliver D36's checker and validated append.** D36 offers
 writers a checker and a validated append so that keeping a record current is
@@ -127,6 +135,24 @@ exception and text.
 | 18 | inputs whose derivation depends on time or on an artifact changing during one `project()` call | projection headline, vocabulary and liveness panel | three separate derivations could disagree across a clock tick or an artifact change, so the headline could say the record could not be derived while the liveness panel derived | one derivation, so the surfaces agree by construction; not observable on time-free fixtures |
 | 19 | code that replaced `qualification.qualifications_from_observations` at run time | projection routing panel | the panel called that public function, so a replacement steered it | the panel takes its grades from one quarantine-aware reading of the log and no longer calls that function; on every log 2.6.0 accepted the panel's answer is the same; the shipped test that replaced the function now replaces the private reading the panel consumes, with its assertions unchanged. A second read by the panel would let a row outside the counted reading be graded, which D36 forbids |
 
+The release identity also changes: `VERSION` moves from 2.6.0 to 2.6.1; the
+manifest moves from `QUALIFIED_AND_FROZEN` to `IN_PROGRESS`, changes
+`qualified_at` from 2026-11-10 to not yet qualified, updates its tree digest,
+records `tests.passed` 5,871 → 5,915, and points to the 2.6.1 gate and design
+records with 2.6.0 as its baseline. The pack panel accordingly changes its
+version, state, summary, tone and digest, and its adoptability answer moves from
+pinnable to `NO`. On the projection's HTML page and in the console, that warn
+tone also adds two items to the attention list (the state and the adoptability
+answer) and raises the attention counts by two; the unknown list and the exit
+status are unchanged.
+
+Traceback frame line numbers in a legacy command's error output are not part of
+its answer and move with the source. Four cases were observed, all of them 2.6.0
+crashes this line keeps: `qualification.py` on a log whose task class is an
+integer, null or boolean, and `backend_contract.py` on a log whose task class is
+null. In each, stdout, exit status, exception type and message are unchanged;
+only the two frame line numbers differ.
+
 **When the admitted record does not derive.** A wait record whose admitted part
 fails in `derive` keeps the count and loses the derived fields. The projection's
 headline and state-vocabulary panel keep their 2.6.0 text (no continuation record
@@ -150,9 +176,11 @@ list. The readers still refuse it for qualification purposes, as before.
 ### Known limitations
 
 - **Unchanged from 2.6.0 and kept on purpose.** Running `tools/qualification.py`
-  from the command line on an observation log whose task class is an integer
-  ends in a traceback. This line pins 2.6.0's command-line answers, so the crash
-  is kept and compared as it is. It is disclosed here and left for a later release.
+  from the command line on an observation log whose task class is an integer,
+  null or boolean ends in a traceback; so does `tools/backend_contract.py` on a
+  log whose task class is null. This line pins 2.6.0's command-line answers, so
+  these crashes are kept and compared as they are. They are disclosed here and
+  left for a later release.
 - Whether `routing.py --eligibility` names observation quarantine is not changed
   by this line; accepting that as a stated residual is a founder decision not yet
   taken.
