@@ -7,21 +7,24 @@ reviewed, deterministic history rewrite up to a checkpoint of the 2.6.0 line (20
 checkpoint (2026-10-20 to 2026-11-10, ending in the freeze) were added later by the same transformation, extended for
 the terms they introduce, one public commit for each accepted private commit. A small number of new commits on each
 branch add this documentation, update `.gitignore`, adapt the release self-checks to the rewritten history and
-rewrite the landing README and add its images; the last commit on `main` binds the 2.6.0 identity to this tree.
+rewrite the landing README and add its images; the tenth edition commit binds the 2.6.0 identity to that tree. An eleventh edition commit on `main` binds 2.6.1 to its public tree.
 
 ## Branches
 
 | Branch | Contents | State |
 |---|---|---|
-| `main` (default) | the history up to the 2.5.0 release commit, the 66 commits of the 2.6.0 line (9 up to the first checkpoint, 57 after it, ending in the freeze), plus this edition's ten commits | 2.6.0 `QUALIFIED_AND_FROZEN` — the latest release |
-| `stable/2.5.0` | the history up to the 2.5.0 release commit, plus this edition's nine commits | 2.5.0 `QUALIFIED_AND_FROZEN` — the previous release, kept on its own branch |
-| `stable/2.6.0` | the same commit and history as `main` at publication | 2.6.0 `QUALIFIED_AND_FROZEN` — the latest release, kept on its own branch |
+| `main` (default) | the 2.6.0 public history, the ten transformed commits of the 2.6.1 line, and this edition's eleventh commit | 2.6.1 `QUALIFIED_AND_FROZEN` — the latest release |
+| `stable/2.5.0` | the history up to the 2.5.0 release commit, plus this edition's nine commits | 2.5.0 `QUALIFIED_AND_FROZEN` — earlier release, kept on its own branch |
+| `stable/2.6.0` | the unchanged 2.6.0 edition tip | 2.6.0 `QUALIFIED_AND_FROZEN` — previous release |
+| `stable/2.6.1` | the same tip as `main` | 2.6.1 `QUALIFIED_AND_FROZEN` — latest release |
 
-The three branches share the history up to the 2.5.0 release commit; `stable/2.5.0` diverges from the other two after it, and `main` and `stable/2.6.0` point to the same commit at publication. There are no merge commits.
+The four branches share the history up to the 2.5.0 release commit. `stable/2.5.0` diverges after it; `stable/2.6.0` is an ancestor of `main` and `stable/2.6.1`. There are no merge commits.
 2.6.0 is qualified and frozen as of its freeze commit. A project pins the tip of `stable/2.6.0` for 2.6.0, as it pins the tip of
 `stable/2.5.0` for 2.5.0: the manifest there records this tree's own digest, which `tools/pack_pin.py` verifies. The
 private freeze commit's manifest digest does not apply here, and a historical commit's manifest does not verify against
 that commit's sanitized tree.
+
+The 2.6.1 increment adds ten public commits, one per accepted private commit, with original instants and zones and the established noreply identity. The first 2.6.1 commit is dated 2026-11-11, before its parent edition commit `5034bfc` dated 2026-11-18, because original instants are preserved; this is the only commit in the history dated earlier than its parent. The eleventh edition commit re-records the public tree digest. The 2.5.0 and 2.6.0 release refs remain unchanged. The source 2.6.1 freeze is `9703c3912926`; its transformed public commit is the parent of this edition tip. Pin `stable/2.6.1` for the public 2.6.1 release.
 
 ## What was preserved
 
@@ -76,9 +79,10 @@ it does not resolve here. The public commits of each version are:
 | 2.3.0 | QUALIFIED_AND_FROZEN | `e96fc4e9ce01` |
 | 2.4.0 | QUALIFIED_AND_FROZEN | `a0c8d9bc7a48` |
 | 2.4.1 | never released (IN_PROGRESS) | `262ed9f9392b` |
-| 2.5.0 | QUALIFIED_AND_FROZEN — previous release | `c2fcf9cedf17` (the release commit as transformed; it does not verify here); pin the tip of `stable/2.5.0`, which carries the public digest |
+| 2.5.0 | QUALIFIED_AND_FROZEN — earlier release | `c2fcf9cedf17` (the release commit as transformed; it does not verify here); pin the tip of `stable/2.5.0`, which carries the public digest |
 | 2.6.0 first checkpoint | IN_PROGRESS — superseded by the freeze | `b7f85623ebe7` |
-| 2.6.0 | QUALIFIED_AND_FROZEN — latest release | `9844c60a563b` (the freeze commit as transformed; it does not verify here); pin the tip of `stable/2.6.0`, which carries the public digest |
+| 2.6.0 | QUALIFIED_AND_FROZEN — previous release | `9844c60a563b` (the freeze commit as transformed; it does not verify here); pin the tip of `stable/2.6.0`, which carries the public digest |
+| 2.6.1 | QUALIFIED_AND_FROZEN — latest release | Pin the tip of `stable/2.6.1`, which carries the public digest |
 
 On each branch, the first edition commit adds this documentation and names it where the pack's own release checks
 require (the current version's changelog entry and the release README's repository tree). The second updates
@@ -141,7 +145,7 @@ which states that the range reports no violation; it holds for the public messag
 - The rewrite was verified mechanically, commit by commit, on both lines: parents, author and committer identities,
   dates and time zones unchanged; every file equal to the declared transformation of its original; no extra or
   missing paths.
-- The exported repository contains exactly the three branches above and no tags, notes, replacement refs, stashes or
+- The exported repository contains exactly the four branches above and no tags, notes, replacement refs, stashes or
   unreachable objects, and none of the original versions of any sanitized file.
 - The 57 later commits were produced by the same deterministic transformation and checked mechanically, commit by
   commit: parents, author and committer names, instants and zones, messages, and that each tree equals the declared
@@ -159,9 +163,11 @@ which states that the range reports no violation; it holds for the public messag
   and no test.
   Two tests are timing-sensitive; see the next section.
 
+- For the 2.6.1 public tip, the coordinator ran the publication gate and the personal-address scan (both kept outside this repository), `tools/commit_gate.py` over every new commit and `tools/pack_pin.py` on all three stable tips; none reported a blocking finding. The fresh-clone suite result is stated on the landing page and in the release notes.
+
 ## Known timing-sensitive tests
 
-Two tests can fail by chance, on both branches: `test_disposition_orphaned_waiter`
+Two tests can fail by chance, on every branch (2.5.0, 2.6.0 and 2.6.1): `test_disposition_orphaned_waiter`
 (`tools/tests/test_background_governance.py`) and
 `test_the_rehearsal_declares_its_background_work_and_reconstructs_it_cold` (`tools/tests/test_adoption_rehearsal.py`).
 Each writes the file a wait is waiting for before it declares the wait. The pack records a declaration only to the

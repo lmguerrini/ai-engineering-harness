@@ -48,10 +48,8 @@ the system's own rules.
 *The six roles and how one task passes between them; the numbers follow the six steps above. The Runtime Pack
 (this repository) is the set of rules and checks that govern the AI roles; it starts nothing by itself.*
 
-- **Latest release: 2.6.0** — `QUALIFIED_AND_FROZEN` since 2026-11-10 (it passed its release checks and was frozen by
-  a recorded human decision; a fix would be a new release), on the default branch `main` and on branch `stable/2.6.0`. It is graded MINOR under a
-  documented exception ([section 11](#11-status-and-roadmap)).
-- **Previous release: 2.5.0** — `QUALIFIED_AND_FROZEN` since 2026-09-10 and unchanged, on branch `stable/2.5.0`.
+- **Latest release: 2.6.1** — `QUALIFIED_AND_FROZEN` since 2026-11-19, on `main` and `stable/2.6.1`. It quarantines untrusted observation rows and waits individually, and blocks on their count. The grade is PATCH under the recorded D36-enforcement ruling.
+- **Previous release: 2.6.0** — `QUALIFIED_AND_FROZEN` since 2026-11-10 and unchanged, on `stable/2.6.0`. 2.5.0 remains frozen on `stable/2.5.0`.
 
 **Requirements:** macOS first (on other systems, governed Git reads, explained in section 6, are refused) · Python
 3.12 or newer (the tools need no extra packages; the tests need pytest) · Git.
@@ -281,7 +279,7 @@ Clone the repository with GitHub's **Code** button. From your local checkout, ru
 
 ```text
 cd ai-engineering-harness
-git switch stable/2.6.0    # the frozen 2.6.0 release; stable/2.5.0 is the previous frozen release
+git switch stable/2.6.1    # the latest frozen release; stable/2.6.0 and stable/2.5.0 remain available
 
 # macOS: governed Git reads forbid child processes, and Apple's /usr/bin/git is a shim
 # that may need to start one (xcodebuild) to find the real binary. Put the real git
@@ -344,14 +342,12 @@ it pinned ([section 7](#7-releases-pinning-and-multiple-projects)).
 
 The pack has tests of normal behaviour, tests designed to break its guards and independent AI review.
 
-- **The suite.** On `stable/2.5.0`, 3,011 pytest tests pass. On `main` (2.6.0), `5,869` of
-  `5,871` tests pass and `2` are skipped by their own conditions, measured on
-  `macOS 15.8.1 on arm64, Python 3.14.0, Node 24.11.0`. The test counts recorded in `CHANGELOG.md`, `PACK_MANIFEST.json` and
-  `docs/RP2.6.0-GATE.md` are the qualification evidence of the release's pre-freeze candidate in its development
-  repository, whose files differ from this one's. The collected test count is the same here, as
-  `tools/tests/test_release_integrity.py` checks; the pass, skip and environment figures above are this repository's own.
-  The `tests.passed` field of `PACK_MANIFEST.json` records the collected population (5,871), not a guarantee that every
-  test passes on every host.
+- **The suite.** The previous 2.6.0 release is on `stable/2.6.0`; 2.6.1 is on `main` and
+  `stable/2.6.1`. The 2.6.1 manifest records a population of 5,915 collected tests.
+  The fresh-clone suite on this public tip, run before these measured figures were written into the three edition pages, reported 5,913 passed and 2 skipped of 5,915 collected tests, with no failures (macOS, Python 3.14.0). The historical qualification
+  counts in `CHANGELOG.md` and the gate records describe their respective pre-freeze trees. The
+  `tests.passed` field of `PACK_MANIFEST.json` records the collected population, not a guarantee
+  that every test passes on every host.
 - **Tests of the tests.** A meta-test checks for assertions that cannot fail
   (`tools/tests/test_no_oracle_is_vacuous.py`). Mutation tests break guards on purpose to see whether the tests
   catch the change (`docs/acceptance/rp2.5.0-mutation.py`).
@@ -388,13 +384,16 @@ commitment.
 | 2.3.0 | 2026-09-05 · durable execution, liveness, capacity, history safety | QUALIFIED_AND_FROZEN |
 | 2.4.0 | 2026-09-05 · qualification by configuration | QUALIFIED_AND_FROZEN |
 | 2.4.1 | — · Git read repairs; convergence blocker | never released (IN_PROGRESS) |
-| 2.5.0 | 2026-09-10 · constructed Git read boundary | QUALIFIED_AND_FROZEN — previous release |
-| **2.6.0** | 2026-09-19 → 2026-11-10 · providers, billing, capacity freshness, machine admission, artifacts, Mission Control | QUALIFIED_AND_FROZEN — latest release (MINOR, under a documented exception) |
+| 2.5.0 | 2026-09-10 · constructed Git read boundary | QUALIFIED_AND_FROZEN — earlier release |
+| **2.6.0** | 2026-09-19 → 2026-11-10 · providers, billing, capacity freshness, machine admission, artifacts, Mission Control | QUALIFIED_AND_FROZEN — previous release (MINOR, under a documented exception) |
+| **2.6.1** | 2026-11-19 · per-element quarantine for observations and waits | QUALIFIED_AND_FROZEN — latest release (PATCH under the D36-enforcement ruling) |
 
 See [release notes](RELEASE_NOTES.md) for each version and `CHANGELOG.md` for the full record. The recorded work
-spans 327 historical commits and six qualified releases through 2.6.0.
+spans 337 historical commits and seven qualified releases through 2.6.1.
 
-**2.6.0** is the latest release and is on `main` and on `stable/2.6.0`. It was frozen on 2026-11-10 by a recorded human decision against a
+**2.6.1** is the latest release on `main` and `stable/2.6.1`. It is a PATCH under the founder's D36-enforcement ruling and records 5,915 collected tests. The public tip carries its own digest; the frozen 2.6.0 and 2.5.0 refs remain pinnable. See the [release notes](RELEASE_NOTES.md) and `docs/RP2.6.1-GATE.md`.
+
+**2.6.0** was the latest release and remains on `stable/2.6.0`. It was frozen on 2026-11-10 by a recorded human decision against a
 named pre-freeze candidate. A project may pin the tip of `stable/2.6.0` at its next capability boundary and verify it with
 the release's own `tools/pack_pin.py`; the manifest records this repository's own digest (section 7). The root
 `README.md` is the frozen release text: where its verify command shows `<FREEZE_SHA>` and `<FREEZE_DIGEST>`, use the
@@ -404,7 +403,7 @@ The exception covers the changed direct-construction requirement for refusing `D
 restores its capacity file from before the migration, because changing the pin alone does not. The gate record is
 `docs/RP2.6.0-GATE.md`.
 
-**2.5.0**, the previous frozen release, stays on `stable/2.5.0`, unchanged, and every project pinned to it stays
+**2.5.0**, an earlier frozen release, stays on `stable/2.5.0`, unchanged, and every project pinned to it stays
 pinned to exactly what it verified. Its governed Git reads use a constructed directory and deny child
 programs. Its gate record includes a differential against 2.4.0 (the same reads run on both releases and their
 answers compared) over 49 fixture repositories and 200 read forms. It also includes a hostile-repository matrix,

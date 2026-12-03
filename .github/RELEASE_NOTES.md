@@ -1,4 +1,4 @@
-# Release notes — Runtime Pack 2.0.0 → 2.6.0
+# Release notes — Runtime Pack 2.0.0 → 2.6.1
 
 Runtime Pack is the versioned core of the AI Engineering Harness (`ai-engineering-harness`).
 
@@ -19,12 +19,17 @@ Public commits are the commits of *this* repository (see the public-edition note
 | 2.3.0 | 2026-09-05 | QUALIFIED_AND_FROZEN | 2,036 | `e96fc4e9ce01` |
 | 2.4.0 | 2026-09-05 | QUALIFIED_AND_FROZEN | 2,626 | `a0c8d9bc7a48` |
 | 2.4.1 | — | never released (`IN_PROGRESS`) | 2,863 | `262ed9f9392b` |
-| 2.5.0 | 2026-09-10 | QUALIFIED_AND_FROZEN — previous release | 3,011 | `c2fcf9cedf17` (the release commit as transformed; it does not verify here); pin the tip of `stable/2.5.0` |
-| **2.6.0** | **2026-11-10** | **QUALIFIED_AND_FROZEN — latest release (MINOR, documented exception)** | **`5,871`** | `9844c60a563b` (the freeze commit as transformed; it does not verify here); pin the tip of `stable/2.6.0` |
+| 2.5.0 | 2026-09-10 | QUALIFIED_AND_FROZEN — earlier release | 3,011 | `c2fcf9cedf17` (the release commit as transformed; it does not verify here); pin the tip of `stable/2.5.0` |
+| 2.6.0 | 2026-11-10 | QUALIFIED_AND_FROZEN — previous release (MINOR, documented exception) | `5,871` | `9844c60a563b` (the freeze commit as transformed; it does not verify here); pin the tip of `stable/2.6.0` |
+| **2.6.1** | **2026-11-19** | **QUALIFIED_AND_FROZEN — latest release (PATCH under D36-enforcement ruling)** | **`5,915`** | Pin the tip of `stable/2.6.1`; its parent is the transformed freeze commit |
 
 ---
 
-## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is  *(latest release)*
+## 2.6.1 — quarantine one untrusted element and block on the count  *(latest release)*
+
+Qualified and frozen on 2026-11-19. Readers quarantine individual observation rows and continuation waits, count them, and derive from admitted elements; a nonzero count blocks closure. The release adds ten reader names and expands read-only mode coverage. The grade is PATCH under the recorded D36-enforcement ruling; the 22 changed answers and accepted residual are documented in `CHANGELOG.md` and `docs/RP2.6.1-GATE.md`. The manifest records 5,915 collected tests. The fresh-clone suite on this public tip, run before these measured figures were written into the three edition pages, reported 5,913 passed and 2 skipped of 5,915 collected tests, with no failures (macOS, Python 3.14.0). D36's checker and validated append for writers remain deferred. The frozen 2.6.0 and 2.5.0 refs remain unchanged.
+
+## 2.6.0 — a provider is a declared record, billing is a proof, and capacity says how fresh it is  *(previous release)*
 
 **State.** `QUALIFIED_AND_FROZEN` on 2026-11-10, frozen by a recorded human decision against a named pre-freeze candidate;
 opened on 2026-09-19 from the 2.5.0 release commit. A project may pin the tip of `stable/2.6.0` at its next
@@ -48,13 +53,7 @@ a read-only-mode oracle over the tools it enumerates; workspace closure refuses 
 newly staged (`tools/workspace_report.py`); dormant, unauthorised provider templates that route nothing, and a
 rehearsal in which a new vendor registers; a read-only runtime inventory reader (`tools/provider_state.py`) that refuses
 a configuration the inventory reports absent or refusing.
-**Verification.** Tests on this repository's tree: `5,869` of `5,871` pass and
-`2` are skipped by their own conditions, measured on `macOS 15.8.1 on arm64, Python 3.14.0, Node 24.11.0`. The changelog
-and `docs/RP2.6.0-GATE.md` record the qualification evidence of the release's pre-freeze candidate in its development
-repository, whose files differ from this one's. The collected test count is the same here, as
-`tools/tests/test_release_integrity.py` checks; the pass, skip and environment figures above are this repository's own.
-The `tests.passed` field of `PACK_MANIFEST.json` records the collected population (5,871), not a guarantee that every
-test passes on every host.
+**Verification.** On the public `stable/2.6.0` tip, `5,869` of `5,871` tests passed and `2` were skipped by their own conditions, measured on `macOS 15.8.1 on arm64, Python 3.14.0, Node 24.11.0`. The changelog and `docs/RP2.6.0-GATE.md` record qualification evidence from the release's separate pre-freeze development tree. The `tests.passed` field of the `stable/2.6.0` manifest records the 5,871 collected population, not a guarantee that every test passes on every host.
 **Compatibility.** MINOR under the documented exception above. Some answers on the adopted 2.5.0 contract change
 (listed under *What a consumer will notice* in the changelog); a project returning to the 2.5.0 pin restores its
 capacity file from before the migration. 2.5.0 stays frozen and unchanged on `stable/2.5.0` (tip `a6b39657f3a15924872fae8238d279e6d7835dda`, manifest digest
@@ -77,7 +76,7 @@ wait records (capacity records are quarantined per element in 2.6.0), an adapter
 read-only CLI oracle beyond its enumerated tools. The gate record's description of the release subject and
 `DECISIONS.md` D36 name some of these as originally planned.
 
-## 2.5.0 — the boundary stops describing Git and starts constructing the repository  *(previous release)*
+## 2.5.0 — the boundary stops describing Git and starts constructing the repository  *(earlier release)*
 
 **Capabilities.** Every governed local Git read now runs against a *constructed* git directory (`tools/sterile.py`):
 a blank configuration, the subject's objects attached, refs/HEAD/index copied, so no file the inspected repository
